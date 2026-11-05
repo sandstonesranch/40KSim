@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, type ChangeEvent } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import '../App.css';
 import RulesText from '../components/RulesText';
 
@@ -60,9 +60,10 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 type DetachmentDetails = {
   id?: string;
   name: string;
+  army_rule?: { name?: string; description?: string };
   rules?: { name?: string; description?: string }[];
   stratagems?: { name?: string; cp_cost?: number | string; description?: string }[];
-  enhancements?: { name?: string; cost?: number | string; description?: string }[];
+  enhancements?: { id?: string; name?: string; cost?: number | string; description?: string }[];
   error?: string;
 };
 
@@ -91,6 +92,7 @@ type SavedRosterData = {
 };
 
 function RosterBuilder() {
+  const navigate = useNavigate();
   const [savedData] = useState<SavedRosterData>(() => {
     try {
       const saved = localStorage.getItem('40k_roster_data');
@@ -711,6 +713,35 @@ function RosterBuilder() {
     ));
   };
 
+  const startSimulator = () => {
+    if (!selectedFaction || roster.length === 0) return;
+
+    const [factionId] = selectedFaction.split("|", 2);
+    const activeGameRoster = {
+      faction_id: factionId,
+      detachment_id: selectedDetachment || "none",
+      points_limit: pointsLimit,
+      entries: roster.map(unit => ({
+        instance_id: unit.instanceId,
+        datasheet_id: unit.id,
+        size: unit.size,
+        points: unit.points,
+        is_warlord: unit.is_warlord,
+        wargear: unit.wargear,
+        enhancement: unit.enhancement ? unit.enhancement.name : null,
+        attached_to: unit.attached_to ?? null,
+      })),
+    };
+
+    try {
+      localStorage.setItem('active_game_roster', JSON.stringify(activeGameRoster));
+      navigate('/game');
+    } catch (error) {
+      console.error('Failed to start simulator with the current roster', error);
+      setValidationError('Could not save your roster for the simulator. Check browser storage and try again.');
+    }
+  };
+
   const setWarlord = (instanceId: string) => {
     const newRoster = roster.map(r => ({
       ...r,
@@ -839,6 +870,8 @@ function RosterBuilder() {
     setSelectionStep('grid');
   };
 
+  const [selectedFactionId, selectedSubfaction] = selectedFaction.split('|', 2);
+  const selectedFactionDetails = factions.find(faction => faction.id === selectedFactionId);
   if (!selectedFaction) {
     const subfactions = Object.entries(factionMeta?.subfactions ?? {}) as [string, any][];
 
@@ -931,12 +964,12 @@ function RosterBuilder() {
             <div className="selected-faction-display" style={{ fontSize: '1.2rem', fontWeight: 'bold', color: '#fff', marginRight: '1rem', display: 'flex', alignItems: 'center' }}>
               {selectedFaction.includes('|') ? (
                 <>
-                  {factions.find(f => f.id === selectedFaction.split('|')[0])?.name || selectedFaction.split('|')[0]}
+                  {selectedFactionDetails?.name || selectedFactionId}
                   <span style={{ color: 'var(--border-gold)', margin: '0 0.5rem' }}>›</span>
-                  {selectedFaction.split('|')[1]}
+                  {selectedSubfaction}
                 </>
               ) : (
-                factions.find(f => f.id === selectedFaction)?.name || selectedFaction
+                selectedFactionDetails?.name || selectedFaction
               )}
             </div>
             <button
@@ -989,6 +1022,13 @@ function RosterBuilder() {
           </button>
           <button className="export-btn" onClick={exportRoster} disabled={roster.length === 0}>
             Save List
+          </button>
+          <button
+            className="start-simulator-btn"
+            onClick={startSimulator}
+            disabled={!selectedFaction || roster.length === 0}
+          >
+            START SIMULATOR
           </button>
           <button className="export-btn" onClick={printRoster} disabled={roster.length === 0}>
             🖨️ Print List
@@ -1573,7 +1613,7 @@ function RosterBuilder() {
             <div className="dc-header">
               <div className="dc-title">
                 <h1>{detachmentDetails.name}</h1>
-                <div className="dc-keywords">DETACHMENT RULES</div>
+                <div className="dc-keywords">FIELD MANUAL</div>
               </div>
               <button className="dc-close" onClick={() => setDetachmentDetails(null)}>×</button>
             </div>
@@ -1584,7 +1624,21 @@ function RosterBuilder() {
               ) : (
                 <>
                   <div className="dc-abilities-section">
-                    <h3>DETACHMENT RULES</h3>
+                    <h3>ARMY RULE</h3>
+                    {detachmentDetails.army_rule ? (
+                      <div className="dc-ability-card" style={{ borderLeftColor: 'var(--accent-green)' }}>
+                        <strong>{detachmentDetails.army_rule.name}</strong>
+                        <p style={{ whiteSpace: 'pre-wrap', lineHeight: '1.6', color: '#ccc', marginTop: '0.5rem' }}>
+                          {cleanMarkdown(detachmentDetails.army_rule.description ?? '')}
+                        </p>
+                      </div>
+                    ) : (
+                      <p className="dc-empty">Army rule unavailable.</p>
+                    )}
+                  </div>
+
+                  <div className="dc-abilities-section">
+                    <h3>DETACHMENT RULE</h3>
                     {detachmentDetails.rules?.map((r, i) => (
                       <div key={i} className="dc-ability-card" style={{ borderLeftColor: 'var(--accent-green)' }}>
                         <strong>{r.name}</strong>
@@ -1597,14 +1651,16 @@ function RosterBuilder() {
 
                   <div className="dc-abilities-section" style={{ marginTop: '1.5rem' }}>
                     <h3>ENHANCEMENTS</h3>
-                    {detachmentDetails.enhancements?.map((e, i) => (
-                      <div key={i} className="dc-ability-card" style={{ borderLeftColor: 'var(--border-gold)' }}>
-                        <strong>{e.name} ({e.cost} pts)</strong>
-                        <p style={{ whiteSpace: 'pre-wrap', lineHeight: '1.6', color: '#ccc', marginTop: '0.5rem' }}>
-                          {cleanMarkdown(e.description ?? '')}
-                        </p>
-                      </div>
-                    ))}
+                    {detachmentDetails.enhancements && detachmentDetails.enhancements.length > 0
+                      ? detachmentDetails.enhancements.map((e, i) => (
+                        <div key={e.id ?? `${e.name}-${i}`} className="dc-ability-card" style={{ borderLeftColor: 'var(--border-gold)' }}>
+                          <strong>{e.name} ({e.cost} pts)</strong>
+                          <p style={{ whiteSpace: 'pre-wrap', lineHeight: '1.6', color: '#ccc', marginTop: '0.5rem' }}>
+                            {cleanMarkdown(e.description ?? 'Rules text pending MCP update')}
+                          </p>
+                        </div>
+                      ))
+                      : <p className="dc-empty">No enhancements are available for this detachment.</p>}
                   </div>
 
                   <div className="dc-abilities-section" style={{ marginTop: '1.5rem' }}>

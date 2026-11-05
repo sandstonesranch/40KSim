@@ -1,5 +1,5 @@
 # Ignore cloned engines
-engine/
+/engine/
 
 # Ignore Python and Node environments
 venv/

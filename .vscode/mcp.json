@@ -1,0 +1,19 @@
+{
+  "inputs": [
+    {
+      "type": "promptString",
+      "id": "stitch-api-key",
+      "description": "Google Stitch API key",
+      "password": true
+    }
+  ],
+  "servers": {
+    "stitch-pro": {
+      "command": "npx",
+      "args": ["-y", "stitch-pro-mcp"],
+      "env": {
+        "STITCH_API_KEY": "${input:stitch-api-key}"
+      }
+    }
+  }
+}
