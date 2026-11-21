@@ -25,7 +25,7 @@ The frontend calls the backend at `http://127.0.0.1:8000`, so keep the backend o
 
 ### Optional pieces
 
-- **Codex rules text** comes from the 40k MCP server. Point `FORTYK_MCP_SERVER_DIR` at a built
-  copy (default `~/40k-mcp-server`). Without it, roster building works but Codex text is unavailable.
+- **Codex rules text** comes from the 40k MCP server in `40k-mcp-server/`. Set
+  `FORTYK_MCP_SERVER_DIR` only when using a different built copy.
 - **Faction lore** is read from `data-schema/factions/faction_metadata.json`. Generate it with
   `scripts/generate_lore.py` if it is missing.

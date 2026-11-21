@@ -117,7 +117,9 @@ def test_empty_roster_reports_no_warlord_only(ds):
 
 
 def test_warlord_on_epic_hero_is_fine(ds):
-    r = roster(500, E("a", "marneus-calgar-in-armour-of-antilochus", is_warlord=True))
+    # A 1 DP detachment: Gladius (3 DP) is over the Incursion budget.
+    r = roster(500, E("a", "marneus-calgar-in-armour-of-antilochus", is_warlord=True),
+               detachment="librarius-conclave")
     assert validate(r, ds) == []
 
 

@@ -1,3 +1,4 @@
+import dataclasses
 from collections import Counter
 from dataclasses import dataclass
 
@@ -55,12 +56,8 @@ def get_suggestions(
                 datasheet_id=unit_id,
                 size=points_tier["models"],
             )
-            candidate_roster = Roster(
-                faction_id=roster.faction_id,
-                detachment_id=roster.detachment_id,
-                points_limit=roster.points_limit,
-                entries=[*roster.entries, candidate],
-            )
+            # Keep every other roster setting, including all detachments and the subfaction.
+            candidate_roster = dataclasses.replace(roster, entries=[*roster.entries, candidate])
             candidate_errors = Counter(
                 violation.code
                 for violation in validate(candidate_roster, ds)

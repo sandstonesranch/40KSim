@@ -2,29 +2,28 @@ import {
   Component,
   lazy,
   Suspense,
+  startTransition,
   useEffect,
   useRef,
   useState,
-  type CSSProperties,
-  type DragEvent,
   type ErrorInfo,
-  type MouseEvent,
   type ReactNode,
 } from 'react';
 import '../App.css';
 import {
+  AURA_RANGE_INCHES,
   BOARD_HEIGHT,
   BOARD_PIXELS_PER_INCH,
   BOARD_WIDTH,
   UNIT_CENTER_OFFSET_PIXELS,
 } from '../constants/gameBoard';
-import { hasLineOfSight } from '../utils/lineOfSight';
+import { getClosestModelDistance, hasLineOfSight } from '../utils/lineOfSight';
 
+const API_URL = import.meta.env.VITE_API_URL;
 const GameBoard3D = lazy(() => import('../components/GameBoard3D'));
 
 type GameBoard3DErrorBoundaryProps = {
   children: ReactNode;
-  onExit: () => void;
 };
 
 class GameBoard3DErrorBoundary extends Component<
@@ -45,10 +44,7 @@ class GameBoard3DErrorBoundary extends Component<
     if (this.state.hasError) {
       return (
         <div className="game-board-3d-loading" role="alert">
-          <div style={{ display: 'grid', justifyItems: 'center', gap: '1rem' }}>
-            <span>3D View encountered an error. Click 2D BOARD to continue.</span>
-            <button type="button" onClick={this.props.onExit}>2D BOARD</button>
-          </div>
+          <span>3D battlefield failed to render. Reload the page to try again.</span>
         </div>
       );
     }
@@ -56,12 +52,23 @@ class GameBoard3DErrorBoundary extends Component<
   }
 }
 
+type BoardModel = {
+  model_id: string;
+  x: number;
+  y: number;
+  z?: number;
+  wounds: number;
+  base_size: number;
+};
+
 type BoardUnit = {
   instance_id: string;
   name: string;
   team: number;
+  faction_id: string;
   x: number;
   y: number;
+  z?: number;
   current_wounds: number;
   max_wounds: number;
   movement: number;
@@ -74,18 +81,23 @@ type BoardUnit = {
   attached_to: string | null;
   keywords: string[];
   model_count: number;
+  base_size?: number;
+  models?: BoardModel[];
+  max_models: number;
   wounds_per_model: number;
+  leadership: number;
   is_in_melee: boolean;
   is_deployed: boolean;
   is_in_reserves: boolean;
   is_embarked: boolean;
   capacity: number;
   embarked_units: string[];
-  leadership: number;
+  advance_movement?: number;
   is_attached_leader: boolean;
   is_attached_bodyguard: boolean;
   is_battle_shocked: boolean;
   has_charged: boolean;
+  has_shot: boolean;
   has_fought: boolean;
   has_moved: boolean;
   has_advanced: boolean;
@@ -97,6 +109,11 @@ type BoardUnit = {
   enhancement_id: string | null;
   attacks_bonus: number;
   enhancement_modifiers: string[];
+  judgement_tokens: number;
+  active_auras: string[];
+  has_ambushed: boolean;
+  has_orders_ability: boolean;
+  turn_buffs: string[];
 };
 
 type Objective = {
@@ -113,9 +130,18 @@ type Terrain = {
   width: number;
   depth: number;
   blocks_los: boolean;
-  type: 'ruin' | 'building' | 'crater' | 'forest' | 'barricade';
+  type: 'ruin' | 'building' | 'crater' | 'forest' | 'barricade' | 'dense';
   height: number;
   breachable: boolean;
+  floors?: TerrainFloor[];
+};
+
+// One level of a terrain piece. z_height is in inches above the battlefield, and the
+// footprint is offset from the terrain's top-left corner.
+export type TerrainFloor = {
+  z_height: number;
+  footprint: { x: number; y: number; width: number; depth: number };
+  blocks_los: boolean;
 };
 
 type BoardWeapon = {
@@ -160,9 +186,21 @@ type CombatResult = {
   fnp_rolls: number[];
   fnp_results: boolean[];
   fnp_target: number | null;
+  weapon_keywords?: string[];
   modifiers: string[];
   damage: number;
   log: string;
+  // The server hides dice from stages the player has not reached yet.
+  revealed_stage?: 'hit' | 'wound' | 'save';
+  // A ranged attack fires every ranged weapon. The dice lists above hold every
+  // weapon's dice in order; weapon_results splits them back out by weapon.
+  weapon_names?: string[];
+  weapon_results?: WeaponCombatResult[];
+};
+
+type WeaponCombatResult = Omit<CombatResult, 'weapon_names' | 'weapon_results' | 'revealed_stage'> & {
+  weapon_name: string;
+  models_firing?: number;
 };
 
 type CombatStep = 'hit' | 'wound' | 'save' | 'mortal' | 'resolve';
@@ -219,6 +257,21 @@ type GrenadeResult = {
 };
 
 type GamePhase = 'Deployment' | 'Command' | 'Movement' | 'Shooting' | 'Charge' | 'Fight';
+type MissionMode = 'Matched Play' | 'Open Play';
+
+type SecondaryMissionCard = {
+  id: string;
+  name: string;
+  description: string;
+  vp_value: number;
+  condition_type: string;
+};
+
+type SecondaryObjectiveCompletion = {
+  name: string;
+  vp_awarded: number;
+  message: string;
+};
 
 export type GameState = {
   turn: number;
@@ -230,6 +283,31 @@ export type GameState = {
   player_2_detachment_id: string;
   waaagh_active: boolean;
   active_doctrine: 'Assault' | 'Devastator' | 'Tactical' | null;
+  kata_stance: 'Rendax' | 'Dacatarai' | null;
+  doctrina_imperative: 'Protector' | 'Conqueror' | null;
+  synaptic_imperative: string | null;
+  aura_log?: Array<{ aura: string; unit_id: string; unit_name: string; healed: number; new_wounds: number }>;
+  coherency_log?: string[];
+  cult_ambush_log?: Array<{ unit_id: string; unit_name: string; roll: number }>;
+  teleport_assault_available: boolean;
+  miracle_dice_pool: number[];
+  miracle_dice_player: number | null;
+  miracle_die_unit_id: string | null;
+  acts_of_faith_used: string[];
+  pain_tokens: number;
+  pain_player: number | null;
+  orders_issued: string[];
+  active_army_rules: Array<{ faction_id: string; name: string; description: string; owner_player_id: number; choice_key?: string; choices?: string[] }>;
+  pending_army_rule_choices: Array<{ faction_id: string; rule_name: string; choice_key: string; choices: string[]; player_id: number }>;
+  fate_dice_pool: number[];
+  fate_dice_player: number | null;
+  fate_die_value: number | null;
+  fate_die_roll_type: string | null;
+  blood_tithe_points: number;
+  blood_tithe_player: number | null;
+  blood_tithe_charge_bonus: number;
+  blood_tithe_registered_destructions: string[];
+  reanimation_used: boolean;
   player_1_units: BoardUnit[];
   player_2_units: BoardUnit[];
   player_1_vp: number;
@@ -238,14 +316,26 @@ export type GameState = {
   player_2_cp: number;
   deployment_map: DeploymentMap;
   primary_mission: string;
+  mission_mode: MissionMode;
+  player_1_force_disposition: string;
+  player_2_force_disposition: string;
   player_1_zone: DeploymentZone;
   player_2_zone: DeploymentZone;
   objectives: Objective[];
   primary_scored: string[];
   terrain: Terrain[];
   player_1_secondaries: string[];
+  secondary_deck: SecondaryMissionCard[];
+  secondary_hand: SecondaryMissionCard[];
+  player_1_secondary_hand: SecondaryMissionCard[];
+  player_2_secondary_hand: SecondaryMissionCard[];
+  player_1_secondary_drawn_turn: number;
+  player_2_secondary_drawn_turn: number;
+  secondary_discard_pile: string[];
   fight_active_player: number;
   fight_available_unit_ids: string[];
+  fight_pile_in_player: number | null;
+  fight_pile_in_unit_ids: string[];
   winner: string | null;
 };
 
@@ -282,6 +372,7 @@ const DEPLOYMENT_MAP_OPTIONS: DeploymentMap[] = [
 type EngineRosterPayload = {
   faction_id: string;
   detachment_id: string;
+  force_disposition?: string;
   points_limit: number;
   points_adjustment?: number;
   entries: {
@@ -298,18 +389,43 @@ type EngineRosterPayload = {
 };
 
 type BriefingItem = {
-  type: 'mission' | 'secondary';
+  type: 'mission';
   id: string;
 };
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
+// The server owns the game. Every engine response carries its authoritative state.
+type EngineResponse = { game_id: string; game_state: GameState };
+
+function isEngineResponse(value: unknown): value is EngineResponse {
+  return typeof value === 'object'
+    && value !== null
+    && 'game_id' in value
+    && 'game_state' in value
+    && typeof (value as { game_state: unknown }).game_state === 'object'
+    && (value as { game_state: unknown }).game_state !== null;
+}
+
+function getErrorDetail(body: unknown, fallback: string) {
+  if (typeof body !== 'object' || body === null || !('detail' in body)) return fallback;
+  const { detail } = body as { detail: unknown };
+  if (Array.isArray(detail)) {
+    return detail
+      .map(item => (typeof item === 'object' && item !== null && 'msg' in item ? String(item.msg) : String(item)))
+      .join(' ');
+  }
+  return String(detail);
+}
+
 function isEngineRosterPayload(value: unknown): value is EngineRosterPayload {
   if (
     !isRecord(value)
     || typeof value.faction_id !== 'string'
     || typeof value.detachment_id !== 'string'
+    || (typeof value.force_disposition !== 'undefined'
+      && typeof value.force_disposition !== 'string')
     || typeof value.points_limit !== 'number'
     || (typeof value.points_adjustment !== 'undefined'
       && (typeof value.points_adjustment !== 'number'
@@ -362,6 +478,7 @@ const demoRoster1: EngineRosterPayload = {
 const PRESET_ORK_ROSTER: EngineRosterPayload = {
   faction_id: 'orks',
   detachment_id: 'none',
+  force_disposition: 'Purge the Foe',
   points_limit: 500,
   points_adjustment: 30,
   entries: [
@@ -410,16 +527,28 @@ function getFactionRuleKey(factionId: string): string | null {
   }
   if (normalizedId === 'ork' || normalizedId === 'orks') return 'orks';
   if (normalizedId.includes('necron')) return 'necrons';
+  if (normalizedId === 'adeptus-custodes') return 'adeptus-custodes';
+  if (normalizedId === 'chaos-space-marines') return 'chaos-space-marines';
+  if (normalizedId === 'adeptus-mechanicus') return 'adeptus-mechanicus';
+  if (normalizedId === 'aeldari') return 'aeldari';
+  if (normalizedId === 'world-eaters') return 'world-eaters';
+  if (normalizedId === 'tyranids') return 'tyranids';
+  if (normalizedId === 'chaos-daemons') return 'chaos-daemons';
+  if (normalizedId === 'leagues-of-votann') return 'leagues-of-votann';
+  if (normalizedId === 'grey-knights') return 'grey-knights';
+  if (normalizedId === 'genestealer-cults') return 'genestealer-cults';
+  if (normalizedId === 'astra-militarum') return 'astra-militarum';
+  if (normalizedId === 'adepta-sororitas') return 'adepta-sororitas';
+  if (normalizedId === 'drukhari') return 'drukhari';
   return null;
 }
 
-function getUnitTokenType(unit: BoardUnit) {
-  const keywords = unit.keywords.map(keyword => keyword.toUpperCase());
-  if (keywords.some(keyword => keyword.includes('CHARACTER'))) return 'character';
-  if (keywords.some(keyword => keyword.includes('VEHICLE'))) return 'vehicle';
-  if (keywords.some(keyword => keyword.includes('MONSTER'))) return 'monster';
-  return 'infantry';
-}
+const TURN_BUFF_LABELS: Record<string, string> = {
+  'take-aim': 'TAKE AIM!',
+  'move-move-move': 'MOVE! MOVE! MOVE!',
+  'empower-advance-charge': 'EMPOWERED: +1 ADV/CHARGE',
+  'empower-melee-hit': 'EMPOWERED: +1 MELEE HIT',
+};
 
 function isInfiltratorUnit(unit: BoardUnit | null | undefined) {
   return unit?.keywords?.some(keyword =>
@@ -500,15 +629,76 @@ function getWeaponRangeInches(weapon: BoardWeapon | null) {
   return Number.isFinite(range) && range > 0 ? range : null;
 }
 
+/**
+ * A unit shoots with all of its ranged weapons at once, so targeting uses the reach of
+ * its longest-ranged gun. The server decides which weapons fire and skips any that are
+ * out of range of the chosen target.
+ */
+function getVolleyTargetingProfile(unit: { weapons: BoardWeapon[] }): BoardWeapon | null {
+  const longestRange = Math.max(
+    0,
+    ...unit.weapons
+      .filter(weapon => String(weapon.range).toLowerCase() !== 'melee')
+      .map(weapon => getWeaponRangeInches(weapon) ?? 0),
+  );
+  return longestRange > 0 ? { name: 'All ranged weapons', range: longestRange } : null;
+}
+
+function pluralize(count: number, singular: string) {
+  const suffix = singular === singular.toUpperCase() ? 'S' : 's';
+  return `${count} ${count === 1 ? singular : `${singular}${suffix}`}`;
+}
+
+/** "Bolt rifle: 4 hits, Plasma gun: 1 hit" for the combat log. */
+function describeWeaponBreakdown(result: CombatResult) {
+  const weapons = result.weapon_results ?? [];
+  if (weapons.length < 2) return '';
+  return weapons
+    .map(weapon => `${weapon.weapon_name}: ${pluralize(weapon.hits, 'hit')}, ${weapon.damage} damage`)
+    .join('; ');
+}
+
 export default function GameBoard() {
   const [gameState, setGameState] = useState<GameState | null>(null);
+  const [gameId, setGameId] = useState<string | null>(null);
+  // Async handlers read the id from here so they never send an outdated one.
+  const gameIdRef = useRef<string | null>(null);
+
+  function startSession(body: unknown, fallback: string) {
+    if (!isEngineResponse(body)) throw new Error(getErrorDetail(body, fallback));
+    gameIdRef.current = body.game_id;
+    setGameId(body.game_id);
+    setGameState(body.game_state);
+    return body.game_state;
+  }
+
+  /** Ask the server to perform an action. The client never sends game state. */
+  async function engineAction<Extra extends object = object>(
+    action: string,
+    actionData: Record<string, unknown> = {},
+  ): Promise<EngineResponse & Extra> {
+    const currentGameId = gameIdRef.current;
+    if (!currentGameId) throw new Error('No game is running. Reload the page to start a new game.');
+    const response = await fetch(`${API_URL}/api/engine/${action}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ game_id: currentGameId, action_data: actionData }),
+    });
+    const body: unknown = await response.json().catch(() => null);
+    if (!response.ok || !isEngineResponse(body)) {
+      throw new Error(getErrorDetail(body, `The ${action} action failed with status ${response.status}.`));
+    }
+    setGameState(body.game_state);
+    return body as EngineResponse & Extra;
+  }
   const [showSetup, setShowSetup] = useState(true);
   const [missionData, setMissionData] = useState<MissionData | null>(null);
   const [playerRoster, setPlayerRoster] = useState<EngineRosterPayload | null>(null);
   const [factionRules, setFactionRules] = useState<Record<string, FactionRule>>({});
   const [selectedMission, setSelectedMission] = useState('Take and Hold');
+  const [missionMode, setMissionMode] = useState<MissionMode>('Matched Play');
+  const [isDrawingPrimaryMission, setIsDrawingPrimaryMission] = useState(false);
   const [selectedDeploymentMap, setSelectedDeploymentMap] = useState<DeploymentMap>('Dawn of War');
-  const [selectedSecondaries, setSelectedSecondaries] = useState<string[]>([]);
   const [isStartingDeployment, setIsStartingDeployment] = useState(false);
   const [isFinishingDeployment, setIsFinishingDeployment] = useState(false);
   const [viewedBriefingItem, setViewedBriefingItem] = useState<BriefingItem>({
@@ -522,19 +712,19 @@ export default function GameBoard() {
   const [weaponKeywordDefinitions, setWeaponKeywordDefinitions] = useState<Record<string, string>>({});
   const [selectedWeapon, setSelectedWeapon] = useState<BoardWeapon | null>(null);
   const [targetingWarning, setTargetingWarning] = useState<string | null>(null);
-  const [showWeaponModal, setShowWeaponModal] = useState(false);
   const [chargeUnit, setChargeUnit] = useState<BoardUnit | null>(null);
   const [grenadeTargetingUnit, setGrenadeTargetingUnit] = useState<BoardUnit | null>(null);
   const [isResolvingGrenade, setIsResolvingGrenade] = useState(false);
   const [fightUnit, setFightUnit] = useState<BoardUnit | null>(null);
   const [fightMoveUnit, setFightMoveUnit] = useState<BoardUnit | null>(null);
   const [fightMovePhase, setFightMovePhase] = useState<'pile-in' | 'consolidation' | null>(null);
-  const [fightPileInUnitIds, setFightPileInUnitIds] = useState<Set<string>>(() => new Set());
   const [chargeResolution, setChargeResolution] = useState<ChargeResolution | null>(null);
   const [isResolvingHeroicIntervention, setIsResolvingHeroicIntervention] = useState(false);
   const [overwatchPrompt, setOverwatchPrompt] = useState<OverwatchPrompt | null>(null);
   const [overwatchReport, setOverwatchReport] = useState<OverwatchReport | null>(null);
   const [isResolvingCharge, setIsResolvingCharge] = useState(false);
+  const [fateDieForCharge, setFateDieForCharge] = useState<number | null>(null);
+  const [isSpendingResource, setIsSpendingResource] = useState(false);
   const [targetUnit, setTargetUnit] = useState<BoardUnit | null>(null);
   const [attackingUnit, setAttackingUnit] = useState<BoardUnit | null>(null);
   const [attackWeapon, setAttackWeapon] = useState<BoardWeapon | null>(null);
@@ -570,6 +760,8 @@ export default function GameBoard() {
   const [moveAction, setMoveAction] = useState<{
     type: 'normal' | 'advance' | 'fall-back';
     bonus: number;
+    roll?: number | null;
+    totalMovement?: number;
   }>({
     type: 'normal',
     bonus: 0,
@@ -579,15 +771,6 @@ export default function GameBoard() {
   const [showReserveSidebar, setShowReserveSidebar] = useState(false);
   const [disembarkTransportId, setDisembarkTransportId] = useState<string | null>(null);
   const [disembarkQueue, setDisembarkQueue] = useState<string[]>([]);
-  const [mousePos, setMousePos] = useState({ x: 0, y: 0 });
-  const [zoom, setZoom] = useState(1);
-  const [pan, setPan] = useState({ x: 0, y: 0 });
-  const [isDragging, setIsDragging] = useState(false);
-  const [is3D, setIs3D] = useState(false);
-
-  useEffect(() => {
-    setFightPileInUnitIds(new Set());
-  }, [gameState?.turn, gameState?.phase]);
   const [deploymentUnit, setDeploymentUnit] = useState<BoardUnit | null>(null);
   const [handoffMessage, setHandoffMessage] = useState<string | null>(null);
   const [isEndingTurn, setIsEndingTurn] = useState(false);
@@ -595,86 +778,21 @@ export default function GameBoard() {
   const [isTriggeringReanimation, setIsTriggeringReanimation] = useState(false);
   const [showStratagemModal, setShowStratagemModal] = useState(false);
   const [showDoctrineModal, setShowDoctrineModal] = useState(false);
+  const [showDarkPactModal, setShowDarkPactModal] = useState(false);
   const [showFactionRuleModal, setShowFactionRuleModal] = useState(false);
   const [activeDoctrine, setActiveDoctrine] = useState<string | null>(null);
   const [hasUsedWaagh, setHasUsedWaagh] = useState(false);
   const [isActivatingArmyRule, setIsActivatingArmyRule] = useState(false);
+  const [teleportSelection, setTeleportSelection] = useState<string[]>([]);
+  const [isUsingTeleportAssault, setIsUsingTeleportAssault] = useState(false);
+  const [orderOfficerId, setOrderOfficerId] = useState<string | null>(null);
+  const [orderTargetId, setOrderTargetId] = useState<string | null>(null);
+  const [miracleRoll, setMiracleRoll] = useState<{ step: CombatRollStep; index: number } | null>(null);
   const [stratagemToast, setStratagemToast] = useState<string | null>(null);
+  const [secondaryToast, setSecondaryToast] = useState<string | null>(null);
+  const [selectedSecondary, setSelectedSecondary] = useState<SecondaryMissionCard | null>(null);
   const [isRerollingDice, setIsRerollingDice] = useState(false);
-  const cameraDragRef = useRef<{
-    clientX: number;
-    clientY: number;
-    panX: number;
-    panY: number;
-    moved: boolean;
-  } | null>(null);
-  const didPanRef = useRef(false);
-  const cameraViewportRef = useRef<HTMLDivElement | null>(null);
-  const hasGameState = gameState !== null;
-  useEffect(() => {
-    function finishCameraDrag() {
-      if (!cameraDragRef.current) return;
-      if (cameraDragRef.current.moved) didPanRef.current = true;
-      cameraDragRef.current = null;
-      setIsDragging(false);
-    }
-
-    window.addEventListener('mouseup', finishCameraDrag);
-    return () => window.removeEventListener('mouseup', finishCameraDrag);
-  }, []);
-
-  useEffect(() => {
-    const viewport = cameraViewportRef.current;
-    if (!viewport || is3D) return;
-
-    function zoomWithWheel(event: globalThis.WheelEvent) {
-      event.preventDefault();
-      setZoom(currentZoom => Math.max(
-        0.5,
-        Math.min(2, Math.round((currentZoom + (event.deltaY < 0 ? 0.1 : -0.1)) * 10) / 10),
-      ));
-    }
-
-    viewport.addEventListener('wheel', zoomWithWheel, { passive: false });
-    return () => viewport.removeEventListener('wheel', zoomWithWheel);
-  }, [hasGameState, is3D]);
-
-  function handleCameraMouseDown(event: MouseEvent<HTMLDivElement>) {
-    if (event.button !== 0 || !(event.target instanceof Element)) return;
-    if (!event.target.closest('.battlefield-grid') || event.target.closest('.battlefield-token')) return;
-
-    event.preventDefault();
-    didPanRef.current = false;
-    cameraDragRef.current = {
-      clientX: event.clientX,
-      clientY: event.clientY,
-      panX: pan.x,
-      panY: pan.y,
-      moved: false,
-    };
-  }
-
-  function handleCameraMouseMove(event: MouseEvent<HTMLDivElement>) {
-    const drag = cameraDragRef.current;
-    if (!drag) return;
-
-    const deltaX = event.clientX - drag.clientX;
-    const deltaY = event.clientY - drag.clientY;
-    if (!drag.moved && Math.hypot(deltaX, deltaY) < 3) return;
-
-    drag.moved = true;
-    setIsDragging(true);
-    setPan({
-      x: drag.panX + deltaX / zoom,
-      y: drag.panY + deltaY / zoom,
-    });
-  }
-
   const missions = Object.entries(missionData?.primary ?? {}).map(([id, mission]) => ({
-    id,
-    ...mission,
-  }));
-  const secondaries = Object.entries(missionData?.secondary ?? {}).map(([id, mission]) => ({
     id,
     ...mission,
   }));
@@ -687,7 +805,9 @@ export default function GameBoard() {
   const actionPlayer = gameState?.phase === 'Fight'
     ? gameState.fight_active_player
     : gameState?.active_player;
-  const fightQueueEmpty = (gameState?.fight_available_unit_ids.length ?? 0) === 0;
+  const fightQueueEmpty = gameState !== null
+    && gameState.fight_pile_in_player === null
+    && gameState.fight_available_unit_ids.length === 0;
   const activeUnits = gameState
     ? gameState.active_player === 1 ? gameState.player_1_units : gameState.player_2_units
     : [];
@@ -703,11 +823,72 @@ export default function GameBoard() {
     ? factionRules[activeFactionRuleKey] ?? null
     : null;
   const isCommandPhase = gameState?.phase === 'Command';
+  const isTeleportAssaultPrompt = isCommandPhase
+    && gameState?.teleport_assault_available === true
+    && !gameState.winner;
+  const isOnBoard = (unit: BoardUnit) => unit.is_deployed
+    && !unit.is_embarked
+    && !unit.is_in_reserves
+    && unit.current_wounds > 0;
+  const availableOfficers = isCommandPhase && activeFactionRuleKey === 'astra-militarum'
+    ? activeUnits.filter(unit => isOnBoard(unit)
+      && (unit.has_orders_ability || unit.keywords.some(keyword => keyword.toLowerCase() === 'officer'))
+      && !gameState?.orders_issued.includes(unit.instance_id))
+    : [];
+  const orderOfficer = availableOfficers.find(unit => unit.instance_id === orderOfficerId)
+    ?? availableOfficers[0]
+    ?? null;
+  const orderTargets = orderOfficer
+    ? activeUnits.filter(unit => isOnBoard(unit)
+      && unit.instance_id !== orderOfficer.instance_id
+      && Math.hypot(unit.x - orderOfficer.x, unit.y - orderOfficer.y) <= AURA_RANGE_INCHES)
+    : [];
+  const orderTarget = orderTargets.find(unit => unit.instance_id === orderTargetId)
+    ?? orderTargets[0]
+    ?? null;
   const selectedDoctrine = gameState?.active_doctrine ?? activeDoctrine;
+  const activeArmyRuleChoice = activeFactionRuleKey === 'adeptus-custodes'
+    ? gameState?.kata_stance
+    : activeFactionRuleKey === 'adeptus-mechanicus'
+      ? gameState?.doctrina_imperative
+      : activeFactionRuleKey === 'tyranids'
+        ? gameState?.synaptic_imperative
+        : selectedDoctrine;
+  const hasPendingArmyRuleChoice = Boolean(gameState?.pending_army_rule_choices.some(
+    choice => choice.player_id === gameState.active_player,
+  ));
+  const requiresCommandChoice = [
+    'adeptus-astartes',
+    'adeptus-custodes',
+    'adeptus-mechanicus',
+    'tyranids',
+  ].includes(activeFactionRuleKey ?? '');
+  const commandRuleChoices: Array<{ value: string; label: string; description: string }> =
+    activeFactionRuleKey === 'tyranids'
+      ? [
+        { value: 'Invulnerable Save', label: 'INVULNERABLE SAVE', description: '5+ invulnerable save within 6" of a Synapse unit.' },
+        { value: 'Sustained Hits', label: 'SUSTAINED HITS', description: 'Sustained Hits 1 within 6" of a Synapse unit.' },
+        { value: 'Lethal Hits', label: 'LETHAL HITS', description: 'Lethal Hits within 6" of a Synapse unit.' },
+      ]
+      : activeFactionRuleKey === 'adeptus-custodes'
+      ? [
+        { value: 'Rendax', label: "RENDAX STANCE", description: 'Improve melee AP.' },
+        { value: 'Dacatarai', label: "DACATARAI STANCE", description: 'Add an attack to each weapon profile.' },
+      ]
+      : activeFactionRuleKey === 'adeptus-mechanicus'
+        ? [
+          { value: 'Protector', label: 'PROTECTOR IMPERATIVE', description: '+1 to ranged Hit rolls.' },
+          { value: 'Conqueror', label: 'CONQUEROR IMPERATIVE', description: '+1 to melee Hit rolls.' },
+        ]
+        : [
+          { value: 'Assault', label: 'ASSAULT DOCTRINE', description: 'Advance + Charge.' },
+          { value: 'Devastator', label: 'DEVASTATOR DOCTRINE', description: 'Advance + Shoot.' },
+          { value: 'Tactical', label: 'TACTICAL DOCTRINE', description: 'Fall Back + Shoot + Charge.' },
+        ];
   const showFactionRuleButton = activeFactionRuleKey === 'necrons'
     ? isCommandPhase
-    : activeFactionRuleKey === 'adeptus-astartes'
-      ? isCommandPhase && selectedDoctrine === null
+    : requiresCommandChoice
+      ? isCommandPhase && activeArmyRuleChoice === null
       : activeFactionRuleKey === 'orks'
         ? isCommandPhase
         : activeFactionRule !== null;
@@ -725,31 +906,26 @@ export default function GameBoard() {
       ? 'REANIMATING...'
       : isFactionRuleUsed
         ? `${activeFactionRule.name.toUpperCase()} · USED`
-        : activeFactionRuleKey === 'adeptus-astartes' && selectedDoctrine
-          ? `${selectedDoctrine.toUpperCase()} DOCTRINE ACTIVE`
+        : requiresCommandChoice && activeArmyRuleChoice
+          ? `${activeArmyRuleChoice.toUpperCase()} ACTIVE`
           : activeFactionRule.name.toUpperCase()
     : '';
   const factionRuleTooltip = activeFactionRule
     ? isFactionRuleUsed
       ? `${activeFactionRule.desc} WAAAGH! has already been used this game.`
-      : activeFactionRuleKey === 'adeptus-astartes' && selectedDoctrine
-        ? `${activeFactionRule.desc} ${selectedDoctrine} Doctrine is already active.`
+      : requiresCommandChoice && activeArmyRuleChoice
+        ? `${activeFactionRule.desc} ${activeArmyRuleChoice} is already active.`
       : !showFactionRuleButton
         ? `${activeFactionRule.desc} Available during the Command phase.`
         : activeFactionRule.desc
     : '';
   const chargeRangeInches = 12;
-  const meleeRangeInches = 1;
+  const meleeRangeInches = 2;
   const viewedMission = viewedBriefingItem.type === 'mission'
     ? missions.find(mission => mission.id === viewedBriefingItem.id)
     : undefined;
-  const viewedSecondary = viewedBriefingItem.type === 'secondary'
-    ? secondaries.find(secondary => secondary.id === viewedBriefingItem.id)
-    : undefined;
   const viewedItem = viewedMission
-    ?? viewedSecondary
     ?? missions[0]
-    ?? secondaries[0]
     ?? { name: 'Mission details unavailable', desc: '' };
 
   useEffect(() => {
@@ -761,7 +937,7 @@ export default function GameBoard() {
     let cancelled = false;
     const keywords = [...new Set(selectedWeaponKeywordKey.split('\u0000').filter(Boolean))];
     if (keywords.length === 0) {
-      setWeaponKeywordDefinitions({});
+      startTransition(() => setWeaponKeywordDefinitions({}));
       return () => {
         cancelled = true;
       };
@@ -769,7 +945,7 @@ export default function GameBoard() {
 
     void Promise.all(keywords.map(async keyword => {
       const response = await fetch(
-        `http://127.0.0.1:8000/api/keywords/${encodeURIComponent(keyword)}`,
+        `${API_URL}/api/keywords/${encodeURIComponent(keyword)}`,
       );
       if (!response.ok) {
         throw new Error(`Could not load the ${keyword} weapon keyword definition.`);
@@ -797,42 +973,128 @@ export default function GameBoard() {
     };
   }, [selectedWeaponKeywordKey]);
 
-  function appendCombatLog(category: 'Shooting' | 'Charge' | 'Fight' | 'Damage' | 'Movement', message: string) {
+  function appendCombatLog(category: 'Shooting' | 'Charge' | 'Fight' | 'Damage' | 'Movement' | 'Aura' | 'Reserves' | 'Army Rule' | 'Secondary', message: string) {
     const turn = gameState?.turn ?? 1;
     setCombatLog(entries => [...entries, `[Turn ${turn} - ${category}] ${message}`]);
   }
 
+  function reportSecondaryObjectiveCompletions(completions: SecondaryObjectiveCompletion[] = []) {
+    if (completions.length === 0) return;
+    completions.forEach(objective => appendCombatLog('Secondary', objective.message));
+    setSecondaryToast(
+      `Objective Complete: ${completions
+        .map(objective => `${objective.name} +${objective.vp_awarded} VP`)
+        .join(' · ')}`,
+    );
+  }
+
+  const activeSecondaryDrawnTurn = gameState
+    ? gameState.active_player === 1
+      ? gameState.player_1_secondary_drawn_turn
+      : gameState.player_2_secondary_drawn_turn
+    : 0;
+  const shouldDrawSecondaries = gameState?.phase === 'Command'
+    && gameState.secondary_hand.length < 2
+    && activeSecondaryDrawnTurn !== gameState.turn;
+  const [isDrawingSecondaries, setIsDrawingSecondaries] = useState(false);
+  const [secondaryActionError, setSecondaryActionError] = useState<string | null>(null);
+
+  async function drawSecondaryMissions() {
+    setIsDrawingSecondaries(true);
+    setSecondaryActionError(null);
+    try {
+      const body = await engineAction<{ drawn_secondaries: SecondaryMissionCard[] }>('draw-secondary-missions');
+      if (body.drawn_secondaries.length > 0) {
+        appendCombatLog(
+          'Secondary',
+          `Player ${gameState?.active_player} drew ${body.drawn_secondaries.map(card => card.name).join(', ')}.`,
+        );
+      }
+    } catch (requestError) {
+      setSecondaryActionError(requestError instanceof Error ? requestError.message : 'Could not draw secondary missions.');
+    } finally {
+      setIsDrawingSecondaries(false);
+    }
+  }
+
+  async function moveModel(unitId: string, modelId: string, x: number, y: number, z: number) {
+    await engineAction('move-model', {
+      unit_id: unitId,
+      model_id: modelId,
+      x,
+      y,
+      z,
+    });
+  }
+
+  function logCultAmbushes(state: GameState) {
+    state.cult_ambush_log?.forEach(event => {
+      appendCombatLog(
+        'Reserves',
+        `Cult Ambush: ${event.unit_name} has vanished into the shadows and is now in Reserves.`,
+      );
+    });
+  }
+
+  async function generatePrimaryMission(mode: MissionMode) {
+    if (!playerRoster) return;
+    setIsDrawingPrimaryMission(true);
+    setError(null);
+    try {
+      const response = await fetch(`${API_URL}/api/engine/primary-mission`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mission_mode: mode,
+          player_1_force_disposition: playerRoster.force_disposition ?? 'Take and Hold',
+          player_2_force_disposition: PRESET_ORK_ROSTER.force_disposition ?? 'Purge the Foe',
+        }),
+      });
+      const body: unknown = await response.json().catch(() => null);
+      if (!response.ok || !isRecord(body) || typeof body.primary_mission !== 'string') {
+        throw new Error(getErrorDetail(body, `Mission generation failed with status ${response.status}.`));
+      }
+      setSelectedMission(body.primary_mission);
+      const missionId = Object.entries(missionData?.primary ?? {})
+        .find(([, mission]) => mission.name === body.primary_mission)?.[0];
+      if (missionId) setViewedBriefingItem({ type: 'mission', id: missionId });
+    } catch (requestError) {
+      console.error('Failed to generate primary mission', requestError);
+      setError(requestError instanceof Error ? requestError.message : 'Could not generate primary mission.');
+    } finally {
+      setIsDrawingPrimaryMission(false);
+    }
+  }
+
+  function changeMissionMode(mode: MissionMode) {
+    setMissionMode(mode);
+    void generatePrimaryMission(mode);
+  }
+
   async function beginDeployment() {
-    if (!playerRoster || selectedSecondaries.length !== 2 || isStartingDeployment) return;
+    if (!playerRoster || isStartingDeployment) return;
 
     setIsStartingDeployment(true);
     setError(null);
     try {
-      const response = await fetch('http://127.0.0.1:8000/api/engine/start-game', {
+      const response = await fetch(`${API_URL}/api/engine/start-game`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           roster_1: playerRoster,
           roster_2: PRESET_ORK_ROSTER,
           deployment_map: selectedDeploymentMap,
-          primary_mission: selectedMission,
-          player_1_secondaries: selectedSecondaries,
+          mission_mode: missionMode,
+          primary_mission: missionMode === 'Open Play' ? selectedMission : null,
         }),
       });
+      const body: unknown = await response.json().catch(() => null);
       if (!response.ok) {
-        const errorBody: unknown = await response.json().catch(() => null);
-        const detail = typeof errorBody === 'object' && errorBody !== null && 'detail' in errorBody
-          ? String(errorBody.detail)
-          : `Game setup failed with status ${response.status}.`;
-        throw new Error(detail);
+        throw new Error(getErrorDetail(body, `Game setup failed with status ${response.status}.`));
       }
 
-      const nextState = await response.json() as GameState;
-      setGameState({
-        ...nextState,
-        attacker_id: nextState.attacker_id ?? 1,
-        defender_id: nextState.defender_id ?? 2,
-      });
+      startSession(body, 'Game setup returned no game.');
+      setRollOffState(null);
       setShowSetup(false);
       setShowRollOffModal(true);
       setDeploymentUnit(null);
@@ -844,15 +1106,6 @@ export default function GameBoard() {
     } finally {
       setIsStartingDeployment(false);
     }
-  }
-
-  function toggleSecondary(secondary: string) {
-    setSelectedSecondaries(current => current.includes(secondary)
-      ? current.filter(item => item !== secondary)
-      : current.length < 2
-        ? [...current, secondary]
-        : current
-    );
   }
 
   useEffect(() => {
@@ -874,6 +1127,12 @@ export default function GameBoard() {
   }, [stratagemToast]);
 
   useEffect(() => {
+    if (!secondaryToast) return;
+    const timerId = window.setTimeout(() => setSecondaryToast(null), 3200);
+    return () => window.clearTimeout(timerId);
+  }, [secondaryToast]);
+
+  useEffect(() => {
     const controller = new AbortController();
     let playerRoster: EngineRosterPayload;
 
@@ -890,33 +1149,36 @@ export default function GameBoard() {
       }
     } catch (loadError) {
       console.error('Failed to load the active game roster', loadError);
-      setError(loadError instanceof Error ? loadError.message : 'Could not load the active game roster.');
-      setLoading(false);
+      startTransition(() => {
+        setError(loadError instanceof Error ? loadError.message : 'Could not load the active game roster.');
+        setLoading(false);
+      });
       return () => controller.abort();
     }
 
-    setPlayerRoster(playerRoster);
+    startTransition(() => setPlayerRoster(playerRoster));
     Promise.all([
-      fetch('http://127.0.0.1:8000/api/engine/start-game', {
+      fetch(`${API_URL}/api/engine/start-game`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ roster_1: playerRoster, roster_2: PRESET_ORK_ROSTER }),
+        body: JSON.stringify({
+          roster_1: playerRoster,
+          roster_2: PRESET_ORK_ROSTER,
+          mission_mode: 'Matched Play',
+        }),
         signal: controller.signal,
       }),
-      fetch('http://127.0.0.1:8000/api/engine/mission-data', {
+      fetch(`${API_URL}/api/engine/mission-data`, {
         signal: controller.signal,
       }),
-      fetch('http://127.0.0.1:8000/api/engine/faction-rules', {
+      fetch(`${API_URL}/api/engine/faction-rules`, {
         signal: controller.signal,
       }),
     ])
       .then(async ([gameResponse, missionResponse, factionRulesResponse]) => {
+        const gameBody: unknown = await gameResponse.json().catch(() => null);
         if (!gameResponse.ok) {
-          const errorBody: unknown = await gameResponse.json().catch(() => null);
-          const detail = typeof errorBody === 'object' && errorBody !== null && 'detail' in errorBody
-            ? String(errorBody.detail)
-            : `Game setup failed with status ${gameResponse.status}.`;
-          throw new Error(detail);
+          throw new Error(getErrorDetail(gameBody, `Game setup failed with status ${gameResponse.status}.`));
         }
         if (!missionResponse.ok) {
           throw new Error(`Mission data failed to load with status ${missionResponse.status}.`);
@@ -925,15 +1187,19 @@ export default function GameBoard() {
           throw new Error(`Faction rules failed to load with status ${factionRulesResponse.status}.`);
         }
 
-        const [initialState, loadedMissionData, loadedFactionRules] = await Promise.all([
-          gameResponse.json() as Promise<GameState>,
+        const [loadedMissionData, loadedFactionRules] = await Promise.all([
           missionResponse.json() as Promise<MissionData>,
           factionRulesResponse.json() as Promise<Record<string, FactionRule>>,
         ]);
+        if (!isEngineResponse(gameBody)) throw new Error('Game setup returned no game.');
+        const initialState = gameBody.game_state;
+        gameIdRef.current = gameBody.game_id;
+        setGameId(gameBody.game_id);
         setGameState(initialState);
         setMissionData(loadedMissionData);
         setFactionRules(loadedFactionRules);
         setSelectedMission(initialState.primary_mission);
+        setMissionMode(initialState.mission_mode);
         setSelectedDeploymentMap(initialState.deployment_map);
         const selectedMissionId = Object.entries(loadedMissionData.primary)
           .find(([, mission]) => mission.name === initialState.primary_mission)?.[0];
@@ -1002,9 +1268,6 @@ export default function GameBoard() {
             ? meleeRangeInches
             : weaponRangeInches
           : null;
-  const targetingRangePixels = targetingRangeInches === null
-    ? null
-    : targetingRangeInches * BOARD_PIXELS_PER_INCH;
 
   async function advancePhase() {
     if (!gameState) return;
@@ -1017,58 +1280,25 @@ export default function GameBoard() {
     const currentIndex = phases.indexOf(gameState.phase);
     const nextPhase = phases[currentIndex + 1];
     if (!nextPhase) return;
-    let updatedState: GameState;
-    if (nextPhase === 'Fight') {
-      try {
-        const response = await fetch('http://127.0.0.1:8000/api/engine/start-fight', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ...gameState, phase: 'Fight' }),
-        });
-        if (!response.ok) {
-          const errorBody: unknown = await response.json().catch(() => null);
-          const detail = typeof errorBody === 'object' && errorBody !== null && 'detail' in errorBody
-            ? String(errorBody.detail)
-            : `Fight phase setup failed with status ${response.status}.`;
-          throw new Error(detail);
-        }
-        updatedState = await response.json() as GameState;
-      } catch (requestError) {
-        console.error('Failed to initialize fight activations', requestError);
-        setError(requestError instanceof Error ? requestError.message : 'Could not initialize the Fight phase.');
-        return;
-      }
-    } else if (gameState.phase === 'Command' && nextPhase === 'Movement') {
-      try {
-        const response = await fetch('http://127.0.0.1:8000/api/engine/score-primary', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(gameState),
-        });
-        if (!response.ok) {
-          const errorBody: unknown = await response.json().catch(() => null);
-          const detail = typeof errorBody === 'object' && errorBody !== null && 'detail' in errorBody
-            ? String(errorBody.detail)
-            : `Primary scoring failed with status ${response.status}.`;
-          throw new Error(detail);
-        }
-        updatedState = await response.json() as GameState;
-      } catch (requestError) {
-        console.error('Failed to score primary objectives', requestError);
-        setError(requestError instanceof Error ? requestError.message : 'Could not score primary objectives.');
-        return;
-      }
-    } else {
-      updatedState = {
-        ...gameState,
-        phase: nextPhase,
-      };
+    // Every phase change happens on the server.
+    const phaseActions: Partial<Record<GamePhase, string>> = {
+      Movement: 'score-primary',
+      Shooting: 'start-shooting',
+      Charge: 'start-charge',
+      Fight: 'start-fight',
+    };
+    const action = phaseActions[nextPhase];
+    if (!action) return;
+    try {
+      await engineAction(action);
+    } catch (requestError) {
+      console.error(`Failed to start the ${nextPhase} phase`, requestError);
+      setError(requestError instanceof Error ? requestError.message : `Could not start the ${nextPhase} phase.`);
+      return;
     }
-    setGameState(updatedState);
     setSelectedUnit(null);
     setSelectedWeapon(null);
     setTargetingWarning(null);
-    setShowWeaponModal(false);
     setChargeUnit(null);
     setFightUnit(null);
     setChargeResolution(null);
@@ -1087,21 +1317,7 @@ export default function GameBoard() {
     setIsFinishingDeployment(true);
     setError(null);
     try {
-      const response = await fetch('http://127.0.0.1:8000/api/engine/finish-deployment', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(gameState),
-      });
-      if (!response.ok) {
-        const errorBody: unknown = await response.json().catch(() => null);
-        const detail = typeof errorBody === 'object' && errorBody !== null && 'detail' in errorBody
-          ? String(errorBody.detail)
-          : `Deployment handoff failed with status ${response.status}.`;
-        throw new Error(detail);
-      }
-
-      const updatedState = await response.json() as GameState;
-      setGameState(updatedState);
+      const { game_state: updatedState } = await engineAction('finish-deployment');
       setDeploymentUnit(null);
       setTargetingWarning(null);
       setHandoffMessage(updatedState.phase === 'Deployment'
@@ -1125,26 +1341,20 @@ export default function GameBoard() {
     setIsEndingTurn(true);
     setError(null);
     try {
-      const response = await fetch('http://127.0.0.1:8000/api/engine/end-turn', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(gameState),
+      const { game_state: nextState, coherency_log: coherencyLog = [] } =
+        await engineAction<{ coherency_log?: string[] }>('end-turn');
+      setFateDieForCharge(null);
+      coherencyLog.forEach(message => appendCombatLog('Movement', message));
+      nextState.aura_log?.forEach(event => {
+        appendCombatLog(
+          'Aura',
+          `${event.aura}: ${event.unit_name} healed ${event.healed} wound(s), now on ${event.new_wounds}.`,
+        );
       });
-      if (!response.ok) {
-        const errorBody: unknown = await response.json().catch(() => null);
-        const detail = typeof errorBody === 'object' && errorBody !== null && 'detail' in errorBody
-          ? String(errorBody.detail)
-          : `Turn handoff failed with status ${response.status}.`;
-        throw new Error(detail);
-      }
-
-      const nextState = await response.json() as GameState;
-      setGameState(nextState);
       setActiveDoctrine(null);
       setSelectedUnit(null);
       setSelectedWeapon(null);
       setTargetingWarning(null);
-      setShowWeaponModal(false);
       setChargeUnit(null);
       setFightUnit(null);
       setChargeResolution(null);
@@ -1169,24 +1379,7 @@ export default function GameBoard() {
     setIsTriggeringReanimation(true);
     setError(null);
     try {
-      const response = await fetch('http://127.0.0.1:8000/api/engine/trigger-reanimation', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(gameState),
-      });
-      if (!response.ok) {
-        const errorBody: unknown = await response.json().catch(() => null);
-        const detail = typeof errorBody === 'object' && errorBody !== null && 'detail' in errorBody
-          ? String(errorBody.detail)
-          : `Reanimation failed with status ${response.status}.`;
-        throw new Error(detail);
-      }
-
-      const result = await response.json() as {
-        game_state: GameState;
-        reanimation_log: ReanimationResult[];
-      };
-      setGameState(result.game_state);
+      const result = await engineAction<{ reanimation_log: ReanimationResult[] }>('trigger-reanimation');
       setReanimationLog(result.reanimation_log);
     } catch (requestError) {
       console.error('Failed to trigger Reanimation Protocols', requestError);
@@ -1203,8 +1396,8 @@ export default function GameBoard() {
       void triggerReanimation();
       return;
     }
-    if (activeFactionRuleKey === 'adeptus-astartes') {
-      if (!isCommandPhase || selectedDoctrine !== null) return;
+    if (requiresCommandChoice) {
+      if (!isCommandPhase || activeArmyRuleChoice !== null) return;
       setShowDoctrineModal(true);
       return;
     }
@@ -1213,20 +1406,7 @@ export default function GameBoard() {
       setIsActivatingArmyRule(true);
       setError(null);
       try {
-        const response = await fetch('http://127.0.0.1:8000/api/engine/activate-army-rule', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ...gameState, army_rule: 'waaagh' }),
-        });
-        if (!response.ok) {
-          const errorBody: unknown = await response.json().catch(() => null);
-          const detail = typeof errorBody === 'object' && errorBody !== null && 'detail' in errorBody
-            ? String(errorBody.detail)
-            : `WAAAGH! activation failed with status ${response.status}.`;
-          throw new Error(detail);
-        }
-        const activatedState = await response.json() as GameState;
-        setGameState(activatedState);
+        await engineAction('activate-army-rule', { army_rule: 'waaagh' });
         setHasUsedWaagh(true);
         setShowFactionRuleModal(true);
       } catch (requestError) {
@@ -1240,36 +1420,135 @@ export default function GameBoard() {
     setShowFactionRuleModal(true);
   }
 
-  async function selectDoctrine(doctrine: 'Assault' | 'Devastator' | 'Tactical') {
+  async function selectArmyRuleChoice(choice: string) {
     if (!gameState || isActivatingArmyRule) return;
     setIsActivatingArmyRule(true);
     setError(null);
+    const armyRule = activeFactionRuleKey === 'adeptus-custodes'
+      ? 'martial-katah'
+      : activeFactionRuleKey === 'adeptus-mechanicus'
+        ? 'doctrina-imperatives'
+        : activeFactionRuleKey === 'tyranids'
+          ? 'synaptic-imperatives'
+          : 'combat-doctrine';
     try {
-      const response = await fetch('http://127.0.0.1:8000/api/engine/activate-army-rule', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          ...gameState,
-          army_rule: 'combat-doctrine',
-          doctrine,
-        }),
+      const { game_state: activatedState } = await engineAction('activate-army-rule', {
+        army_rule: armyRule,
+        ...(armyRule === 'combat-doctrine' ? { doctrine: choice } : { choice }),
       });
-      if (!response.ok) {
-        const errorBody: unknown = await response.json().catch(() => null);
-        const detail = typeof errorBody === 'object' && errorBody !== null && 'detail' in errorBody
-          ? String(errorBody.detail)
-          : `Combat Doctrine activation failed with status ${response.status}.`;
-        throw new Error(detail);
-      }
-      const activatedState = await response.json() as GameState;
-      setGameState(activatedState);
       setActiveDoctrine(activatedState.active_doctrine);
       setShowDoctrineModal(false);
     } catch (requestError) {
-      console.error('Failed to activate Combat Doctrine', requestError);
-      setError(requestError instanceof Error ? requestError.message : 'Could not activate Combat Doctrine.');
+      console.error('Failed to select Army Rule', requestError);
+      setError(requestError instanceof Error ? requestError.message : 'Could not select the Army Rule.');
     } finally {
       setIsActivatingArmyRule(false);
+    }
+  }
+
+  async function rollOff() {
+    try {
+      const result = await engineAction<{ roll_off: { p1: number; p2: number; winner: number | null } }>('roll-off');
+      setRollOffState(result.roll_off);
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : 'Could not roll off.');
+    }
+  }
+
+  async function chooseDeploymentOrder(winnerRole: 'attacker' | 'defender') {
+    try {
+      await engineAction('choose-deployment-order', { winner_role: winnerRole });
+      setShowRollOffModal(false);
+      setRollOffState(null);
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : 'Could not set the deployment order.');
+    }
+  }
+
+  async function remainStationary(unit: BoardUnit) {
+    try {
+      await engineAction('remain-stationary', { unit_id: unit.instance_id });
+      appendCombatLog('Movement', `${unit.name} remained stationary.`);
+      setSelectedUnit(null);
+      setTargetingWarning(null);
+    } catch (requestError) {
+      setTargetingWarning(requestError instanceof Error ? requestError.message : 'Could not hold that unit in place.');
+    }
+  }
+
+  // The server rolls the Advance once; asking again returns the same roll.
+  async function declareAdvance(unit: BoardUnit) {
+    try {
+      const result = await engineAction<{
+        advance_roll: number | null;
+        d6_result: number | null;
+        advance_bonus: number;
+        movement_allowance: number;
+      }>(
+        'declare-advance',
+        { unit_id: unit.instance_id },
+      );
+      const bonus = result.advance_bonus;
+      setMoveAction({
+        type: 'advance',
+        bonus,
+        roll: result.d6_result,
+        totalMovement: result.movement_allowance,
+      });
+      setDeploymentUnit(null);
+      setMovingUnit(unit);
+      setSelectedUnit(null);
+      setTargetingWarning(
+        `${result.d6_result === null ? 'Move! Move! Move!' : `Advance Roll: ${result.d6_result}`}. `
+          + `Movement: ${result.movement_allowance}".`,
+      );
+    } catch (requestError) {
+      setTargetingWarning(requestError instanceof Error ? requestError.message : 'Could not Advance.');
+    }
+  }
+
+  function getMovementAllowance(unit: BoardUnit) {
+    if (moveAction.type !== 'advance') return unit.movement;
+    const empowerBonus = unit.turn_buffs.includes('empower-advance-charge') ? 1 : 0;
+    return unit.movement + moveAction.bonus + empowerBonus;
+  }
+
+  function canTeleportUnit(unit: BoardUnit) {
+    return unit.is_deployed
+      && !unit.is_in_reserves
+      && !unit.is_embarked
+      && unit.current_wounds > 0
+      && unit.embarked_units.length === 0;
+  }
+
+  function toggleTeleportUnit(unit: BoardUnit) {
+    if (!canTeleportUnit(unit)) return;
+    setTeleportSelection(current => {
+      if (current.includes(unit.instance_id)) {
+        return current.filter(id => id !== unit.instance_id);
+      }
+      return current.length < 3 ? [...current, unit.instance_id] : current;
+    });
+  }
+
+  async function submitTeleportAssault(instanceIds: string[]) {
+    if (!gameState || isUsingTeleportAssault) return;
+    setIsUsingTeleportAssault(true);
+    setError(null);
+    try {
+      const { game_state: updatedState } = await engineAction('teleport-assault', { instance_ids: instanceIds });
+      setTeleportSelection([]);
+      setSelectedUnit(null);
+      [...updatedState.player_1_units, ...updatedState.player_2_units]
+        .filter(unit => instanceIds.includes(unit.instance_id))
+        .forEach(unit => {
+          appendCombatLog('Reserves', `Teleport Assault: ${unit.name} teleported into Reserves.`);
+        });
+    } catch (requestError) {
+      console.error('Failed to use Teleport Assault', requestError);
+      setError(requestError instanceof Error ? requestError.message : 'Could not use Teleport Assault.');
+    } finally {
+      setIsUsingTeleportAssault(false);
     }
   }
 
@@ -1294,7 +1573,7 @@ export default function GameBoard() {
     );
     const destinationX = (destinationCenterX - UNIT_CENTER_OFFSET_PIXELS) / BOARD_PIXELS_PER_INCH;
     const destinationY = (destinationCenterY - UNIT_CENTER_OFFSET_PIXELS) / BOARD_PIXELS_PER_INCH;
-    const movementAllowance = movingUnit.movement + (moveAction.type === 'advance' ? moveAction.bonus : 0);
+    const movementAllowance = getMovementAllowance(movingUnit);
     const distancePixels = Math.hypot(
       destinationCenterX - (
         movingUnit.x * BOARD_PIXELS_PER_INCH + UNIT_CENTER_OFFSET_PIXELS
@@ -1379,72 +1658,25 @@ export default function GameBoard() {
       return;
     }
 
-    const enemyUnits = movingUnit.team === 1
-      ? gameState.player_2_units
-      : gameState.player_1_units;
-    const movesThroughEnemyEngagementRange = enemyUnits.some(enemy => {
-      if (!enemy.is_deployed || enemy.current_wounds <= 0) return false;
-      const startDistance = Math.hypot(movingStartX - enemy.x, movingStartY - enemy.y);
-      const destinationDistance = Math.hypot(destinationX - enemy.x, destinationY - enemy.y);
-      if (startDistance <= 1) {
-        const movingOutward = (
-          (movingStartX - enemy.x) * (destinationX - movingStartX)
-          + (movingStartY - enemy.y) * (destinationY - movingStartY)
-        ) >= 0;
-        return destinationDistance <= 1 || !movingOutward;
-      }
-      return segmentIntersectsCircle(
-        movingStartX,
-        movingStartY,
-        destinationX,
-        destinationY,
-        enemy.x,
-        enemy.y,
-        1,
-      );
-    });
-    if (movesThroughEnemyEngagementRange) {
-      const message = "Cannot move through an enemy unit's Engagement Range.";
-      setTargetingWarning(message);
-      window.alert(message);
-      return;
-    }
-
-    if (moveAction.type === 'fall-back') {
-      const isWithinEnemyEngagementRange = enemyUnits.some(enemy =>
-        enemy.is_deployed
-        && enemy.current_wounds > 0
-        && Math.hypot(destinationX - enemy.x, destinationY - enemy.y) <= 1
-      );
-      if (isWithinEnemyEngagementRange) {
-        setTargetingWarning('Fall Back must end more than 1" from every enemy unit.');
-        return;
-      }
-    }
-
+    // A move may pass through enemy Engagement Range. Only where every model ends up
+    // matters, and the server checks that model by model; a rejected move stays put
+    // and its reason is shown below.
     try {
-      const response = await fetch('http://127.0.0.1:8000/api/engine/move-unit', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          ...gameState,
-          unit_id: movingUnit.instance_id,
-          x: destinationX,
-          y: destinationY,
-          advance_move: moveAction.type === 'advance',
-          fall_back: moveAction.type === 'fall-back',
-          movement_bonus: moveAction.bonus,
-        }),
+      // The Advance roll is held by the server, so only the destination is sent.
+      await engineAction('move-unit', {
+        unit_id: movingUnit.instance_id,
+        x: destinationX,
+        y: destinationY,
+        advance_move: moveAction.type === 'advance',
+        fall_back: moveAction.type === 'fall-back',
       });
-      if (!response.ok) {
-        const errorBody: unknown = await response.json().catch(() => null);
-        const detail = typeof errorBody === 'object' && errorBody !== null && 'detail' in errorBody
-          ? String(errorBody.detail)
-          : `Unit movement failed with status ${response.status}.`;
-        throw new Error(detail);
+      if (moveAction.type === 'advance') {
+        appendCombatLog(
+          'Movement',
+          `${movingUnit.name} Advanced ${moveAction.roll ?? moveAction.bonus}" `
+            + `(Total Move: ${moveAction.totalMovement ?? movementAllowance}").`,
+        );
       }
-
-      setGameState(await response.json() as GameState);
       setTargetingWarning(null);
       setMovingUnit(null);
       setMoveAction({ type: 'normal', bonus: 0 });
@@ -1457,37 +1689,26 @@ export default function GameBoard() {
     }
   }
 
-  function embarkPassenger(passengerId: string) {
+  async function embarkPassenger(passengerId: string) {
     if (!gameState || !selectedUnit || selectedUnit.capacity <= 0) return;
     const passenger = units.find(unit => unit.instance_id === passengerId);
     if (!passenger || !nearbyEmbarkCandidates.some(unit => unit.instance_id === passengerId)) return;
+    const transport = selectedUnit;
 
-    const updatedTransport = {
-      ...selectedUnit,
-      embarked_units: [...selectedUnit.embarked_units, passenger.instance_id],
-    };
-    const updatedPassenger = {
-      ...passenger,
-      is_embarked: true,
-      is_deployed: false,
-      x: selectedUnit.x,
-      y: selectedUnit.y,
-    };
-    const updateUnits = (teamUnits: BoardUnit[]) => teamUnits.map(unit =>
-      unit.instance_id === selectedUnit.instance_id
-        ? updatedTransport
-        : unit.instance_id === passenger.instance_id
-          ? updatedPassenger
-          : unit
-    );
-    setGameState({
-      ...gameState,
-      player_1_units: updateUnits(gameState.player_1_units),
-      player_2_units: updateUnits(gameState.player_2_units),
-    });
-    setSelectedUnit(updatedTransport);
-    setTargetingWarning(null);
-    appendCombatLog('Movement', `${passenger.name} embarked aboard ${selectedUnit.name}.`);
+    try {
+      const { game_state: updatedState } = await engineAction('embark', {
+        transport_id: transport.instance_id,
+        passenger_id: passenger.instance_id,
+      });
+      setSelectedUnit(
+        [...updatedState.player_1_units, ...updatedState.player_2_units]
+          .find(unit => unit.instance_id === transport.instance_id) ?? null,
+      );
+      setTargetingWarning(null);
+      appendCombatLog('Movement', `${passenger.name} embarked aboard ${transport.name}.`);
+    } catch (requestError) {
+      setTargetingWarning(requestError instanceof Error ? requestError.message : 'Could not embark that unit.');
+    }
   }
 
   function disembarkPassengers() {
@@ -1506,7 +1727,7 @@ export default function GameBoard() {
     setTargetingWarning(null);
   }
 
-  function placeDisembarkingPassenger(pointerX: number, pointerY: number) {
+  async function placeDisembarkingPassenger(pointerX: number, pointerY: number) {
     if (!gameState || !disembarkingUnit || !disembarkingTransport) return;
     const centerX = Math.min(
       BOARD_WIDTH - UNIT_CENTER_OFFSET_PIXELS,
@@ -1546,108 +1767,36 @@ export default function GameBoard() {
       return;
     }
 
-    const transportMoved = disembarkingTransport.has_moved
-      && !disembarkingTransport.remained_stationary;
-    const updatedPassenger = {
-      ...disembarkingUnit,
-      x,
-      y,
-      is_deployed: true,
-      is_embarked: false,
-      is_in_reserves: false,
-      has_moved: disembarkingUnit.has_moved || transportMoved,
-      cannot_charge_this_turn: transportMoved,
-    };
-    const updatedTransport = {
-      ...disembarkingTransport,
-      embarked_units: disembarkingTransport.embarked_units.filter(
-        passengerId => passengerId !== disembarkingUnit.instance_id,
-      ),
-    };
-    const updateUnits = (teamUnits: BoardUnit[]) => teamUnits.map(unit => {
-      if (unit.instance_id === updatedTransport.instance_id) return updatedTransport;
-      if (unit.instance_id === updatedPassenger.instance_id) return updatedPassenger;
-      return unit;
-    });
-    setGameState({
-      ...gameState,
-      player_1_units: updateUnits(gameState.player_1_units),
-      player_2_units: updateUnits(gameState.player_2_units),
-    });
-    if (selectedUnit?.instance_id === updatedTransport.instance_id) {
-      setSelectedUnit(updatedTransport);
+    const transport = disembarkingTransport;
+    const passenger = disembarkingUnit;
+    let transportMoved: boolean;
+    try {
+      const result = await engineAction<{ transport_moved: boolean }>('disembark', {
+        transport_id: transport.instance_id,
+        passenger_id: passenger.instance_id,
+        x,
+        y,
+      });
+      transportMoved = result.transport_moved;
+      if (selectedUnit?.instance_id === transport.instance_id) {
+        setSelectedUnit(
+          [...result.game_state.player_1_units, ...result.game_state.player_2_units]
+            .find(unit => unit.instance_id === transport.instance_id) ?? null,
+        );
+      }
+    } catch (requestError) {
+      setTargetingWarning(requestError instanceof Error ? requestError.message : 'Could not disembark that unit.');
+      return;
     }
     setTargetingWarning(null);
     appendCombatLog(
       'Movement',
-      `${updatedPassenger.name} disembarked from ${updatedTransport.name}`
+      `${passenger.name} disembarked from ${transport.name}`
         + (transportMoved ? ' and cannot charge this turn.' : '.'),
     );
     const remaining = disembarkQueue.slice(1);
     setDisembarkQueue(remaining);
     if (remaining.length === 0) setDisembarkTransportId(null);
-  }
-
-  function getBoardPointerPosition(
-    board: HTMLDivElement,
-    clientX: number,
-    clientY: number,
-  ) {
-    const bounds = board.getBoundingClientRect();
-    const offsetParent = board.offsetParent;
-    if (!(offsetParent instanceof HTMLElement)) {
-      throw new Error('Battlefield board has no camera viewport offset parent.');
-    }
-
-    const parentBounds = offsetParent.getBoundingClientRect();
-    const boardLayoutLeft = parentBounds.left
-      + offsetParent.clientLeft
-      + board.offsetLeft
-      - offsetParent.scrollLeft;
-    const boardLayoutTop = parentBounds.top
-      + offsetParent.clientTop
-      + board.offsetTop
-      - offsetParent.scrollTop;
-    const styles = window.getComputedStyle(board);
-    const transform = new DOMMatrixReadOnly(styles.transform);
-    const [originX, originY] = styles.transformOrigin
-      .split(' ')
-      .map(value => Number.parseFloat(value));
-    const projectedX = clientX - bounds.left + (bounds.left - boardLayoutLeft) - originX;
-    const projectedY = clientY - bounds.top + (bounds.top - boardLayoutTop) - originY;
-    const [a, b, c, d, e, f, g, h, i] = [
-      transform.m11, transform.m21, transform.m41,
-      transform.m12, transform.m22, transform.m42,
-      transform.m14, transform.m24, transform.m44,
-    ];
-    const determinant = a * (e * i - f * h)
-      - b * (d * i - f * g)
-      + c * (d * h - e * g);
-    if (Math.abs(determinant) < Number.EPSILON) {
-      throw new Error('Battlefield camera transform is not invertible.');
-    }
-
-    const inverse = [
-      (e * i - f * h) / determinant,
-      (c * h - b * i) / determinant,
-      (b * f - c * e) / determinant,
-      (f * g - d * i) / determinant,
-      (a * i - c * g) / determinant,
-      (c * d - a * f) / determinant,
-      (d * h - e * g) / determinant,
-      (b * g - a * h) / determinant,
-      (a * e - b * d) / determinant,
-    ];
-    const localX = inverse[0] * projectedX + inverse[1] * projectedY + inverse[2];
-    const localY = inverse[3] * projectedX + inverse[4] * projectedY + inverse[5];
-    const localW = inverse[6] * projectedX + inverse[7] * projectedY + inverse[8];
-    const borderLeft = Number.parseFloat(styles.borderLeftWidth);
-    const borderTop = Number.parseFloat(styles.borderTopWidth);
-
-    return {
-      x: localX / localW + originX - borderLeft,
-      y: localY / localW + originY - borderTop,
-    };
   }
 
   async function deployUnitAtPosition(
@@ -1744,7 +1893,6 @@ export default function GameBoard() {
     }
 
     const deploymentPayload = {
-      ...gameState,
       unit_id: unit.instance_id,
       x: left / BOARD_PIXELS_PER_INCH,
       y: top / BOARD_PIXELS_PER_INCH,
@@ -1753,27 +1901,13 @@ export default function GameBoard() {
       `[Deployment] sending placement | unit=${unit.instance_id} | center=${pointerX},${pointerY} | coordinates=${deploymentPayload.x},${deploymentPayload.y}`,
     );
     try {
-      const response = await fetch('http://127.0.0.1:8000/api/engine/deploy-unit', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(deploymentPayload),
-      });
-      if (!response.ok) {
-        const errorBody: unknown = await response.json().catch(() => null);
-        const detail = typeof errorBody === 'object' && errorBody !== null && 'detail' in errorBody
-          ? String(errorBody.detail)
-          : `Unit deployment failed with status ${response.status}.`;
-        throw new Error(detail);
-      }
-
-      const updatedGameState = await response.json() as GameState;
+      const { game_state: updatedGameState } = await engineAction('deploy-unit', deploymentPayload);
       const updatedUnits = unit.team === 1
         ? updatedGameState.player_1_units
         : updatedGameState.player_2_units;
       const deployedUnit = updatedUnits.find(
         updatedUnit => updatedUnit.instance_id === unit.instance_id,
       );
-      setGameState(updatedGameState);
       console.log(
         `[Deployment] placement accepted | unit=${unit.instance_id} | center=${pointerX},${pointerY} | stored=${deployedUnit ? `${deployedUnit.x},${deployedUnit.y}` : 'missing'}`,
       );
@@ -1830,7 +1964,7 @@ export default function GameBoard() {
       return;
     }
     if (disembarkingUnit) {
-      placeDisembarkingPassenger(x, y);
+      void placeDisembarkingPassenger(x, y);
       return;
     }
     if (fightMovePhase && fightMoveUnit) {
@@ -1840,31 +1974,13 @@ export default function GameBoard() {
     if (movingUnit) void moveUnitToPosition(x, y);
   }
 
-  async function completeFightActivation(state: GameState, unitId: string) {
-    const response = await fetch('http://127.0.0.1:8000/api/engine/fight-activation', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...state, unit_id: unitId }),
-    });
-    if (!response.ok) {
-      const errorBody: unknown = await response.json().catch(() => null);
-      const detail = typeof errorBody === 'object' && errorBody !== null && 'detail' in errorBody
-        ? String(errorBody.detail)
-        : `Fight activation failed with status ${response.status}.`;
-      throw new Error(detail);
-    }
-    const completedState = await response.json() as GameState;
-    setGameState(completedState);
+  async function completeFightActivation(unitId: string) {
+    const { game_state: completedState } = await engineAction('fight-activation', { unit_id: unitId });
     setFightMovePhase(null);
     setFightMoveUnit(null);
     setFightUnit(null);
     setAttackingUnit(null);
     setAttackWeapon(null);
-    setFightPileInUnitIds(current => {
-      const next = new Set(current);
-      next.delete(unitId);
-      return next;
-    });
     return completedState;
   }
 
@@ -1883,41 +1999,23 @@ export default function GameBoard() {
     const destinationY = (destinationCenterY - UNIT_CENTER_OFFSET_PIXELS) / BOARD_PIXELS_PER_INCH;
 
     try {
-      const response = await fetch('http://127.0.0.1:8000/api/engine/fight-move', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          ...gameState,
-          unit_id: fightMoveUnit.instance_id,
-          x: destinationX,
-          y: destinationY,
-          move_type: fightMovePhase,
-        }),
+      const { game_state: movedState } = await engineAction('fight-move', {
+        unit_id: fightMoveUnit.instance_id,
+        x: destinationX,
+        y: destinationY,
+        move_type: fightMovePhase,
       });
-      if (!response.ok) {
-        const errorBody: unknown = await response.json().catch(() => null);
-        const detail = typeof errorBody === 'object' && errorBody !== null && 'detail' in errorBody
-          ? String(errorBody.detail)
-          : `Fight move failed with status ${response.status}.`;
-        throw new Error(detail);
-      }
-
-      const movedState = await response.json() as GameState;
       const movedUnit = [...movedState.player_1_units, ...movedState.player_2_units]
         .find(unit => unit.instance_id === fightMoveUnit.instance_id);
       if (!movedUnit) throw new Error('The moved unit was missing from the updated game state.');
       setTargetingWarning(null);
       if (fightMovePhase === 'pile-in') {
-        setGameState(movedState);
-        setFightUnit(movedUnit);
-        setAttackingUnit(movedUnit);
-        setFightPileInUnitIds(current => new Set(current).add(movedUnit.instance_id));
         setFightMoveUnit(null);
         setFightMovePhase(null);
         return;
       }
 
-      await completeFightActivation(movedState, movedUnit.instance_id);
+      await completeFightActivation(movedUnit.instance_id);
     } catch (requestError) {
       console.error('Failed to complete Fight move', requestError);
       setTargetingWarning(
@@ -1929,14 +2027,17 @@ export default function GameBoard() {
   async function skipFightMove() {
     if (!fightMoveUnit || !fightMovePhase || !gameState) return;
     if (fightMovePhase === 'pile-in') {
-      setFightUnit(fightMoveUnit);
-      setFightPileInUnitIds(current => new Set(current).add(fightMoveUnit.instance_id));
-      setFightMoveUnit(null);
-      setFightMovePhase(null);
+      try {
+        await engineAction('fight-pile-in', { finish_player: true });
+        setFightMoveUnit(null);
+        setFightMovePhase(null);
+      } catch (requestError) {
+        setTargetingWarning(requestError instanceof Error ? requestError.message : 'Could not skip Pile-In moves.');
+      }
       return;
     }
     try {
-      await completeFightActivation(gameState, fightMoveUnit.instance_id);
+      await completeFightActivation(fightMoveUnit.instance_id);
       setTargetingWarning(null);
     } catch (requestError) {
       console.error('Failed to complete Fight activation', requestError);
@@ -1965,7 +2066,13 @@ export default function GameBoard() {
         return;
       }
 
-      const distanceInches = Math.hypot(unit.x - targetingUnit.x, unit.y - targetingUnit.y);
+      // Shooting, charges and Grenades measure between the closest models, as the server does.
+      // Melee targeting keeps the unit-centre Engagement Range check the server uses.
+      const isMeleeTargeting = isFightTargeting
+        || (selectedWeapon !== null && String(selectedWeapon.range).toLowerCase() === 'melee');
+      const distanceInches = isMeleeTargeting
+        ? Math.hypot(unit.x - targetingUnit.x, unit.y - targetingUnit.y)
+        : getClosestModelDistance(targetingUnit, unit);
       const isInRange = targetingRangeInches !== null
         && distanceInches <= targetingRangeInches;
       if (!isInRange) {
@@ -2002,8 +2109,13 @@ export default function GameBoard() {
     const isSelectable = gameState.phase !== 'Deployment'
       && (
         gameState.phase === 'Fight'
-          ? gameState.fight_available_unit_ids.includes(unit.instance_id)
-            && unit.team === gameState.fight_active_player
+          ? (
+            gameState.fight_pile_in_player !== null
+              ? gameState.fight_pile_in_unit_ids.includes(unit.instance_id)
+                && unit.team === gameState.fight_pile_in_player
+              : gameState.fight_available_unit_ids.includes(unit.instance_id)
+                && unit.team === gameState.fight_active_player
+          )
           : unit.team === gameState.active_player
       );
     if (!isSelectable) return;
@@ -2022,82 +2134,40 @@ export default function GameBoard() {
     setTargetingWarning(null);
   }
 
-  function handleDeploymentDrop(event: DragEvent<HTMLDivElement>) {
-    event.preventDefault();
-    const transferredUnitId = event.dataTransfer.getData('text/plain');
-    const unitId = transferredUnitId || deploymentUnit?.instance_id || '';
-    console.log(
-      `[Deployment] board drop handler | phase=${gameState?.phase ?? 'unknown'} | transferId=${transferredUnitId || 'empty'} | fallbackId=${deploymentUnit?.instance_id ?? 'none'} | resolvedId=${unitId || 'none'}`,
-    );
-    if (!gameState) return;
-    const activeUnits = gameState.active_player === 1
-      ? gameState.player_1_units
-      : gameState.player_2_units;
-    const unit = activeUnits.find(candidate =>
-      candidate.instance_id === unitId && !candidate.is_deployed
-    ) ?? activeUnits.find(candidate =>
-      candidate.instance_id === deploymentUnit?.instance_id && !candidate.is_deployed
-    );
-    if (!unit) return;
-    selectDeploymentUnit(unit);
-
-    const pointer = getBoardPointerPosition(
-      event.currentTarget,
-      event.clientX,
-      event.clientY,
-    );
-    void deployUnitAtPosition(unit, pointer.x, pointer.y);
-  }
-
   async function resolveChargeAgainst(
     target: BoardUnit,
     overwatchDecision: 'pending' | 'yes' | 'no' = 'pending',
   ) {
     if (!chargeUnit || !gameState || isResolvingCharge) return;
 
-    const distance = Math.hypot(target.x - chargeUnit.x, target.y - chargeUnit.y);
+    // Shown in the charge log; the server measures the same closest-model gap.
+    const distance = getClosestModelDistance(chargeUnit, target);
     setIsResolvingCharge(true);
     setTargetingWarning(null);
     setError(null);
     try {
-      const response = await fetch('http://127.0.0.1:8000/api/engine/charge', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          ...gameState,
-          attacker_id: chargeUnit.instance_id,
-          attacker_name: chargeUnit.name,
-          target_id: target.instance_id,
-          target_name: target.name,
-          distance,
-          overwatch_decision: overwatchDecision,
-        }),
-      });
-      if (!response.ok) {
-        const errorBody: unknown = await response.json().catch(() => null);
-        const detail = typeof errorBody === 'object' && errorBody !== null && 'detail' in errorBody
-          ? String(errorBody.detail)
-          : `Charge resolution failed with status ${response.status}.`;
-        throw new Error(detail);
-      }
-
-      const result = await response.json() as {
+      // The server measures the distance and uses the die it reserved.
+      const result = await engineAction<{
         overwatch_prompt: boolean;
         overwatch_result?: CombatResult | null;
         charge_result?: ChargeResult | null;
         heroic_intervention_candidates?: HeroicInterventionCandidate[];
-        game_state?: GameState;
-      };
+        secondary_objectives_completed?: SecondaryObjectiveCompletion[];
+      }>('charge', {
+        attacker_id: chargeUnit.instance_id,
+        target_id: target.instance_id,
+        overwatch_decision: overwatchDecision,
+        use_reserved_die: fateDieForCharge !== null,
+      });
       if (result.overwatch_prompt) {
         setOverwatchPrompt({ target, distance });
         return;
       }
+      // An Overwatch reaction comes first, so keep the reserved die for the charge roll.
+      if (result.charge_result) setFateDieForCharge(null);
 
-      if (!result.game_state) {
-        throw new Error('Charge response did not include the resolved game state.');
-      }
-
-      setGameState(result.game_state);
+      logCultAmbushes(result.game_state);
+      reportSecondaryObjectiveCompletions(result.secondary_objectives_completed);
       setOverwatchPrompt(null);
       if (result.overwatch_result && !result.charge_result) {
         showCombatVisuals(result.overwatch_result, target, chargeUnit);
@@ -2138,7 +2208,9 @@ export default function GameBoard() {
           target,
           chargingUnitDestroyed: !result.game_state.player_1_units
             .concat(result.game_state.player_2_units)
-            .some(unit => unit.instance_id === chargeUnit.instance_id && unit.current_wounds > 0),
+            .some(unit => unit.instance_id === chargeUnit.instance_id
+              && unit.current_wounds > 0
+              && !unit.is_in_reserves),
         });
         return;
       }
@@ -2161,7 +2233,7 @@ export default function GameBoard() {
         resolvedCharge.rolls.length === 2
           ? `${chargeUnit.name} charged ${target.name}: ${resolvedCharge.success ? 'successful' : 'failed'} `
             + `(${resolvedCharge.rolls[0]} + ${resolvedCharge.rolls[1]} = ${resolvedCharge.total}; `
-            + `${distance.toFixed(1)}" required).`
+            + `${Math.max(0, distance - 2).toFixed(1)}" to reach Engagement Range).`
           : `${chargeUnit.name} could not complete its charge against ${target.name} after Overwatch destroyed it.`,
       );
       setChargeUnit(null);
@@ -2179,29 +2251,11 @@ export default function GameBoard() {
     setIsResolvingHeroicIntervention(true);
     setError(null);
     try {
-      const response = await fetch(
-        'http://127.0.0.1:8000/api/engine/heroic-intervention',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            ...gameState,
-            charged_unit_id: chargeResolution.target_id,
-            charging_unit_id: chargeResolution.attacker_id,
-            character_id: character.instance_id,
-          }),
-        },
-      );
-      if (!response.ok) {
-        const errorBody: unknown = await response.json().catch(() => null);
-        const detail = typeof errorBody === 'object' && errorBody !== null && 'detail' in errorBody
-          ? String(errorBody.detail)
-          : `Heroic Intervention failed with status ${response.status}.`;
-        throw new Error(detail);
-      }
-
-      const updatedState = await response.json() as GameState;
-      setGameState(updatedState);
+      await engineAction('heroic-intervention', {
+        charged_unit_id: chargeResolution.target_id,
+        charging_unit_id: chargeResolution.attacker_id,
+        character_id: character.instance_id,
+      });
       setChargeResolution(null);
       appendCombatLog(
         'Charge',
@@ -2219,6 +2273,20 @@ export default function GameBoard() {
     }
   }
 
+  // The unit fires every ranged weapon, so the player only picks a target.
+  function beginShooting(unit: BoardUnit) {
+    const targetingProfile = getVolleyTargetingProfile(unit);
+    if (!targetingProfile) {
+      setTargetingWarning(`${unit.name} has no ranged weapons.`);
+      return;
+    }
+    setSelectedWeapon(targetingProfile);
+    setTargetingWarning(null);
+    setAttackingUnit(unit);
+    setAttackWeapon(null);
+    setSelectedUnit(null);
+  }
+
   function beginFight(unit: BoardUnit) {
     if (!gameState?.fight_available_unit_ids.includes(unit.instance_id)) {
       setTargetingWarning('That unit cannot activate yet. Resolve eligible Fights First units and alternate activations.');
@@ -2234,120 +2302,124 @@ export default function GameBoard() {
     setTargetingWarning(null);
     setAttackingUnit(unit);
     setAttackWeapon(meleeWeapon);
-    if (fightPileInUnitIds.has(unit.instance_id)) {
-      setFightUnit(unit);
-      setFightMoveUnit(null);
-      setFightMovePhase(null);
-    } else {
-      setFightUnit(null);
-      setFightMoveUnit(unit);
-      setFightMovePhase('pile-in');
-    }
+    setFightUnit(unit);
+    setFightMoveUnit(null);
+    setFightMovePhase(null);
     setSelectedUnit(null);
   }
 
-  async function rollDice() {
-    if (!gameState || !attackingUnit || !targetUnit || !attackWeapon) return;
+  function beginPileIn(unit: BoardUnit) {
+    if (
+      gameState?.fight_pile_in_player !== unit.team
+      || !gameState.fight_pile_in_unit_ids.includes(unit.instance_id)
+    ) return;
+    setFightMoveUnit(unit);
+    setFightMovePhase('pile-in');
+    setSelectedUnit(null);
+  }
 
-    const attachedLeader = [...gameState.player_1_units, ...gameState.player_2_units].find(
-      unit => unit.is_attached_leader
-        && unit.attached_to === attackingUnit.instance_id
-        && unit.current_wounds > 0,
-    );
+  async function declareCharge(unit: BoardUnit) {
+    try {
+      const { charge_rolls: rolls } = await engineAction<{ charge_rolls: number[] }>(
+        'declare-charge',
+        { attacker_id: unit.instance_id },
+      );
+      setChargeUnit(unit);
+      setTargetingWarning(null);
+      appendCombatLog(
+        'Charge',
+        `${unit.name} rolled ${rolls[0]} + ${rolls[1]} = ${rolls[0] + rolls[1]} for its charge.`,
+      );
+      window.alert(`Charge Roll: ${rolls[0]} + ${rolls[1]} = ${rolls[0] + rolls[1]}`);
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : 'Could not roll the charge.');
+    }
+  }
+
+  async function rollDice(darkPactChoice: 'Lethal Hits' | 'Sustained Hits' | null = null) {
+    if (!gameState || !attackingUnit || !targetUnit) return;
+    const attackerRoster = attackingUnit.team === 2
+      ? PRESET_ORK_ROSTER
+      : playerRoster ?? demoRoster1;
+    const attackerFactionId = attackerRoster.faction_id;
+    if (getFactionRuleKey(attackerFactionId) === 'chaos-space-marines' && darkPactChoice === null) {
+      setShowDarkPactModal(true);
+      return;
+    }
+
+    // Only a melee attack names its weapon. A ranged attack sends no weapon, and the
+    // server fires every ranged weapon the unit carries.
+    let weaponIndex: number | null = null;
+    if (attackWeapon) {
+      weaponIndex = attackingUnit.weapons.findIndex(weapon =>
+        weapon === attackWeapon || JSON.stringify(weapon) === JSON.stringify(attackWeapon),
+      );
+      if (weaponIndex < 0) {
+        setCombatError(`${attackingUnit.name} does not carry ${attackWeapon.name}.`);
+        return;
+      }
+    }
     setCombatError(null);
     setIsRolling(true);
     try {
-      const response = await fetch('http://127.0.0.1:8000/api/engine/shoot', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          attacker_id: attackingUnit.instance_id,
-          attacker_name: attackingUnit.name,
-          attacker_model_count: attackingUnit.model_count,
-          attacker_leader_name: attachedLeader?.name ?? null,
-          attacker_leader_keywords: attachedLeader?.keywords ?? [],
-          attacker_has_attached_character: Boolean(
-            attachedLeader?.keywords.some(keyword => keyword.toUpperCase() === 'CHARACTER'),
-          ),
-          attacker_detachment_id: attackingUnit.team === 1
-            ? gameState.player_1_detachment_id
-            : gameState.player_2_detachment_id,
-          attacker_keywords: attackingUnit.keywords,
-          attacker_enhancement: attackingUnit.enhancement,
-          attacker_attacks_bonus: attackingUnit.attacks_bonus,
-          attacker_has_advanced: attackingUnit.has_advanced,
-          waaagh_active: gameState.waaagh_active,
-          active_doctrine: gameState.active_doctrine,
-          target_id: targetUnit.instance_id,
-          target_name: targetUnit.name,
-          target_is_attached_leader: targetUnit.is_attached_leader,
-          target_bodyguard_alive: (
-            targetUnit.is_attached_leader
-            && gameState.player_1_units.concat(gameState.player_2_units).some(
-              unit => unit.instance_id === targetUnit.attached_to && unit.current_wounds > 0,
-            )
-          ) || gameState.player_1_units.concat(gameState.player_2_units).some(unit =>
-            unit.team === targetUnit.team
-            && unit.instance_id !== targetUnit.instance_id
-            && unit.current_wounds > 0
-            && unit.is_deployed
-            && !unit.keywords.some(keyword => keyword.toUpperCase() === 'CHARACTER')
-            && Math.hypot(
-              (unit.x - targetUnit.x) * BOARD_PIXELS_PER_INCH,
-              (unit.y - targetUnit.y) * BOARD_PIXELS_PER_INCH,
-            ) <= 30
-          ),
-          target_toughness: targetUnit.toughness,
-          target_save: targetUnit.save,
-          target_current_wounds: targetUnit.current_wounds,
-          target_max_wounds: targetUnit.max_wounds,
-          target_model_count: targetUnit.model_count,
-          target_wounds_per_model: targetUnit.wounds_per_model,
-          target_invulnerable_save: targetUnit.invulnerable_save,
-          target_feel_no_pain: targetUnit.feel_no_pain,
-          target_keywords: targetUnit.keywords,
-          target_enhancement: targetUnit.enhancement,
-          attacker_x: attackingUnit.x,
-          attacker_y: attackingUnit.y,
-          target_x: targetUnit.x,
-          target_y: targetUnit.y,
-          target_has_character_keyword: targetUnit.keywords.some(
-            keyword => keyword.toUpperCase() === 'CHARACTER',
-          ),
-          terrain: gameState.terrain,
-          weapon: attackWeapon,
-        }),
+      // The server reads every stat, position and modifier from its own state.
+      const result = await engineAction<{
+        combat_result: CombatResult & {
+          dark_pact?: {
+            choice: string;
+            rolls: number[];
+            passed: boolean;
+            mortal_damage: number;
+          } | null;
+        };
+      }>('shoot', {
+        attacker_id: attackingUnit.instance_id,
+        target_id: targetUnit.instance_id,
+        ...(weaponIndex === null ? {} : { weapon_index: weaponIndex }),
+        dark_pact_choice: darkPactChoice,
       });
-      if (!response.ok) {
-        const errorBody: unknown = await response.json().catch(() => null);
-        const detail = typeof errorBody === 'object' && errorBody !== null && 'detail' in errorBody
-          ? String(errorBody.detail)
-          : `Shooting resolution failed with status ${response.status}.`;
-        throw new Error(detail);
+      const combat = result.combat_result;
+      showCombatVisuals(combat, attackingUnit, targetUnit);
+      setShowDarkPactModal(false);
+      setAttackingUnit(
+        [...result.game_state.player_1_units, ...result.game_state.player_2_units]
+          .find(unit => unit.instance_id === attackingUnit.instance_id) ?? attackingUnit,
+      );
+      if (combat.dark_pact) {
+        appendCombatLog(
+          'Army Rule',
+          `Dark Pact (${combat.dark_pact.choice}): rolled ${combat.dark_pact.rolls.join(' + ')}, `
+            + (combat.dark_pact.passed
+              ? 'passed.'
+              : `failed and suffered ${combat.dark_pact.mortal_damage} mortal wound(s).`),
+        );
       }
-
-      const result = await response.json() as CombatResult;
-      showCombatVisuals(result, attackingUnit, targetUnit);
-      const isMelee = String(attackWeapon.range).toLowerCase() === 'melee';
-      appendCombatLog(
-        isMelee ? 'Fight' : 'Shooting',
-        result.mortal_wounds > 0
-          ? `${attackingUnit.name} inflicted ${result.mortal_wounds} Mortal Wounds on ${targetUnit.name}; `
-            + `${result.damage} damage remained after Feel No Pain.`
-          : `${attackingUnit.name} ${isMelee ? 'fought' : 'shot'} ${targetUnit.name}. `
-            + `${result.hits} Hits, ${result.wounds} Wounds, ${result.failed_saves} Failed Saves. `
-            + `${result.damage} damage dealt.`,
-      );
-      setCombatResult(result);
-      setCombatStep(
-        result.hit_rolls.length === 0 && result.mortal_wounds > 0 ? 'mortal' : 'hit',
-      );
+      setCombatResult(combat);
+      setMiracleRoll(null);
+      setCombatStep(combat.revealed_stage === 'save' ? 'mortal' : 'hit');
       setCombatRerollsUsed({ hit: false, wound: false, save: false });
     } catch (requestError) {
-      console.error('Failed to resolve shooting attack', requestError);
-      setCombatError(requestError instanceof Error ? requestError.message : 'Could not resolve the shooting attack.');
+      console.error('Failed to resolve the attack', requestError);
+      setCombatError(requestError instanceof Error ? requestError.message : 'Could not resolve the attack.');
     } finally {
       setIsRolling(false);
+    }
+  }
+
+  // Ask the server to show the next stage of dice; it keeps later dice hidden until then.
+  async function revealCombatStep(nextStep: 'wound' | 'save') {
+    if (!combatResult || isRerollingDice) return;
+    setCombatError(null);
+    setIsRerollingDice(true);
+    try {
+      const result = await engineAction<{ combat_result: CombatResult }>('combat-step');
+      setCombatResult({ ...result.combat_result, weapon_keywords: combatResult.weapon_keywords });
+      setMiracleRoll(null);
+      setCombatStep(nextStep);
+    } catch (requestError) {
+      setCombatError(requestError instanceof Error ? requestError.message : 'Could not reveal the next rolls.');
+    } finally {
+      setIsRerollingDice(false);
     }
   }
 
@@ -2384,6 +2456,175 @@ export default function GameBoard() {
     return state.active_player === 1 ? state.player_1_cp : state.player_2_cp;
   }
 
+  function canUseActOfFaith(unit: BoardUnit | null) {
+    if (!gameState || !unit || gameState.miracle_dice_player !== unit.team) return false;
+    return gameState.miracle_dice_pool.length > 0
+      && !gameState.acts_of_faith_used.includes(
+        `${gameState.turn}:${gameState.active_player}:${gameState.phase}:${unit.instance_id}`,
+      );
+  }
+
+  async function spendMiracleDieOnCombat(step: CombatRollStep, dieIndex: number) {
+    const rerollingPlayer = getCombatRerollPlayer(step);
+    const actingUnit = step === 'save' ? targetUnit : attackingUnit;
+    if (
+      !gameState
+      || !combatResult
+      || !attackingUnit
+      || !targetUnit
+      || !actingUnit
+      || rerollingPlayer === undefined
+      || isRerollingDice
+    ) return;
+    const results = step === 'hit'
+      ? combatResult.hit_results
+      : step === 'wound'
+        ? combatResult.wound_results
+        : combatResult.save_results;
+    if (miracleRoll?.step !== step || miracleRoll.index >= results.length) return;
+
+    setCombatError(null);
+    setIsRerollingDice(true);
+    try {
+      const body = await engineAction<{ combat_result: CombatResult; value: number }>('miracle-combat-roll', {
+        stage: step,
+        die_index: dieIndex,
+        roll_index: miracleRoll.index,
+      });
+      showCombatVisuals(body.combat_result, attackingUnit, targetUnit);
+      setCombatResult({ ...body.combat_result, weapon_keywords: combatResult.weapon_keywords });
+      setMiracleRoll(null);
+      appendCombatLog('Army Rule', `Act of Faith: ${actingUnit.name} replaced a ${step} roll with a ${body.value}.`);
+    } catch (requestError) {
+      console.error('Failed to spend a Miracle Die', requestError);
+      setCombatError(requestError instanceof Error ? requestError.message : 'Could not spend that Miracle Die.');
+    } finally {
+      setIsRerollingDice(false);
+    }
+  }
+
+  function miracleDieClass(step: CombatRollStep, index: number) {
+    const actingUnit = step === 'save' ? targetUnit : attackingUnit;
+    if (!canUseActOfFaith(actingUnit)) return '';
+    return miracleRoll?.step === step && miracleRoll.index === index
+      ? ' miracle-selectable miracle-selected'
+      : ' miracle-selectable';
+  }
+
+  function miracleDieProps(step: CombatRollStep, index: number) {
+    const actingUnit = step === 'save' ? targetUnit : attackingUnit;
+    if (!canUseActOfFaith(actingUnit)) return {};
+    const select = () => setMiracleRoll({ step, index });
+    return {
+      role: 'button',
+      tabIndex: 0,
+      'aria-pressed': miracleRoll?.step === step && miracleRoll.index === index,
+      onClick: select,
+      onKeyDown: (event: { key: string; preventDefault: () => void }) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault();
+          select();
+        }
+      },
+    };
+  }
+
+  /**
+   * One stage's dice. A volley shows one labelled row per weapon, with that weapon's
+   * own target and total. Dice keep their index in the combined list, which is the
+   * index the server expects for Miracle Dice.
+   */
+  function renderCombatDice(step: CombatRollStep) {
+    if (!combatResult) return null;
+    const rollsOf = (result: CombatResult | WeaponCombatResult) => (
+      step === 'hit' ? result.hit_rolls : step === 'wound' ? result.wound_rolls : result.save_rolls
+    );
+    const resultsOf = (result: CombatResult | WeaponCombatResult) => (
+      step === 'hit' ? result.hit_results : step === 'wound' ? result.wound_results : result.save_results
+    );
+    const summaryOf = (weapon: WeaponCombatResult) => (
+      step === 'hit'
+        ? `${pluralize(weapon.hits, 'HIT')} · NEED ${weapon.hit_target}+`
+        : step === 'wound'
+          ? `${pluralize(weapon.wounds, 'WOUND')} · NEED ${weapon.wound_target}+`
+          : `${weapon.failed_saves} FAILED · SAVE ${weapon.save_target}+ · ${weapon.damage} DMG`
+    );
+    const weapons = (combatResult.weapon_results?.length ?? 0) > 1 ? combatResult.weapon_results ?? [] : [];
+    const groups = weapons.length > 0
+      ? weapons.map(weapon => ({
+          key: weapon.weapon_name,
+          label: `${weapon.weapon_name.toUpperCase()}${weapon.models_firing ? ` ×${weapon.models_firing}` : ''}`,
+          summary: summaryOf(weapon),
+          rolls: rollsOf(weapon),
+          results: resultsOf(weapon),
+        }))
+      : [{ key: 'all', label: null, summary: null, rolls: rollsOf(combatResult), results: resultsOf(combatResult) }];
+    const successLabel = step === 'hit' ? 'hit' : step === 'wound' ? 'wound' : 'saved';
+    const failureLabel = step === 'hit' ? 'miss' : step === 'wound' ? 'failed' : 'failed';
+    const emptyLabel = step === 'hit' ? 'NO ATTACKS TO ROLL' : step === 'wound' ? 'NO HITS TO WOUND' : 'NO WOUNDS TO SAVE';
+    let offset = 0;
+    return groups.map((group, groupIndex) => {
+      const start = offset;
+      offset += group.rolls.length;
+      return (
+        <div key={`${step}-${group.key}-${groupIndex}`} className="game-dice-weapon-group">
+          {group.label && (
+            <p className="game-dice-weapon-label">
+              <strong>{group.label}</strong>
+              <span>{group.summary}</span>
+            </p>
+          )}
+          <div className="game-dice-row">
+            {group.rolls.map((roll, localIndex) => {
+              const index = start + localIndex;
+              const succeeded = group.results[localIndex];
+              return (
+                <span
+                  key={`${step}-${index}`}
+                  className={`game-die ${succeeded ? (step === 'save' ? 'save-success' : 'success') : 'failure'}${miracleDieClass(step, index)}`}
+                  {...miracleDieProps(step, index)}
+                  aria-label={`${group.label ? `${group.key} ` : ''}${step} roll ${roll}: ${succeeded ? successLabel : failureLabel}`}
+                >
+                  {roll}
+                </span>
+              );
+            })}
+            {group.rolls.length === 0 && (
+              <span className="game-dice-empty">{group.label ? 'NO DICE' : emptyLabel}</span>
+            )}
+          </div>
+        </div>
+      );
+    });
+  }
+
+  function renderMiracleDice(step: CombatRollStep) {
+    if (!gameState || !combatResult) return null;
+    const actingUnit = step === 'save' ? targetUnit : attackingUnit;
+    if (!canUseActOfFaith(actingUnit)) return null;
+    return (
+      <div className="game-miracle-dice" aria-label="Miracle Dice">
+        <span>
+          ACT OF FAITH: {miracleRoll?.step === step
+            ? 'NOW CHOOSE A MIRACLE DIE TO REPLACE THE SELECTED ROLL'
+            : 'CLICK A ROLL ABOVE TO REPLACE IT'}
+        </span>
+        <div className="game-turn-controls">
+          {gameState.miracle_dice_pool.map((value, index) => (
+            <button
+              key={`miracle-${index}-${value}`}
+              type="button"
+              disabled={isRerollingDice || miracleRoll?.step !== step}
+              onClick={() => void spendMiracleDieOnCombat(step, index)}
+            >
+              {value}
+            </button>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
   async function rerollCombatDice(step: CombatRollStep) {
     const rerollingPlayer = getCombatRerollPlayer(step);
     if (
@@ -2407,66 +2648,11 @@ export default function GameBoard() {
     setCombatError(null);
     setIsRerollingDice(true);
     try {
-      const response = await fetch('http://127.0.0.1:8000/api/engine/combat-reroll', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          stage: step,
-          rerolling_player: rerollingPlayer,
-          player_1_cp: gameState.player_1_cp,
-          player_2_cp: gameState.player_2_cp,
-          attack_rolls: combatResult.attack_rolls,
-          hit_rolls: combatResult.hit_rolls,
-          hit_results: combatResult.hit_results,
-          hit_target: combatResult.hit_target,
-          wound_rolls: combatResult.wound_rolls,
-          wound_results: combatResult.wound_results,
-          wound_target: combatResult.wound_target,
-          save_rolls: combatResult.save_rolls,
-          save_results: combatResult.save_results,
-          save_target: combatResult.save_target,
-          damage_per_wound: combatResult.damage_per_wound,
-          damage_characteristic: combatResult.damage_characteristic,
-          damage_rolls: combatResult.damage_rolls,
-          damage_values: combatResult.damage_values,
-          target_current_wounds: targetUnit.current_wounds,
-          target_model_count: targetUnit.model_count,
-          target_wounds_per_model: targetUnit.wounds_per_model,
-          target_feel_no_pain: targetUnit.feel_no_pain,
-          lethal_wounds: combatResult.lethal_wounds,
-          mortal_wounds: combatResult.mortal_wounds,
-          mortal_damage: combatResult.mortal_damage,
-          mortal_wound_dice: combatResult.mortal_wound_dice,
-          fnp_rolls: combatResult.fnp_rolls,
-          fnp_results: combatResult.fnp_results,
-          weapon_keywords: attackWeapon?.keywords ?? [],
-          modifiers: combatResult.modifiers,
-          attacker_name: attackingUnit.name,
-          target_name: targetUnit.name,
-        }),
-      });
-      if (!response.ok) {
-        const errorBody: unknown = await response.json().catch(() => null);
-        const detail = typeof errorBody === 'object' && errorBody !== null && 'detail' in errorBody
-          ? String(errorBody.detail)
-          : `Combat re-roll failed with status ${response.status}.`;
-        throw new Error(detail);
-      }
-
-      const rerolledResult = await response.json() as CombatResult & {
-        player_1_cp: number;
-        player_2_cp: number;
-      };
-      showCombatVisuals(rerolledResult, attackingUnit, targetUnit);
-      setCombatResult(rerolledResult);
+      const rerolled = await engineAction<{ combat_result: CombatResult }>('combat-reroll', { stage: step });
+      showCombatVisuals(rerolled.combat_result, attackingUnit, targetUnit);
+      setCombatResult({ ...rerolled.combat_result, weapon_keywords: combatResult.weapon_keywords });
+      setMiracleRoll(null);
       setCombatRerollsUsed(current => ({ ...current, [step]: true }));
-      setGameState(current => current
-        ? {
-          ...current,
-          player_1_cp: rerolledResult.player_1_cp,
-          player_2_cp: rerolledResult.player_2_cp,
-        }
-        : current);
       setStratagemToast('Command Re-roll used!');
     } catch (requestError) {
       console.error(`Failed to re-roll ${step} dice`, requestError);
@@ -2482,28 +2668,11 @@ export default function GameBoard() {
     setIsResolvingGrenade(true);
     setError(null);
     try {
-      const response = await fetch('http://127.0.0.1:8000/api/engine/grenade', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          ...gameState,
-          attacker_id: attacker.instance_id,
-          target_id: target.instance_id,
-        }),
+      const result = await engineAction<{ grenade_result: GrenadeResult }>('grenade', {
+        attacker_id: attacker.instance_id,
+        target_id: target.instance_id,
       });
-      if (!response.ok) {
-        const errorBody: unknown = await response.json().catch(() => null);
-        const detail = typeof errorBody === 'object' && errorBody !== null && 'detail' in errorBody
-          ? String(errorBody.detail)
-          : `Grenade resolution failed with status ${response.status}.`;
-        throw new Error(detail);
-      }
-
-      const result = await response.json() as {
-        game_state: GameState;
-        grenade_result: GrenadeResult;
-      };
-      setGameState(result.game_state);
+      logCultAmbushes(result.game_state);
       if (result.grenade_result.damage > 0) {
         setDamageEffect({
           id: ++combatVisualIdRef.current,
@@ -2544,60 +2713,158 @@ export default function GameBoard() {
     return player === 1 ? state.player_1_cp : state.player_2_cp;
   }
 
+  async function spendMiracleDieOnCharge(dieIndex: number) {
+    if (!gameState || !chargeUnit || isSpendingResource) return;
+    setIsSpendingResource(true);
+    try {
+      const body = await engineAction<{ value: number }>('spend-miracle-die', {
+        die_index: dieIndex,
+        unit_id: chargeUnit.instance_id,
+      });
+      setFateDieForCharge(body.value);
+      appendCombatLog('Army Rule', `Act of Faith: ${chargeUnit.name} will use a ${body.value} on its charge roll.`);
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : 'Could not spend a Miracle Die.');
+    } finally {
+      setIsSpendingResource(false);
+    }
+  }
+
+  async function spendPainTokens(buff: 'advance-charge' | 'melee-hit') {
+    if (!gameState || !selectedUnit || isSpendingResource) return;
+    const unitId = selectedUnit.instance_id;
+    setIsSpendingResource(true);
+    try {
+      const { game_state: updatedState } = await engineAction('spend-pain-tokens', { unit_id: unitId, buff });
+      setSelectedUnit(
+        [...updatedState.player_1_units, ...updatedState.player_2_units]
+          .find(unit => unit.instance_id === unitId) ?? null,
+      );
+      appendCombatLog('Army Rule', `Power from Pain: ${selectedUnit.name} was Empowered.`);
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : 'Could not spend Pain Tokens.');
+    } finally {
+      setIsSpendingResource(false);
+    }
+  }
+
+  async function issueOrder(order: 'Take Aim!' | 'Move! Move! Move!') {
+    if (!gameState || !orderOfficer || !orderTarget || isSpendingResource) return;
+    setIsSpendingResource(true);
+    setError(null);
+    try {
+      await engineAction('issue-order', {
+        officer_id: orderOfficer.instance_id,
+        target_id: orderTarget.instance_id,
+        order,
+      });
+      setSelectedUnit(null);
+      setOrderOfficerId(null);
+      setOrderTargetId(null);
+      appendCombatLog('Army Rule', `${orderOfficer.name} ordered ${orderTarget.name}: ${order}`);
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : 'Could not issue that Order.');
+    } finally {
+      setIsSpendingResource(false);
+    }
+  }
+
+  async function spendFateDie(dieIndex: number) {
+    if (!gameState || isSpendingResource || gameState.fate_dice_player !== gameState.active_player) return;
+    setIsSpendingResource(true);
+    try {
+      const body = await engineAction<{ value: number }>('spend-fate-die', { die_index: dieIndex, roll_type: 'charge' });
+      setFateDieForCharge(body.value);
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : 'Could not spend a Fate Die.');
+    } finally {
+      setIsSpendingResource(false);
+    }
+  }
+
+  async function spendBloodTithe(buff: 'feel-no-pain' | 'charge') {
+    if (!gameState || isSpendingResource || gameState.blood_tithe_player !== gameState.active_player) return;
+    setIsSpendingResource(true);
+    try {
+      await engineAction('spend-blood-tithe', { buff });
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : 'Could not spend Blood Tithe points.');
+    } finally {
+      setIsSpendingResource(false);
+    }
+  }
+
   async function applyDamage() {
     if (!combatResult || !targetUnit || !gameState || combatStep === 'resolve') return;
+    const target = targetUnit;
+    const attacker = attackingUnit;
+    const result = combatResult;
+    const previousStep = combatStep;
+    const isMelee = String(attackWeapon?.range).toLowerCase() === 'melee';
 
     setCombatStep('resolve');
-    const damageApplied = Math.min(targetUnit.current_wounds, combatResult.damage);
-    const remainingWounds = Math.max(0, targetUnit.current_wounds - damageApplied);
+    let outcome: EngineResponse & {
+      damage_applied: number;
+      target_destroyed: boolean;
+      secondary_objectives_completed: SecondaryObjectiveCompletion[];
+    };
+    try {
+      outcome = await engineAction<{
+        damage_applied: number;
+        target_destroyed: boolean;
+        secondary_objectives_completed: SecondaryObjectiveCompletion[];
+      }>('apply-damage');
+    } catch (requestError) {
+      console.error('Failed to apply damage', requestError);
+      setCombatStep(previousStep);
+      setCombatError(requestError instanceof Error ? requestError.message : 'Could not apply damage.');
+      return;
+    }
+    const updatedState = outcome.game_state;
+    const damageApplied = outcome.damage_applied;
+    // Report what the server says is left rather than working it out here.
+    const remainingWounds = [...updatedState.player_1_units, ...updatedState.player_2_units]
+      .find((unit) => unit.instance_id === target.instance_id)?.current_wounds ?? 0;
+    reportSecondaryObjectiveCompletions(outcome.secondary_objectives_completed);
+
+    appendCombatLog(
+      isMelee ? 'Fight' : 'Shooting',
+      result.mortal_wounds > 0
+        ? `${attacker?.name ?? 'An attack'} inflicted ${result.mortal_wounds} Mortal Wounds on ${target.name}; `
+          + `${result.damage} damage remained after Feel No Pain.`
+        : `${attacker?.name ?? 'An attack'} ${isMelee ? 'fought' : 'shot'} ${target.name}. `
+          + `${result.hits} Hits, ${result.wounds} Wounds, ${result.failed_saves} Failed Saves. `
+          + `${result.damage} damage dealt.`
+          + (describeWeaponBreakdown(result) ? ` (${describeWeaponBreakdown(result)})` : ''),
+    );
     if (damageApplied > 0) {
       setDamageEffect({
         id: ++combatVisualIdRef.current,
-        x: targetUnit.x,
-        y: targetUnit.y,
+        x: target.x,
+        y: target.y,
         amount: damageApplied,
-        unitName: targetUnit.name,
-        team: targetUnit.team,
-        died: remainingWounds === 0,
+        unitName: target.name,
+        team: target.team,
+        died: outcome.target_destroyed,
       });
-    }
-    if (damageApplied > 0) {
       appendCombatLog(
         'Damage',
-        `${targetUnit.name} took ${damageApplied} damage from ${attackingUnit?.name ?? 'an attack'}`
-          + (remainingWounds === 0
+        `${target.name} took ${damageApplied} damage from ${attacker?.name ?? 'an attack'}`
+          + (outcome.target_destroyed
             ? ' and was destroyed.'
             : `; ${remainingWounds} wound(s) remain.`),
       );
     }
-    const updateUnits = (units: BoardUnit[]) => units
-      .map(unit => {
-        if (unit.instance_id !== targetUnit.instance_id) return unit;
-        if (remainingWounds <= 0) return null;
-        return {
-          ...unit,
-          current_wounds: remainingWounds,
-          model_count: Math.ceil(remainingWounds / Math.max(1, unit.wounds_per_model)),
-        };
-      })
-      .filter((unit): unit is BoardUnit => unit !== null);
-    const updatedState: GameState = {
-      ...gameState,
-      player_1_units: updateUnits(gameState.player_1_units),
-      player_2_units: updateUnits(gameState.player_2_units),
-    };
+    logCultAmbushes(updatedState);
 
-    if (String(attackWeapon?.range).toLowerCase() === 'melee' && attackingUnit) {
+    if (isMelee && attacker) {
       const updatedAttacker = [...updatedState.player_1_units, ...updatedState.player_2_units]
-        .find(unit => unit.instance_id === attackingUnit.instance_id);
+        .find(unit => unit.instance_id === attacker.instance_id);
       if (updatedAttacker) {
         setFightMoveUnit(updatedAttacker);
         setFightMovePhase('consolidation');
       }
       setFightUnit(null);
-      setGameState(updatedState);
-    } else {
-      setGameState(updatedState);
     }
 
     setTargetUnit(null);
@@ -2610,7 +2877,7 @@ export default function GameBoard() {
   }
 
   return (
-    <main className="game-board-screen">
+    <main className="game-board-screen" data-game-id={gameId ?? undefined}>
       <nav className="game-command-rail" aria-label="Battlefield stations">
         <a className="game-rail-brand" href="/game" aria-label="Warscribe 40K Battlefield Cogitator">
           <span className="game-rail-brand-mark" aria-hidden="true">⌘</span>
@@ -2621,7 +2888,7 @@ export default function GameBoard() {
         </a>
         <span className="game-rail-status">TELEMETRY FEED <b>●</b></span>
         <a className="game-rail-link active" href="#sim-battlefield">
-          <span aria-hidden="true">▦</span> BATTLEFIELD GRID
+          <span aria-hidden="true">▦</span> 3D BATTLEFIELD
         </a>
         <a className="game-rail-link" href="#sim-unit-inspector">
           <span aria-hidden="true">▤</span> DATACARD SLATE
@@ -2669,7 +2936,8 @@ export default function GameBoard() {
             <span className="game-inspector-kicker">MISSION CONTROL // PRE-BATTLE TRANSMISSION</span>
             <h2 id="game-setup-title">PRE-GAME BRIEFING</h2>
             <p className="game-setup-intro">
-              Confirm the mission, deployment map, and two secondary objectives before deployment.
+              Confirm the generated primary mission and deployment map. Matched Play uses the current placeholder
+              disposition matrix; Open Play rolls on the five-mission table. Secondary missions are drawn during each Command phase.
             </p>
 
             <label className="game-deployment-map-select">
@@ -2692,72 +2960,65 @@ export default function GameBoard() {
             <div className="game-briefing-columns">
               <div className="game-briefing-file-list">
                 <section className="game-briefing-file-section" aria-labelledby="game-missions-heading">
-                  <h3 id="game-missions-heading">MISSION FILES</h3>
-                  {missions.map(mission => (
+                  <h3 id="game-missions-heading">MISSION GENERATION</h3>
+                  <label className="game-deployment-map-select">
+                    <span>MISSION MODE</span>
+                    <select
+                      value={missionMode}
+                      disabled={isDrawingPrimaryMission}
+                      onChange={event => changeMissionMode(event.currentTarget.value as MissionMode)}
+                    >
+                      <option value="Matched Play">Matched Play</option>
+                      <option value="Open Play">Open Play</option>
+                    </select>
+                  </label>
+                  <p className="game-briefing-selected-note">
+                    Player 1: {playerRoster?.force_disposition ?? 'Take and Hold'}
+                    {' · '}Player 2: {PRESET_ORK_ROSTER.force_disposition ?? 'Purge the Foe'}
+                  </p>
+                  {missionMode === 'Open Play' && (
                     <button
                       type="button"
-                      key={mission.id}
-                      className={`game-briefing-file${selectedMission === mission.name ? ' selected' : ''}${viewedBriefingItem.type === 'mission' && viewedBriefingItem.id === mission.id ? ' viewing' : ''}`}
-                      aria-pressed={selectedMission === mission.name}
-                      onClick={() => {
-                        setSelectedMission(mission.name);
-                        setViewedBriefingItem({ type: 'mission', id: mission.id });
-                      }}
+                      className="game-draw-mission"
+                      disabled={isDrawingPrimaryMission || !missionData}
+                      onClick={() => void generatePrimaryMission('Open Play')}
                     >
-                      <span className="game-briefing-file-icon" aria-hidden="true">▤</span>
-                      <span>{mission.name}</span>
-                      {selectedMission === mission.name && <span className="game-briefing-file-check" aria-label="Selected">✓</span>}
+                      {isDrawingPrimaryMission ? 'ROLLING MISSION TABLE...' : 'DRAW MISSION'}
                     </button>
-                  ))}
+                  )}
                 </section>
 
-                <section className="game-briefing-file-section" aria-labelledby="game-secondaries-heading">
-                  <h3 id="game-secondaries-heading">SECONDARY FILES <span>SELECT 2</span></h3>
-                  {secondaries.map(secondary => {
-                    const isSelected = selectedSecondaries.includes(secondary.name);
-                    const isAtSelectionLimit = !isSelected && selectedSecondaries.length >= 2;
-                    return (
-                      <button
-                        type="button"
-                        key={secondary.id}
-                        className={`game-briefing-file${isSelected ? ' selected' : ''}${viewedBriefingItem.type === 'secondary' && viewedBriefingItem.id === secondary.id ? ' viewing' : ''}`}
-                        aria-pressed={isSelected}
-                        disabled={isAtSelectionLimit}
-                        onClick={() => {
-                          toggleSecondary(secondary.name);
-                          setViewedBriefingItem({ type: 'secondary', id: secondary.id });
-                        }}
-                      >
-                        <span className="game-briefing-file-icon" aria-hidden="true">
-                          {isSelected ? '☑' : '□'}
-                        </span>
-                        <span>{secondary.name}</span>
-                        {isSelected && <span className="game-briefing-file-check" aria-label="Selected">✓</span>}
-                      </button>
-                    );
-                  })}
+                <section className="game-briefing-file-section">
+                  <h3>SECONDARY MISSION DECK</h3>
+                  <p className="game-briefing-selected-note">
+                    You will be prompted to draw two cards at the start of your Command phase.
+                  </p>
                 </section>
               </div>
 
               <aside className="game-briefing-details" aria-live="polite" aria-label="Mission and objective details">
                 <span className="game-inspector-kicker">
-                  {viewedMission ? 'MISSION DOSSIER' : 'SECONDARY DOSSIER'}
+                  {missionMode === 'Matched Play' ? 'MATCHED PLAY MISSION' : 'OPEN PLAY MISSION'}
                 </span>
                 <h3>{viewedItem.name}</h3>
+                {missionMode === 'Matched Play' && (
+                  <p className="game-briefing-disposition-note">
+                    Matched Play missions are determined by the combination of both players' Force Dispositions.
+                  </p>
+                )}
                 <p>{viewedItem.desc}</p>
-                {viewedMission && selectedMission === viewedMission.name && (
-                  <span className="game-briefing-selected-note">MISSION SELECTED</span>
-                )}
-                {viewedSecondary && selectedSecondaries.includes(viewedSecondary.name) && (
-                  <span className="game-briefing-selected-note">OBJECTIVE SELECTED</span>
-                )}
+                <span className="game-briefing-selected-note">
+                  {missionMode === 'Matched Play'
+                    ? 'GENERATED FROM BOTH FORCE DISPOSITIONS'
+                    : 'DRAWN FROM THE OPEN PLAY MISSION TABLE'}
+                </span>
               </aside>
             </div>
 
             <button
               type="button"
               className="game-begin-deployment"
-              disabled={selectedSecondaries.length !== 2 || !missionData || isStartingDeployment}
+              disabled={!missionData || isStartingDeployment}
               onClick={beginDeployment}
             >
               {isStartingDeployment ? 'INITIALIZING DEPLOYMENT...' : 'BEGIN DEPLOYMENT'}
@@ -2774,8 +3035,8 @@ export default function GameBoard() {
             <h2 id="roll-off-title">Roll-Off for Attacker / Defender</h2>
             {!rollOffState ? (
               <>
-                <p>Each player rolls a D6. The higher roll decides who takes the first deployment and who attacks second.</p>
-                <button type="button" className="game-begin-deployment" onClick={() => setRollOffState({ p1: Math.floor(Math.random() * 6) + 1, p2: Math.floor(Math.random() * 6) + 1, winner: null })}>ROLL D6</button>
+                <p>Each player rolls a D6. The winner chooses who deploys first. Player 1 always takes the first turn.</p>
+                <button type="button" className="game-begin-deployment" onClick={() => void rollOff()}>ROLL D6</button>
               </>
             ) : (
               <>
@@ -2789,39 +3050,17 @@ export default function GameBoard() {
                     <span className="game-weapon-option-stats"><span>Rolled {rollOffState.p2}</span></span>
                   </div>
                 </div>
-                <p>{rollOffState.p1 === rollOffState.p2 ? 'Tie! Re-roll the dice.' : `Player ${rollOffState.p1 > rollOffState.p2 ? 1 : 2} wins the roll-off.`}</p>
-                {rollOffState.p1 !== rollOffState.p2 && (
+                <p>{rollOffState.winner === null ? 'Tie! Re-roll the dice.' : `Player ${rollOffState.winner} wins the roll-off.`}</p>
+                {rollOffState.winner === null ? (
+                  <button type="button" className="game-begin-deployment" onClick={() => void rollOff()}>RE-ROLL</button>
+                ) : (
                   <div className="game-turn-controls">
-                    <button type="button" className="game-begin-deployment" onClick={() => {
-                      const winner = rollOffState.p1 > rollOffState.p2 ? 1 : 2;
-                      const loser = 3 - winner;
-                      const attackerId = winner;
-                      const defenderId = loser;
-                      const nextState = {
-                        ...gameState,
-                        attacker_id: attackerId,
-                        defender_id: defenderId,
-                        active_player: attackerId === 2 ? 2 : 1,
-                      };
-                      setGameState(nextState);
-                      setShowRollOffModal(false);
-                      setRollOffState(null);
-                    }}>Player {rollOffState.p1 > rollOffState.p2 ? 1 : 2} chooses ATTACKER</button>
-                    <button type="button" className="game-next-phase" onClick={() => {
-                      const winner = rollOffState.p1 > rollOffState.p2 ? 1 : 2;
-                      const loser = 3 - winner;
-                      const attackerId = loser;
-                      const defenderId = winner;
-                      const nextState = {
-                        ...gameState,
-                        attacker_id: attackerId,
-                        defender_id: defenderId,
-                        active_player: attackerId === 2 ? 2 : 1,
-                      };
-                      setGameState(nextState);
-                      setShowRollOffModal(false);
-                      setRollOffState(null);
-                    }}>Player {rollOffState.p1 > rollOffState.p2 ? 1 : 2} chooses DEFENDER</button>
+                    <button type="button" className="game-begin-deployment" onClick={() => void chooseDeploymentOrder('attacker')}>
+                      Player {rollOffState.winner} chooses ATTACKER
+                    </button>
+                    <button type="button" className="game-next-phase" onClick={() => void chooseDeploymentOrder('defender')}>
+                      Player {rollOffState.winner} chooses DEFENDER
+                    </button>
                   </div>
                 )}
               </>
@@ -2933,6 +3172,113 @@ export default function GameBoard() {
             <div className="game-active-cp" aria-label={`${getActivePlayerCP(gameState)} command points`}>
               CP: {getActivePlayerCP(gameState)}
             </div>
+            {activeFactionRuleKey === 'aeldari'
+              && gameState.fate_dice_player === gameState.active_player && (
+              <div className="game-active-resource" aria-label="Fate Dice">
+                <span>FATE DICE</span>
+                <div className="game-turn-controls">
+                  {gameState.fate_dice_pool.map((value, index) => (
+                    <button
+                      key={`fate-${index}-${value}`}
+                      type="button"
+                      className="game-next-phase"
+                      disabled={isSpendingResource || gameState.phase !== 'Charge' || fateDieForCharge !== null}
+                      title="Use this Fate Die for the next charge roll"
+                      onClick={() => void spendFateDie(index)}
+                    >
+                      {value}
+                    </button>
+                  ))}
+                </div>
+                {fateDieForCharge !== null && <strong>CHARGE DIE: {fateDieForCharge}</strong>}
+              </div>
+            )}
+            {activeFactionRuleKey === 'world-eaters'
+              && gameState.blood_tithe_player === gameState.active_player && (
+              <div className="game-active-resource" aria-label="Blood Tithe resources">
+                <strong>BLOOD TITHE: {gameState.blood_tithe_points}</strong>
+                <div className="game-turn-controls">
+                  <button
+                    type="button"
+                    className="game-next-phase"
+                    disabled={isSpendingResource || gameState.blood_tithe_points < 1}
+                    onClick={() => void spendBloodTithe('feel-no-pain')}
+                  >
+                    SPEND 1 · 6+ FNP
+                  </button>
+                  <button
+                    type="button"
+                    className="game-next-phase"
+                    disabled={isSpendingResource || gameState.blood_tithe_points < 2}
+                    onClick={() => void spendBloodTithe('charge')}
+                  >
+                    SPEND 2 · +1 CHARGE
+                  </button>
+                </div>
+              </div>
+            )}
+            {activeFactionRuleKey === 'adepta-sororitas'
+              && gameState.miracle_dice_player === gameState.active_player && (
+              <div className="game-active-resource" aria-label="Miracle Dice">
+                <span>MIRACLE DICE</span>
+                <div className="game-turn-controls">
+                  {gameState.miracle_dice_pool.map((value, index) => (
+                    <button
+                      key={`miracle-hud-${index}-${value}`}
+                      type="button"
+                      className="game-next-phase"
+                      disabled={
+                        isSpendingResource
+                        || gameState.phase !== 'Charge'
+                        || fateDieForCharge !== null
+                        || !canUseActOfFaith(chargeUnit)
+                      }
+                      title="Declare a charge, then use this Miracle Die for the charge roll"
+                      onClick={() => void spendMiracleDieOnCharge(index)}
+                    >
+                      {value}
+                    </button>
+                  ))}
+                </div>
+                {fateDieForCharge !== null && <strong>CHARGE DIE: {fateDieForCharge}</strong>}
+              </div>
+            )}
+            {activeFactionRuleKey === 'drukhari'
+              && gameState.pain_player === gameState.active_player && (
+              <div className="game-active-resource" aria-label="Pain Tokens">
+                <strong>PAIN TOKENS: {gameState.pain_tokens}</strong>
+                <div className="game-turn-controls">
+                  <button
+                    type="button"
+                    className="game-next-phase"
+                    disabled={
+                      isSpendingResource
+                      || gameState.pain_tokens < 1
+                      || !selectedUnit
+                      || selectedUnit.team !== gameState.active_player
+                    }
+                    title="Select one of your units, then Empower it"
+                    onClick={() => void spendPainTokens('advance-charge')}
+                  >
+                    EMPOWER 1 · +1 ADV/CHARGE
+                  </button>
+                  <button
+                    type="button"
+                    className="game-next-phase"
+                    disabled={
+                      isSpendingResource
+                      || gameState.pain_tokens < 2
+                      || !selectedUnit
+                      || selectedUnit.team !== gameState.active_player
+                    }
+                    title="Select one of your units, then Empower it"
+                    onClick={() => void spendPainTokens('melee-hit')}
+                  >
+                    EMPOWER 2 · +1 MELEE HIT
+                  </button>
+                </div>
+              </div>
+            )}
             {selectedDoctrine && (
               <div className="game-active-doctrine" role="status">
                 DOCTRINE: {selectedDoctrine.toUpperCase()}
@@ -2964,6 +3310,101 @@ export default function GameBoard() {
                     {' / '}{activeUnits.length} ACTIVE
                   </strong>
                 </div>
+                <section className="game-secondary-hand" aria-label={`Player ${gameState.active_player} secondary missions`}>
+                  <div className="game-secondary-heading">
+                    <strong>SECONDARY MISSIONS</strong>
+                    <span>{gameState.secondary_hand.length} / 2</span>
+                  </div>
+                  {gameState.secondary_hand.length > 0 ? (
+                    <ul>
+                      {gameState.secondary_hand.map(card => (
+                        <li key={card.id}>
+                          <button
+                            type="button"
+                            className="game-secondary-card"
+                            onClick={() => setSelectedSecondary(card)}
+                          >
+                            <span>{card.name}</span>
+                            <span>{card.vp_value} VP</span>
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p>No cards in hand.</p>
+                  )}
+                  {secondaryActionError && <p className="game-secondary-error" role="alert">{secondaryActionError}</p>}
+                </section>
+                {orderOfficer && (
+                  <section className="game-teleport-prompt game-order-prompt" aria-label="Voice of Command">
+                    <strong>VOICE OF COMMAND</strong>
+                    <label>
+                      ISSUED BY
+                      <select
+                        value={orderOfficer.instance_id}
+                        onChange={event => {
+                          setOrderOfficerId(event.target.value);
+                          setOrderTargetId(null);
+                        }}
+                      >
+                        {availableOfficers.map(unit => (
+                          <option key={unit.instance_id} value={unit.instance_id}>{unit.name}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label>
+                      UNIT WITHIN 6"
+                      <select
+                        value={orderTarget?.instance_id ?? ''}
+                        onChange={event => setOrderTargetId(event.target.value)}
+                      >
+                        {orderTargets.map(unit => (
+                          <option key={unit.instance_id} value={unit.instance_id}>{unit.name}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <div className="game-teleport-actions">
+                      <button
+                        type="button"
+                        disabled={isSpendingResource || !orderTarget || orderTarget.turn_buffs.includes('take-aim')}
+                        title="+1 to ranged Hit rolls this turn"
+                        onClick={() => void issueOrder('Take Aim!')}
+                      >
+                        TAKE AIM!
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isSpendingResource || !orderTarget || orderTarget.turn_buffs.includes('move-move-move')}
+                        title='If this unit Advances, add 6" to its Move instead of rolling'
+                        onClick={() => void issueOrder('Move! Move! Move!')}
+                      >
+                        MOVE! MOVE! MOVE!
+                      </button>
+                    </div>
+                  </section>
+                )}
+                {isTeleportAssaultPrompt && (
+                  <section className="game-teleport-prompt" aria-label="Teleport Assault">
+                    <strong>TELEPORT ASSAULT</strong>
+                    <p>Use Teleport Assault? Select up to 3 units below to place into Reserves.</p>
+                    <div className="game-teleport-actions">
+                      <button
+                        type="button"
+                        disabled={teleportSelection.length === 0 || isUsingTeleportAssault}
+                        onClick={() => void submitTeleportAssault(teleportSelection)}
+                      >
+                        TELEPORT {teleportSelection.length} / 3
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isUsingTeleportAssault}
+                        onClick={() => void submitTeleportAssault([])}
+                      >
+                        DECLINE
+                      </button>
+                    </div>
+                  </section>
+                )}
                 <div className="game-roster-unit-list">
                   {(gameState.phase === 'Movement' && showReserveSidebar
                     ? activeReserveUnits
@@ -2975,7 +3416,8 @@ export default function GameBoard() {
                         && gameState.turn >= 2
                         && unit.is_in_reserves;
                     const isFocused = deploymentUnit?.instance_id === unit.instance_id
-                      || selectedUnit?.instance_id === unit.instance_id;
+                      || selectedUnit?.instance_id === unit.instance_id
+                      || teleportSelection.includes(unit.instance_id);
                     const status = unit.current_wounds <= 0
                       ? 'DESTROYED'
                       : unit.is_in_reserves
@@ -2991,7 +3433,9 @@ export default function GameBoard() {
                         draggable={canDeploy}
                         aria-pressed={isFocused}
                         onClick={() => {
-                          if (canDeploy) {
+                          if (isTeleportAssaultPrompt) {
+                            toggleTeleportUnit(unit);
+                          } else if (canDeploy) {
                             selectDeploymentUnit(unit);
                           } else {
                             setSelectedUnit(unit);
@@ -3008,11 +3452,19 @@ export default function GameBoard() {
                           selectDeploymentUnit(unit);
                         }}
                       >
-                        <strong>{unit.name}</strong>
+                        <strong>
+                          {unit.is_in_reserves && (
+                            <span className="game-reserve-portal" role="img" aria-label="In Reserves" title="In Reserves" />
+                          )}
+                          {unit.name}
+                        </strong>
                         <span className={`game-roster-unit-status ${unit.team === 2 ? 'enemy' : ''}`}>
                           {status} · {unit.model_count} MODELS
                         </span>
                         <span>{unit.current_wounds} / {unit.max_wounds} WOUNDS</span>
+                        {unit.turn_buffs.map(buff => (
+                          <span key={buff} className="game-unit-turn-buff">{TURN_BUFF_LABELS[buff] ?? buff}</span>
+                        ))}
                         <i className="game-roster-health-track">
                           <i style={{
                             width: `${unit.max_wounds > 0
@@ -3030,68 +3482,21 @@ export default function GameBoard() {
                   )}
               </aside>
           <div
-            ref={cameraViewportRef}
-            className={`battlefield-scroll battlefield-camera-viewport${isDragging ? ' is-camera-dragging' : ''}${is3D ? ' is-3d-preview' : ''}`}
-            aria-label="Battlefield camera. Drag to pan, use the mouse wheel to zoom."
-            onMouseDown={is3D ? undefined : handleCameraMouseDown}
-            onMouseMove={is3D ? undefined : handleCameraMouseMove}
+            id="sim-battlefield"
+            className="battlefield-scroll battlefield-camera-viewport is-3d-preview"
+            aria-label="3D battlefield. Use the mouse to orbit, pan, and zoom."
           >
-            <div className="battlefield-camera-controls" aria-label="Battlefield zoom controls">
-              {is3D ? (
-                <span className="battlefield-3d-status">3D ORBIT VIEW</span>
-              ) : (
-                <>
-                  <button
-                    type="button"
-                    aria-label="Zoom out"
-                    title="Zoom out"
-                    disabled={zoom <= 0.5}
-                    onClick={() => setZoom(currentZoom => Math.max(0.5, Math.round((currentZoom - 0.1) * 10) / 10))}
-                  >
-                    −
-                  </button>
-                  <output aria-live="polite">{Math.round(zoom * 100)}%</output>
-                  <button
-                    type="button"
-                    aria-label="Zoom in"
-                    title="Zoom in"
-                    disabled={zoom >= 2}
-                    onClick={() => setZoom(currentZoom => Math.min(2, Math.round((currentZoom + 0.1) * 10) / 10))}
-                  >
-                    +
-                  </button>
-                  <button
-                    type="button"
-                    aria-label="Reset battlefield camera"
-                    title="Reset camera"
-                    onClick={() => {
-                      setZoom(1);
-                      setPan({ x: 0, y: 0 });
-                    }}
-                  >
-                    RESET
-                  </button>
-                </>
-              )}
-              <button
-                type="button"
-                aria-label={is3D ? 'Return to 2D battlefield' : 'Show 3D battlefield'}
-                aria-pressed={is3D}
-                title={is3D ? 'Return to 2D battlefield' : 'Show 3D battlefield'}
-                onClick={() => setIs3D(current => !current)}
-              >
-                {is3D ? '2D BOARD' : '3D PREVIEW'}
-              </button>
+            <div className="battlefield-camera-controls" aria-label="Battlefield camera controls">
+              <span className="battlefield-3d-status">3D ORBIT VIEW</span>
               {fightMovePhase && fightMoveUnit && (
                 <button type="button" onClick={() => void skipFightMove()}>
                   SKIP {fightMovePhase === 'pile-in' ? 'PILE-IN' : 'CONSOLIDATION'}
                 </button>
               )}
             </div>
-            {is3D ? (
-              <GameBoard3DErrorBoundary onExit={() => setIs3D(false)}>
-                <Suspense fallback={<div className="game-board-3d-loading">INITIALIZING 3D TABLE...</div>}>
-                  <GameBoard3D
+            <GameBoard3DErrorBoundary>
+              <Suspense fallback={<div className="game-board-3d-loading">INITIALIZING 3D TABLE...</div>}>
+                <GameBoard3D
                     gameState={gameState}
                     combatDice={combatDice}
                     combatLaser={combatLaser}
@@ -3105,9 +3510,9 @@ export default function GameBoard() {
                     phase={gameState.phase}
                     movingUnit={movingUnit}
                     movementAllowance={movingUnit
-                      ? movingUnit.movement + (moveAction.type === 'advance' ? moveAction.bonus : 0)
+                      ? getMovementAllowance(movingUnit)
                       : gameState.phase === 'Movement' && selectedUnit
-                        ? selectedUnit.movement + (moveAction.type === 'advance' ? moveAction.bonus : 0)
+                        ? getMovementAllowance(selectedUnit)
                         : null}
                     selectedWeapon={selectedWeapon}
                     targetingUnit={targetingUnit}
@@ -3121,382 +3526,10 @@ export default function GameBoard() {
                     onTargetSelect={handleUnitClick}
                     onChargeTarget={handleChargeTarget}
                     onBoardClick={handleBoardClick}
-                  />
-                </Suspense>
-              </GameBoard3DErrorBoundary>
-            ) : <div
-              id="sim-battlefield"
-              className={`battlefield-grid${movingUnit ? ' movement-mode' : ''}${deploymentUnit ? ` deployment-mode player-${deploymentUnit.team}-deploying` : ''}`}
-              style={{
-                position: 'relative',
-                width: `${BOARD_WIDTH}px`,
-                height: `${BOARD_HEIGHT}px`,
-                transformOrigin: 'center center',
-                transform: `scale(${zoom}) translate(${pan.x}px, ${pan.y}px) perspective(1200px) rotateX(20deg)`,
-              }}
-              aria-label="Battlefield board"
-              onMouseMove={event => {
-                const board = event.currentTarget;
-                setMousePos(getBoardPointerPosition(board, event.clientX, event.clientY));
-              }}
-              onDragOver={event => event.preventDefault()}
-              onDrop={handleDeploymentDrop}
-              onClick={event => {
-                if (didPanRef.current) {
-                  didPanRef.current = false;
-                  return;
-                }
-                if (movingUnit) {
-                  console.log(
-                    `[Movement] board onClick fired | unit=${movingUnit.instance_id} | target=${event.target instanceof Element ? event.target.className : 'board'} | client=${event.clientX},${event.clientY}`,
-                  );
-                }
-                if (gameState.phase === 'Deployment') {
-                  console.log(
-                    `[Deployment] board onClick fired | selected=${deploymentUnit?.instance_id ?? 'none'} | client=${event.clientX},${event.clientY}`,
-                  );
-                }
-                if (
-                  deploymentUnit
-                  && !isReservePlacement
-                  && event.target instanceof Element
-                  && event.target.closest('.battlefield-token')
-                ) return;
-                if (
-                  movingUnit
-                  && event.target instanceof Element
-                  && event.target.closest('.battlefield-token')?.getAttribute('data-unit-id') === movingUnit.instance_id
-                ) return;
-                const pointer = getBoardPointerPosition(
-                  event.currentTarget,
-                  event.clientX,
-                  event.clientY,
-                );
-                handleBoardClick(pointer.x, pointer.y);
-              }}
-            >
-            {isSelectedInfiltrator && deploymentUnit && !isReservePlacement ? (
-              <>
-                <div className="infiltrator-deployment-area" aria-hidden="true" />
-                <div
-                  className="infiltrator-exclusion-zone"
-                  style={{
-                    left: (deploymentUnit.team === 1
-                      ? gameState.player_2_zone
-                      : gameState.player_1_zone
-                    ).x - 90,
-                    top: (deploymentUnit.team === 1
-                      ? gameState.player_2_zone
-                      : gameState.player_1_zone
-                    ).y - 90,
-                    width: (deploymentUnit.team === 1
-                      ? gameState.player_2_zone
-                      : gameState.player_1_zone
-                    ).width + 180,
-                    height: (deploymentUnit.team === 1
-                      ? gameState.player_2_zone
-                      : gameState.player_1_zone
-                    ).height + 180,
-                  }}
-                  aria-label="Infiltrators cannot deploy within 9 inches of the enemy deployment zone"
+                    onModelMove={moveModel}
                 />
-              </>
-            ) : !isReservePlacement ? (
-              <>
-                <div
-                  className={`battlefield-deployment-zone player-one-deployment-zone${deploymentUnit?.team === 1 ? ' active' : ''}`}
-                  style={{
-                    left: gameState.player_1_zone.x,
-                    top: gameState.player_1_zone.y,
-                    width: gameState.player_1_zone.width,
-                    height: gameState.player_1_zone.height,
-                  }}
-                  aria-hidden="true"
-                />
-                <div
-                  className={`battlefield-deployment-zone player-two-deployment-zone${deploymentUnit?.team === 2 ? ' active' : ''}`}
-                  style={{
-                    left: gameState.player_2_zone.x,
-                    top: gameState.player_2_zone.y,
-                    width: gameState.player_2_zone.width,
-                    height: gameState.player_2_zone.height,
-                  }}
-                  aria-hidden="true"
-                />
-              </>
-            ) : null}
-            {!isReservePlacement && (
-              <>
-                <span
-                  className="battlefield-zone-label player-one-zone"
-                  style={{
-                    left: gameState.player_1_zone.x + gameState.player_1_zone.width / 2,
-                    top: gameState.player_1_zone.y + 8,
-                    bottom: 'auto',
-                  }}
-                >
-                  PLAYER 1 DEPLOYMENT ZONE
-                </span>
-                <span
-                  className="battlefield-zone-label player-two-zone"
-                  style={{
-                    left: gameState.player_2_zone.x + gameState.player_2_zone.width / 2,
-                    top: gameState.player_2_zone.y + 8,
-                    bottom: 'auto',
-                  }}
-                >
-                  PLAYER 2 DEPLOYMENT ZONE
-                </span>
-              </>
-            )}
-            <span className="battlefield-no-mans-land-label">NO MAN'S LAND</span>
-            <div className={`battlefield-centerline${gameState.deployment_map === 'Hammer and Anvil' ? ' vertical' : ''}${gameState.deployment_map === 'Search and Destroy' ? ' diagonal' : ''}`} />
-              {isTargeting && targetingUnit && targetingRangePixels !== null && (
-                <div
-                  className="battlefield-range-circle"
-                  style={{
-                    left: targetingUnit.x * BOARD_PIXELS_PER_INCH
-                      + UNIT_CENTER_OFFSET_PIXELS - targetingRangePixels,
-                    top: targetingUnit.y * BOARD_PIXELS_PER_INCH
-                      + UNIT_CENTER_OFFSET_PIXELS - targetingRangePixels,
-                    width: targetingRangePixels * 2,
-                    height: targetingRangePixels * 2,
-                  }}
-                  aria-hidden="true"
-                />
-              )}
-              {movingUnit && (() => {
-                const unitX = movingUnit.x * BOARD_PIXELS_PER_INCH
-                  + UNIT_CENTER_OFFSET_PIXELS;
-                const unitY = movingUnit.y * BOARD_PIXELS_PER_INCH
-                  + UNIT_CENTER_OFFSET_PIXELS;
-                const distance = Math.hypot(mousePos.x - unitX, mousePos.y - unitY)
-                  / BOARD_PIXELS_PER_INCH;
-                const movementAllowance = movingUnit.movement
-                  + (moveAction.type === 'advance' ? moveAction.bonus : 0);
-                const lineColor = distance > movementAllowance ? '#ff4d4d' : '#00ffcc';
-                const label = `${distance.toFixed(1)}"`;
-                const labelX = (unitX + mousePos.x) / 2;
-                const labelY = (unitY + mousePos.y) / 2;
-                const labelWidth = label.length * 9 + 12;
-
-                return (
-                  <svg
-                    aria-hidden="true"
-                    viewBox={`0 0 ${BOARD_WIDTH} ${BOARD_HEIGHT}`}
-                    style={{
-                      position: 'absolute',
-                      top: 0,
-                      left: 0,
-                      width: '100%',
-                      height: '100%',
-                      pointerEvents: 'none',
-                      zIndex: 4,
-                    }}
-                  >
-                    <line
-                      x1={unitX}
-                      y1={unitY}
-                      x2={mousePos.x}
-                      y2={mousePos.y}
-                      stroke={lineColor}
-                      strokeWidth="2"
-                      strokeDasharray="5,5"
-                    />
-                    <rect
-                      x={labelX - labelWidth / 2}
-                      y={labelY - 12}
-                      width={labelWidth}
-                      height="24"
-                      rx="4"
-                      fill="#101214"
-                      stroke={lineColor}
-                      strokeWidth="1"
-                    />
-                    <text
-                      x={labelX}
-                      y={labelY + 5}
-                      fill={lineColor}
-                      fontFamily="monospace"
-                      fontSize="14"
-                      fontWeight="bold"
-                      textAnchor="middle"
-                    >
-                      {label}
-                    </text>
-                  </svg>
-                );
-              })()}
-              {movingUnit && (
-                <div
-                  className="battlefield-movement-circle"
-                  style={{
-                    left: movingUnit.x * BOARD_PIXELS_PER_INCH + UNIT_CENTER_OFFSET_PIXELS
-                      - (movingUnit.movement + (moveAction.type === 'advance' ? moveAction.bonus : 0))
-                        * BOARD_PIXELS_PER_INCH,
-                    top: movingUnit.y * BOARD_PIXELS_PER_INCH + UNIT_CENTER_OFFSET_PIXELS
-                      - (movingUnit.movement + (moveAction.type === 'advance' ? moveAction.bonus : 0))
-                        * BOARD_PIXELS_PER_INCH,
-                    width: (movingUnit.movement + (moveAction.type === 'advance' ? moveAction.bonus : 0))
-                      * BOARD_PIXELS_PER_INCH * 2,
-                    height: (movingUnit.movement + (moveAction.type === 'advance' ? moveAction.bonus : 0))
-                      * BOARD_PIXELS_PER_INCH * 2,
-                  }}
-                  aria-hidden="true"
-                />
-              )}
-              {units.filter(unit =>
-                unit.is_deployed && !unit.is_embarked && unit.current_wounds > 0
-              ).map(unit => (
-                <div
-                  key={`coherency-${unit.instance_id}`}
-                  className="battlefield-coherency-bubble"
-                  style={{
-                    left: unit.x * BOARD_PIXELS_PER_INCH + UNIT_CENTER_OFFSET_PIXELS,
-                    top: unit.y * BOARD_PIXELS_PER_INCH + UNIT_CENTER_OFFSET_PIXELS,
-                  }}
-                  aria-hidden="true"
-                />
-              ))}
-              {units
-                .filter(unit =>
-                  unit.is_deployed
-                  && !unit.is_embarked
-                  && unit.current_wounds > 0
-                  && unit.team !== gameState.active_player
-                )
-                .map(unit => (
-                  <div
-                    key={`engagement-${unit.instance_id}`}
-                    className="battlefield-engagement-range"
-                    style={{
-                      left: unit.x * BOARD_PIXELS_PER_INCH + UNIT_CENTER_OFFSET_PIXELS,
-                      top: unit.y * BOARD_PIXELS_PER_INCH + UNIT_CENTER_OFFSET_PIXELS,
-                    }}
-                    aria-hidden="true"
-                  />
-                ))}
-              {gameState.objectives.map(objective => (
-                <div
-                  key={objective.id}
-                  className={`battlefield-objective${objective.controlled_by === 1 ? ' player-one-controlled' : ''}${objective.controlled_by === 2 ? ' player-two-controlled' : ''}`}
-                  style={{
-                    left: objective.x * BOARD_PIXELS_PER_INCH,
-                    top: objective.y * BOARD_PIXELS_PER_INCH,
-                  }}
-                  aria-label={`Objective ${objective.id}, ${objective.controlled_by ? `controlled by player ${objective.controlled_by}` : 'neutral'}`}
-                  title={`OBJECTIVE ${objective.id}`}
-                >
-                  <span>{objective.id}</span>
-                  <span className="objective-control-label">
-                    {objective.controlled_by ? `P${objective.controlled_by}` : 'NEUTRAL'}
-                  </span>
-                </div>
-              ))}
-              {gameState.terrain.map(piece => (
-                <div
-                  key={piece.id}
-                  className={`terrain-block terrain-height-${piece.height}`}
-                  style={{
-                    left: piece.x * BOARD_PIXELS_PER_INCH,
-                    top: piece.y * BOARD_PIXELS_PER_INCH,
-                    width: piece.width * BOARD_PIXELS_PER_INCH,
-                    height: piece.depth * BOARD_PIXELS_PER_INCH,
-                    '--terrain-depth': `${Math.max(0, piece.height) * 12}px`,
-                  } as CSSProperties & { '--terrain-depth': string }}
-                  aria-label={`${piece.id.replaceAll('-', ' ')} (${piece.type})${piece.blocks_los ? ', blocks line of sight' : ', provides cover'}`}
-                  title={`${piece.id.replaceAll('-', ' ')} · ${piece.type}${piece.blocks_los ? ' · Blocks LoS' : ' · Cover'}`}
-                >
-                  <div
-                    className={`terrain-piece ${piece.type}${piece.breachable ? ' breachable' : ' impassable'}${piece.blocks_los ? ' blocks-los' : ''}`}
-                    aria-hidden="true"
-                  />
-                </div>
-              ))}
-              {units.filter(unit => unit.is_deployed && !unit.is_embarked).map(unit => {
-                const healthPercent = unit.max_wounds > 0
-                  ? Math.max(0, Math.min(100, (unit.current_wounds / unit.max_wounds) * 100))
-                  : 0;
-                const tokenType = getUnitTokenType(unit);
-                const modelCount = Math.max(0, Math.floor(unit.model_count));
-                const isSelected = selectedUnit?.instance_id === unit.instance_id;
-                const isEnemyTarget = targetingUnit !== null && unit.team !== targetingUnit.team;
-                const distanceInches = targetingUnit
-                  ? Math.hypot(unit.x - targetingUnit.x, unit.y - targetingUnit.y)
-                  : Number.POSITIVE_INFINITY;
-                const isInWeaponRange = targetingRangeInches !== null
-                  && distanceInches <= targetingRangeInches;
-                const isTargetable = isTargeting && isEnemyTarget && isInWeaponRange;
-                const isOutOfRange = isTargeting && isEnemyTarget && !isInWeaponRange;
-                const isRangedTargeting = selectedWeapon !== null
-                  && String(selectedWeapon.range).toLowerCase() !== 'melee';
-                const isLosBlocked = isRangedTargeting
-                  && targetingUnit !== null
-                  && isEnemyTarget
-                  && !hasLineOfSight(targetingUnit, unit, gameState.terrain);
-                const isAttachedLeaderProtected = isRangedTargeting
-                  && unit.is_attached_leader
-                  && units.some(
-                    bodyguard => bodyguard.instance_id === unit.attached_to
-                      && bodyguard.current_wounds > 0,
-                  );
-                const isDestroyed = unit.current_wounds <= 0;
-                const isUnavailable = isDestroyed || gameState.phase === 'Deployment' || (
-                  isTargeting
-                    ? !isEnemyTarget
-                    : gameState.phase === 'Fight'
-                      ? !gameState.fight_available_unit_ids.includes(unit.instance_id)
-                        || unit.team !== gameState.fight_active_player
-                      : unit.team !== gameState.active_player
-                );
-
-                return (
-                  <button
-                    type="button"
-                    key={unit.instance_id}
-                    data-unit-id={unit.instance_id}
-                    className={`battlefield-token unit-${tokenType}-token ${unit.team === 1 ? 'team-one-token' : 'team-two-token'}${isSelected ? ' selected' : ''}${isTargetable && !isLosBlocked && !isAttachedLeaderProtected ? ' targetable' : ''}${isOutOfRange ? ' out-of-range' : ''}${isLosBlocked ? ' los-blocked' : ''}${unit.is_battle_shocked ? ' battle-shocked' : ''}${unit.has_moved ? ' has-moved' : ''}`}
-                    style={{
-                      left: unit.x * BOARD_PIXELS_PER_INCH + UNIT_CENTER_OFFSET_PIXELS,
-                      top: unit.y * BOARD_PIXELS_PER_INCH + UNIT_CENTER_OFFSET_PIXELS,
-                      width: UNIT_CENTER_OFFSET_PIXELS * 1.5,
-                      height: UNIT_CENTER_OFFSET_PIXELS * 1.5,
-                    }}
-                    title={unit.name}
-                    aria-label={`${unit.name}, player ${unit.team}, ${isDestroyed ? 'destroyed' : `${unit.current_wounds} of ${unit.max_wounds} wounds`}`}
-                    aria-pressed={isSelected}
-                    disabled={isUnavailable}
-                    onClick={() => handleUnitClick(unit)}
-                  >
-                    <span className="battlefield-token-name" aria-hidden="true">
-                      {unit.name}
-                    </span>
-                    <div className="battlefield-token-health" aria-hidden="true">
-                      <span>{unit.current_wounds}/{unit.max_wounds} W</span>
-                      <div className="battlefield-health-track">
-                        <div className="battlefield-health-fill" style={{ width: `${healthPercent}%` }} />
-                      </div>
-                    </div>
-                    <div className="battlefield-unit-models" aria-hidden="true">
-                      {Array.from({ length: modelCount }, (_, modelIndex) => (
-                        <span
-                          key={`${unit.instance_id}-model-${modelIndex}`}
-                          className={`battlefield-model ${tokenType === 'character' ? 'character-model' : ''}`}
-                        />
-                      ))}
-                    </div>
-                    {unit.is_battle_shocked && (
-                      <span className="battlefield-battle-shock-icon" aria-label="Battle-shocked">!</span>
-                    )}
-                    {unit.has_moved && (
-                      <span className="battlefield-moved-icon" aria-label="Moved this turn">✓</span>
-                    )}
-                    {isDestroyed && <span className="battlefield-token-destroyed">DESTROYED</span>}
-                  </button>
-                );
-              })}
-            </div>
-            }
+              </Suspense>
+            </GameBoard3DErrorBoundary>
           </div>
           </div>
 
@@ -3517,7 +3550,9 @@ export default function GameBoard() {
               <h2>{selectedUnit.name}</h2>
               <div className="dc-stats-row game-inspector-stats-row" aria-label="Core unit stats">
                 {([
-                  ['M', `${selectedUnit.stats.M ?? selectedUnit.movement}"`],
+                  ['M', selectedUnit.has_advanced
+                    ? `${selectedUnit.advance_movement ?? selectedUnit.movement}" (Advanced)`
+                    : `${selectedUnit.stats.M ?? selectedUnit.movement}"`],
                   ['T', selectedUnit.stats.T ?? selectedUnit.toughness],
                   ['SV', `${selectedUnit.stats.SV ?? selectedUnit.save}+`],
                   ['W', selectedUnit.stats.W ?? selectedUnit.wounds_per_model],
@@ -3690,7 +3725,7 @@ export default function GameBoard() {
                       : selectedUnit.has_fallen_back
                         ? 'Cannot shoot after Falling Back'
                         : undefined}
-                    onClick={() => setShowWeaponModal(true)}
+                    onClick={() => beginShooting(selectedUnit)}
                   >
                     DECLARE ATTACK
                   </button>
@@ -3726,6 +3761,10 @@ export default function GameBoard() {
                           setTargetingWarning('This unit has already moved this turn.');
                           return;
                         }
+                        if (selectedUnit.has_advanced) {
+                          setTargetingWarning('This unit has already chosen to Advance this turn.');
+                          return;
+                        }
                         setMoveAction({ type: 'normal', bonus: 0 });
                         setDeploymentUnit(null);
                         setMovingUnit(selectedUnit);
@@ -3738,18 +3777,11 @@ export default function GameBoard() {
                       type="button"
                       className="game-move-unit"
                       onClick={() => {
-                        if (selectedUnit.has_advanced) {
+                        if (selectedUnit.has_advanced && selectedUnit.has_moved) {
                           setTargetingWarning('This unit has already Advanced this turn.');
                           return;
                         }
-                        const bonus = Math.floor(Math.random() * 6) + 1;
-                        setMoveAction({ type: 'advance', bonus });
-                        setDeploymentUnit(null);
-                        setMovingUnit(selectedUnit);
-                        setSelectedUnit(null);
-                        setTargetingWarning(
-                          `ADVANCE: D6 rolled ${bonus}; movement ${selectedUnit.movement}" + ${bonus}" = ${selectedUnit.movement + bonus}".`,
-                        );
+                        void declareAdvance(selectedUnit);
                       }}
                     >
                       Advance
@@ -3758,6 +3790,10 @@ export default function GameBoard() {
                       type="button"
                       className="game-move-unit"
                       onClick={() => {
+                        if (selectedUnit.has_advanced) {
+                          setTargetingWarning('This unit has already chosen to Advance this turn.');
+                          return;
+                        }
                         setMoveAction({ type: 'fall-back', bonus: 0 });
                         setDeploymentUnit(null);
                         setMovingUnit(selectedUnit);
@@ -3770,22 +3806,11 @@ export default function GameBoard() {
                       type="button"
                       className="game-move-unit"
                       onClick={() => {
-                        const updatedUnit = { ...selectedUnit, has_moved: true, remained_stationary: true };
-                        setGameState({
-                          ...gameState,
-                          player_1_units: gameState.player_1_units.map(unit =>
-                            unit.instance_id === selectedUnit.instance_id ? updatedUnit : unit
-                          ),
-                          player_2_units: gameState.player_2_units.map(unit =>
-                            unit.instance_id === selectedUnit.instance_id ? updatedUnit : unit
-                          ),
-                        });
-                        appendCombatLog(
-                          'Movement',
-                          `${selectedUnit.name} remained stationary (remained_stationary=true).`,
-                        );
-                        setSelectedUnit(null);
-                        setTargetingWarning(null);
+                        if (selectedUnit.has_advanced) {
+                          setTargetingWarning('This unit has already chosen to Advance this turn.');
+                          return;
+                        }
+                        void remainStationary(selectedUnit);
                       }}
                     >
                       Remain Stationary
@@ -3814,15 +3839,26 @@ export default function GameBoard() {
                         ? 'Cannot charge after disembarking from a transport that moved'
                       : undefined}
                   onClick={() => {
-                    setChargeUnit(selectedUnit);
-                    setTargetingWarning(null);
-                    setSelectedUnit(null);
+                    void declareCharge(selectedUnit);
                   }}
                 >
                   DECLARE CHARGE
                 </button>
               )}
               {gameState.phase === 'Fight'
+                && gameState.fight_pile_in_player === selectedUnit.team
+                && gameState.fight_pile_in_unit_ids.includes(selectedUnit.instance_id)
+                && (
+                  <button
+                    type="button"
+                    className="game-fight-unit"
+                    onClick={() => beginPileIn(selectedUnit)}
+                  >
+                    PILE IN
+                  </button>
+                )}
+              {gameState.phase === 'Fight'
+                && gameState.fight_pile_in_player === null
                 && selectedUnit.team === gameState.fight_active_player
                 && gameState.fight_available_unit_ids.includes(selectedUnit.instance_id)
                 && selectedUnit.is_in_melee
@@ -3839,58 +3875,6 @@ export default function GameBoard() {
             </aside>
           )}
 
-          {showWeaponModal && selectedUnit && (
-            <div
-              className="game-weapon-modal-overlay"
-              onClick={() => setShowWeaponModal(false)}
-            >
-              <section
-                className="game-weapon-modal"
-                role="dialog"
-                aria-modal="true"
-                aria-labelledby="game-weapon-modal-title"
-                onClick={event => event.stopPropagation()}
-              >
-                <button
-                  type="button"
-                  className="game-inspector-close"
-                  onClick={() => setShowWeaponModal(false)}
-                  aria-label="Close weapon selection"
-                >
-                  X
-                </button>
-                <span className="game-inspector-kicker">FIRE CONTROL // {selectedUnit.name}</span>
-                <h2 id="game-weapon-modal-title">Select Weapon Profile</h2>
-                <div className="game-weapon-options">
-                  {selectedUnit.weapons.map((weapon, index) => {
-                    const isMeleeWeapon = String(weapon.range).toLowerCase() === 'melee';
-                    return (
-                      <button
-                        type="button"
-                        key={`${weapon.name}-${index}`}
-                        className={`game-weapon-option${isMeleeWeapon ? ' melee' : ''}`}
-                        onClick={() => {
-                          setSelectedWeapon(weapon);
-                          setTargetingWarning(null);
-                          setAttackingUnit(selectedUnit);
-                          setAttackWeapon(weapon);
-                          setShowWeaponModal(false);
-                          setSelectedUnit(null);
-                        }}
-                      >
-                        <strong>{weapon.name}</strong>
-                        <span className="game-weapon-option-stats">
-                          <span>{isMeleeWeapon ? 'CLOSE COMBAT' : `RANGE ${weapon.range ?? '—'}`}</span>
-                          <span>ATTACKS {weapon.attacks ?? '—'}</span>
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </section>
-            </div>
-          )}
-
           <aside id="sim-combat-log" className="game-combat-log-panel" aria-label="Combat log">
             <h2>COMBAT LOG</h2>
             <div
@@ -3905,6 +3889,46 @@ export default function GameBoard() {
                 : <p className="game-combat-log-empty">No combat events recorded.</p>}
             </div>
           </aside>
+          {shouldDrawSecondaries && (
+            <div className="game-secondary-modal-overlay">
+              <section className="game-secondary-modal" role="dialog" aria-modal="true" aria-labelledby="game-secondary-title">
+                <span>COMMAND PHASE // PLAYER {gameState.active_player}</span>
+                <h2 id="game-secondary-title">DRAW SECONDARY MISSIONS</h2>
+                <p>Draw up to two cards from the Secondary Mission deck.</p>
+                {secondaryActionError && <p className="game-secondary-error" role="alert">{secondaryActionError}</p>}
+                <button
+                  type="button"
+                  disabled={isDrawingSecondaries}
+                  onClick={() => void drawSecondaryMissions()}
+                >
+                  {isDrawingSecondaries ? 'DRAWING...' : 'DRAW SECONDARY MISSIONS'}
+                </button>
+              </section>
+            </div>
+          )}
+          {selectedSecondary && (
+            <div className="game-secondary-modal-overlay" onClick={() => setSelectedSecondary(null)}>
+              <section
+                className="game-secondary-modal"
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="game-secondary-details-title"
+                onClick={event => event.stopPropagation()}
+              >
+                <button
+                  type="button"
+                  className="game-secondary-close"
+                  aria-label="Close mission details"
+                  onClick={() => setSelectedSecondary(null)}
+                >
+                  ×
+                </button>
+                <span>SECONDARY OBJECTIVE // {selectedSecondary.vp_value} VP</span>
+                <h2 id="game-secondary-details-title">{selectedSecondary.name}</h2>
+                <p>{selectedSecondary.description}</p>
+              </section>
+            </div>
+          )}
         </section>
       )}
 
@@ -3927,7 +3951,7 @@ export default function GameBoard() {
         </button>
       )}
 
-      {targetUnit && attackingUnit && attackWeapon && !combatResult && (
+      {targetUnit && attackingUnit && !combatResult && (
         <div className="game-attack-result-overlay">
           <section
             className="game-attack-result-modal"
@@ -3936,11 +3960,13 @@ export default function GameBoard() {
             aria-labelledby="game-attack-result-title"
           >
             <span className="game-inspector-kicker">
-              COMBAT LOG // {String(attackWeapon.range).toLowerCase() === 'melee' ? 'FIGHT PHASE' : 'SHOOTING PHASE'}
+              COMBAT LOG // {attackWeapon ? 'FIGHT PHASE' : 'SHOOTING PHASE'}
             </span>
             <h2 id="game-attack-result-title">ATTACK RESOLVED</h2>
             <p>
-              {attackingUnit.name} {String(attackWeapon.range).toLowerCase() === 'melee' ? 'fighting' : 'shooting at'} {targetUnit.name} with {attackWeapon.name}
+              {attackWeapon
+                ? `${attackingUnit.name} fighting ${targetUnit.name} with ${attackWeapon.name}`
+                : `${attackingUnit.name} shooting at ${targetUnit.name} with every ranged weapon in range`}
             </p>
             <button
               type="button"
@@ -3992,18 +4018,7 @@ export default function GameBoard() {
                     {combatResult.additional_hits > 0 && ` · ${combatResult.additional_hits} SUSTAINED`}
                   </span>
                 </h3>
-                <div className="game-dice-row">
-                  {combatResult.hit_rolls.map((roll, index) => (
-                    <span
-                      key={`hit-${index}`}
-                      className={`game-die ${combatResult.hit_results[index] ? 'success' : 'failure'}`}
-                      aria-label={`Hit roll ${roll}: ${combatResult.hit_results[index] ? 'hit' : 'miss'}`}
-                    >
-                      {roll}
-                    </span>
-                  ))}
-                  {combatResult.hit_rolls.length === 0 && <span className="game-dice-empty">NO ATTACKS TO ROLL</span>}
-                </div>
+                {renderCombatDice('hit')}
                 <button
                   type="button"
                   className="game-reroll-misses"
@@ -4018,11 +4033,12 @@ export default function GameBoard() {
                 >
                   {isRerollingDice ? 'RE-ROLLING...' : 'COMMAND RE-ROLL (1 CP)'}
                 </button>
+                {renderMiracleDice('hit')}
                 <button
                   type="button"
                   className="game-apply-damage"
                   disabled={isRerollingDice}
-                  onClick={() => setCombatStep('wound')}
+                  onClick={() => void revealCombatStep('wound')}
                 >
                   NEXT: ROLL TO WOUND
                 </button>
@@ -4044,18 +4060,7 @@ export default function GameBoard() {
                     {combatResult.devastating_wounds} Critical Wound(s) trigger Devastating Wounds.
                   </p>
                 )}
-                <div className="game-dice-row">
-                  {combatResult.wound_rolls.map((roll, index) => (
-                    <span
-                      key={`wound-${index}`}
-                      className={`game-die ${combatResult.wound_results[index] ? 'success' : 'failure'}`}
-                      aria-label={`Wound roll ${roll}: ${combatResult.wound_results[index] ? 'wound' : 'failed'}`}
-                    >
-                      {roll}
-                    </span>
-                  ))}
-                  {combatResult.wound_rolls.length === 0 && <span className="game-dice-empty">NO HITS TO WOUND</span>}
-                </div>
+                {renderCombatDice('wound')}
                 <button
                   type="button"
                   className="game-reroll-misses"
@@ -4070,11 +4075,12 @@ export default function GameBoard() {
                 >
                   {isRerollingDice ? 'RE-ROLLING...' : 'COMMAND RE-ROLL (1 CP)'}
                 </button>
+                {renderMiracleDice('wound')}
                 <button
                   type="button"
                   className="game-apply-damage"
                   disabled={isRerollingDice}
-                  onClick={() => setCombatStep('save')}
+                  onClick={() => void revealCombatStep('save')}
                 >
                   NEXT: PLAYER {targetUnit?.team ?? 2} ROLL SAVES
                 </button>
@@ -4083,7 +4089,9 @@ export default function GameBoard() {
             {combatStep === 'save' && (
               <div className="game-dice-section">
                 <h3>SAVE ROLLS <span>{combatResult.failed_saves} FAILED</span></h3>
-                <p className="game-save-needed">Save Roll (Need {combatResult.save_target}+)</p>
+                {(combatResult.weapon_results?.length ?? 0) < 2 && (
+                  <p className="game-save-needed">Save Roll (Need {combatResult.save_target}+)</p>
+                )}
                 {combatResult.mortal_wounds > 0 && (
                   <p className="game-combat-keyword-note">
                     {combatResult.mortal_wounds} Devastating Mortal Wounds bypass saves
@@ -4092,18 +4100,7 @@ export default function GameBoard() {
                       : `; ${combatResult.fnp_results.filter(Boolean).length} prevented by Feel No Pain.`}
                   </p>
                 )}
-                <div className="game-dice-row">
-                  {combatResult.save_rolls.map((roll, index) => (
-                    <span
-                      key={`save-${index}`}
-                      className={`game-die ${combatResult.save_results[index] ? 'save-success' : 'failure'}`}
-                      aria-label={`Save roll ${roll}: ${combatResult.save_results[index] ? 'saved' : 'failed'}`}
-                    >
-                      {roll}
-                    </span>
-                  ))}
-                  {combatResult.save_rolls.length === 0 && <span className="game-dice-empty">NO WOUNDS TO SAVE</span>}
-                </div>
+                {renderCombatDice('save')}
                 {combatResult.fnp_target !== null && combatResult.fnp_rolls.length > 0 && (
                   <>
                     <p className="game-save-needed">
@@ -4139,6 +4136,7 @@ export default function GameBoard() {
                 >
                   {isRerollingDice ? 'RE-ROLLING...' : 'COMMAND RE-ROLL (1 CP)'}
                 </button>
+                {renderMiracleDice('save')}
                 <p className="game-combat-log">{combatResult.log} DAMAGE: {combatResult.damage}</p>
                 {/[dD]/.test(combatResult.damage_characteristic) ? (
                   <p className="game-combat-keyword-note">
@@ -4204,7 +4202,7 @@ export default function GameBoard() {
       {selectedWeapon && (
         <div className="game-targeting-banner" role="status">
           <strong>
-            TARGETING MODE: {selectedWeapon.name} (Range: {selectedWeapon.range ?? '—'})
+            SHOOTING: {attackingUnit?.name ?? 'Unit'} · ALL RANGED WEAPONS · UP TO {selectedWeapon.range ?? '—'}"
           </strong>
           <button
             type="button"
@@ -4335,7 +4333,19 @@ export default function GameBoard() {
       {movingUnit && (
         <div className="game-movement-banner" role="status">
           <strong> MOVEMENT MODE: SELECT DESTINATION FOR {movingUnit.name}</strong>
-          <button type="button" onClick={() => setMovingUnit(null)}>CANCEL</button>
+          <button
+            type="button"
+            onClick={() => {
+              setMovingUnit(null);
+              const latestUnit = gameState
+                ? [...gameState.player_1_units, ...gameState.player_2_units]
+                  .find(unit => unit.instance_id === movingUnit.instance_id)
+                : undefined;
+              setSelectedUnit(latestUnit ?? movingUnit);
+            }}
+          >
+            CANCEL
+          </button>
         </div>
       )}
       {deploymentUnit && (
@@ -4513,7 +4523,7 @@ export default function GameBoard() {
           </section>
         </div>
       )}
-      {showDoctrineModal && activeFactionRule && (
+      {(showDoctrineModal || hasPendingArmyRuleChoice) && activeFactionRule && (
         <div className="game-faction-rule-overlay">
           <section
             className="game-faction-rule-panel"
@@ -4529,21 +4539,52 @@ export default function GameBoard() {
             >
               X
             </button>
-            <span className="game-inspector-kicker">ADEPTUS ASTARTES // COMMAND PHASE</span>
-            <h2 id="game-doctrine-title">SELECT A COMBAT DOCTRINE</h2>
+            <span className="game-inspector-kicker">ARMY RULE // COMMAND PHASE</span>
+            <h2 id="game-doctrine-title">SELECT {activeFactionRule.name.toUpperCase()}</h2>
             <p>{activeFactionRule.desc}</p>
             <div className="game-doctrine-options">
-              <button type="button" disabled={isActivatingArmyRule} onClick={() => void selectDoctrine('Assault')}>
-                <strong>ASSAULT DOCTRINE</strong>
-                <span>Advance + Charge</span>
+              {commandRuleChoices.map(option => (
+                <button
+                  key={option.value}
+                  type="button"
+                  disabled={isActivatingArmyRule}
+                  onClick={() => void selectArmyRuleChoice(option.value)}
+                >
+                  <strong>{option.label}</strong>
+                  <span>{option.description}</span>
+                </button>
+              ))}
+            </div>
+          </section>
+        </div>
+      )}
+      {showDarkPactModal && attackingUnit && (
+        <div className="game-faction-rule-overlay">
+          <section
+            className="game-faction-rule-panel"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="game-dark-pact-title"
+          >
+            <button
+              type="button"
+              className="game-inspector-close"
+              onClick={() => setShowDarkPactModal(false)}
+              aria-label="Cancel Dark Pact"
+            >
+              X
+            </button>
+            <span className="game-inspector-kicker">CHAOS SPACE MARINES // ATTACK</span>
+            <h2 id="game-dark-pact-title">CHOOSE A DARK PACT</h2>
+            <p>{attackingUnit.name} will take a Leadership test. Failure inflicts D3 mortal wounds.</p>
+            <div className="game-doctrine-options">
+              <button type="button" disabled={isRolling} onClick={() => void rollDice('Lethal Hits')}>
+                <strong>LETHAL HITS</strong>
+                <span>Critical hits automatically wound.</span>
               </button>
-              <button type="button" disabled={isActivatingArmyRule} onClick={() => void selectDoctrine('Devastator')}>
-                <strong>DEVASTATOR DOCTRINE</strong>
-                <span>Advance + Shoot</span>
-              </button>
-              <button type="button" disabled={isActivatingArmyRule} onClick={() => void selectDoctrine('Tactical')}>
-                <strong>TACTICAL DOCTRINE</strong>
-                <span>Fall Back + Shoot + Charge</span>
+              <button type="button" disabled={isRolling} onClick={() => void rollDice('Sustained Hits')}>
+                <strong>SUSTAINED HITS 1</strong>
+                <span>Critical hits score one additional hit.</span>
               </button>
             </div>
           </section>
@@ -4574,6 +4615,11 @@ export default function GameBoard() {
       {stratagemToast && (
         <div className="game-stratagem-toast" role="status">
           {stratagemToast}
+        </div>
+      )}
+      {secondaryToast && (
+        <div className="game-secondary-toast" role="status">
+          {secondaryToast}
         </div>
       )}
       {gameState && gameState.turn > 5 && (

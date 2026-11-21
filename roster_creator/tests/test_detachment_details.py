@@ -50,6 +50,7 @@ def test_detachment_details_include_army_rule_and_local_enhancement_fallback(
     assert details["rules"] == [{
         "name": "Command Protocols",
         "description": "Leaders improve their unit's Hit rolls.",
+        "source": "mcp",
     }]
     assert len(details["enhancements"]) == len(detachment["enhancement_ids"])
     fallback = next(
@@ -70,3 +71,59 @@ def test_detachment_details_include_army_rule_and_local_enhancement_fallback(
         if mcp_enhancement_data
         else "Rules text pending MCP update"
     )
+
+
+def test_detachment_details_use_a_translated_ability_dsl_when_mcp_text_is_missing(monkeypatch):
+    detachment = next(
+        item for item in api.ds.detachments if item.get("id") == "sacred-champions"
+    )
+
+    def load_faction_file(faction_id, filename):
+        if filename == "detachments.json":
+            return [{
+                "name": detachment["name"],
+                "ruleName": "Martial Pride",
+                "ruleText": "",
+            }]
+        return []
+
+    async def no_mcp_text(tool_name, arguments):
+        if tool_name == "search_rules":
+            return "Vector index not built. The server administrator needs to run 'npm run build-index' first."
+        return "No stratagems found."
+
+    monkeypatch.setattr(api, "load_mcp_faction_file", load_faction_file)
+    monkeypatch.setattr(api, "call_40k_tool", no_mcp_text)
+
+    details = asyncio.run(api.get_detachment_details("sacred-champions"))
+
+    assert details["rules"] == [{
+        "name": "Martial Pride",
+        "description": "Add 1 to Hit rolls for this unit.",
+        "source": "ability-dsl",
+    }]
+
+
+def test_translate_ability_dsl_handles_shoot_after_advance():
+    assert api.translate_ability_dsl({"effect": "shoot_after_advance"}) == (
+        "This unit is eligible to shoot in a turn in which it Advanced."
+    )
+
+
+def test_extract_mcp_detachment_text_rejects_index_diagnostics_and_matches_name():
+    assert api.extract_mcp_detachment_text(
+        "Vector index not built.",
+        "Forgefather’s Seekers",
+        "Vulkan’s Quest",
+    ) is None
+    response = (
+        "### 1. [detachment_rule] (93.0% match)\n"
+        "**Detachment:** Forgefather's Seekers\n"
+        "[Detachment Rule: Forgefather's Seekers] (Space Marines) Vulkan's Quest: "
+        "This unit can re-roll Hit rolls."
+    )
+    assert api.extract_mcp_detachment_text(
+        response,
+        "Forgefather’s Seekers",
+        "Vulkan’s Quest",
+    ) == "This unit can re-roll Hit rolls."

@@ -1,7 +1,8 @@
 import pytest
 from wh40kdc import Dataset
 from roster_creator.validator import (
-    Roster, RosterEntry, validate, compute_points
+    Roster, RosterEntry, WargearSelection, validate, compute_points,
+    DEFAULT_DETACHMENT_POINTS, detachment_points,
 )
 
 
@@ -10,13 +11,46 @@ def ds():
     return Dataset.embedded()
 
 
-def make_roster(points_limit, entries):
+# Gladius Task Force costs 3 Detachment Points, more than the 2 an Incursion (up to
+# 1000 pts) allows, so small rosters that test other rules use a 1 DP detachment.
+SMALL_DETACHMENT = "librarius-conclave"
+
+
+def make_roster(points_limit, entries, detachment_id="gladius-task-force"):
     return Roster(
         faction_id="adeptus-astartes",
-        detachment_id="gladius-task-force",
+        detachment_id=detachment_id,
         points_limit=points_limit,
         entries=entries,
     )
+
+
+def test_missing_detachment_points_default_to_three():
+    assert DEFAULT_DETACHMENT_POINTS == 3
+    assert detachment_points({"id": "missing-points"}) == 3
+
+
+def test_wargear_budget_rejects_excess_quantity(ds):
+    roster = Roster(
+        faction_id="deathwatch",
+        detachment_id="deathwatch",
+        points_limit=2000,
+        entries=[RosterEntry(
+            instance_id="veterans",
+            datasheet_id="deathwatch-veterans",
+            size=5,
+            wargear=[WargearSelection(name="Infernus Heavy Bolter", quantity=2)],
+        )],
+    )
+
+    violations = validate(roster, ds)
+
+    assert [violation.code for violation in violations].count("WARGEAR_LIMIT_EXCEEDED") == 1
+    wargear_violation = next(
+        violation for violation in violations if violation.code == "WARGEAR_LIMIT_EXCEEDED"
+    )
+    assert "at most 1" in wargear_violation.message
+    assert "found 2" in wargear_violation.message
 
 
 # ---------- points rule ----------
@@ -29,14 +63,14 @@ def test_compute_points_single_unit(ds):
 def test_points_within_limit_no_violations(ds):
     roster = make_roster(500, [
         RosterEntry(instance_id="a1", datasheet_id="Captain", size=1, is_warlord=True),
-    ])
+    ], detachment_id=SMALL_DETACHMENT)
     assert validate(roster, ds) == []
 
 
 def test_points_exceeded_returns_violation(ds):
     roster = make_roster(50, [
         RosterEntry(instance_id="a1", datasheet_id="Captain", size=1, is_warlord=True),
-    ])
+    ], detachment_id=SMALL_DETACHMENT)
     violations = validate(roster, ds)
     assert len(violations) == 1
     assert violations[0].code == "POINTS_EXCEEDED"
@@ -47,7 +81,7 @@ def test_points_exceeded_returns_violation(ds):
 def test_no_warlord_returns_violation(ds):
     roster = make_roster(500, [
         RosterEntry(instance_id="a1", datasheet_id="Captain", size=1),
-    ])
+    ], detachment_id=SMALL_DETACHMENT)
     violations = validate(roster, ds)
     assert len(violations) == 1
     assert violations[0].code == "NO_WARLORD"
@@ -66,7 +100,7 @@ def test_warlord_must_be_character(ds):
     # Intercessors are not Characters, so they can't be the Warlord
     roster = make_roster(500, [
         RosterEntry(instance_id="a1", datasheet_id="Intercessor Squad", size=5, is_warlord=True),
-    ])
+    ], detachment_id=SMALL_DETACHMENT)
     violations = validate(roster, ds)
     assert len(violations) == 1
     assert violations[0].code == "WARLORD_NOT_CHARACTER"
@@ -78,7 +112,7 @@ def test_valid_character_warlord_passes(ds):
     roster = make_roster(500, [
         RosterEntry(instance_id="a1", datasheet_id="Captain", size=1, is_warlord=True),
         RosterEntry(instance_id="a2", datasheet_id="Intercessor Squad", size=5),
-    ])
+    ], detachment_id=SMALL_DETACHMENT)
     assert validate(roster, ds) == []
 
 

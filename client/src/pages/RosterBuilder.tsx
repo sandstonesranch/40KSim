@@ -1,6 +1,8 @@
-import { useState, useEffect, useRef, type ChangeEvent } from 'react';
+import { startTransition, useState, useEffect, useRef, type ChangeEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import '../App.css';
+
+const API_URL = import.meta.env.VITE_API_URL;
 import RulesText from '../components/RulesText';
 
 const cleanMarkdown = (text: string | undefined | null) => {
@@ -20,11 +22,42 @@ const cleanMarkdown = (text: string | undefined | null) => {
 };
 
 type Faction = { id: string; name: string; subfactions: string[]; };
-type Detachment = { id: string; name: string; };
+type Detachment = { id: string; name: string; detachment_points?: number; };
 type Unit = { id: string; name: string; points: number; };
 type GroupedUnits = { [key: string]: Unit[]; };
 type WargearSelection = { name: string; replaced: string[]; quantity: number };
-type RosterItem = Unit & { instanceId: string; size: number; is_warlord: boolean; wargear: WargearSelection[]; keywords: string[]; enhancement: any | null; attached_to?: string | null; };
+type RosterItem = Unit & { instanceId: string; size: number; is_warlord: boolean; wargear: WargearSelection[]; keywords: string[]; enhancement: any | null; attached_to?: string | null; assigned_detachment: string; };
+
+// Used when the API does not send detachment_points for a detachment.
+const DEFAULT_DETACHMENT_POINTS = 3;
+
+// 11th Edition DP budget: 2 DP up to 1000 pts (Incursion), 3 DP from 2000 pts (Strike Force).
+const getDetachmentPointLimit = (pointsLimit: number) => (pointsLimit > 1000 ? 3 : 2);
+
+// /api/detachments keeps a subfaction's own detachments (e.g. a Chapter's) apart.
+type DetachmentList = {
+  faction_id: string;
+  faction_name: string;
+  subfaction: string | null;
+  generic_detachments: Detachment[];
+  subfaction_detachments: Detachment[];
+};
+
+const isDetachmentList = (value: unknown): value is DetachmentList =>
+  isRecord(value)
+  && Array.isArray(value.generic_detachments)
+  && Array.isArray(value.subfaction_detachments);
+
+const readDetachmentList = (data: Record<string, unknown>): string[] | undefined => {
+  if (Array.isArray(data.selectedDetachments)) {
+    return data.selectedDetachments.filter((id): id is string => typeof id === 'string' && id !== '');
+  }
+  // Rosters saved before 11th Edition stored a single detachment.
+  if (typeof data.selectedDetachment === 'string') {
+    return data.selectedDetachment ? [data.selectedDetachment] : [];
+  }
+  return undefined;
+};
 type Violation = { code: string; severity: string; message: string; };
 type Suggestion = { missing_role: string; suggested_unit_id: string; suggested_unit_name: string; points: number; reason: string; };
 type WargearOption = { replaces: string[]; choices: string[]; is_free: boolean; };
@@ -61,7 +94,11 @@ type DetachmentDetails = {
   id?: string;
   name: string;
   army_rule?: { name?: string; description?: string };
-  rules?: { name?: string; description?: string }[];
+  rules?: {
+    name?: string;
+    description?: string;
+    source?: 'mcp' | 'ability-dsl' | 'ability-dsl-untranslated' | 'pending';
+  }[];
   stratagems?: { name?: string; cp_cost?: number | string; description?: string }[];
   enhancements?: { id?: string; name?: string; cost?: number | string; description?: string }[];
   error?: string;
@@ -84,12 +121,30 @@ type UnitDetails = {
   }[];
 };
 
+type RosterExpandedDetails = {
+  status: 'loading' | 'loaded' | 'error';
+  abilities: { name: string; text: string }[];
+  wargearOptions: WargearOption[];
+  error?: string;
+};
+
+type FieldManualTab = 'army-rule' | 'detachment-rule' | 'enhancements' | 'stratagems';
+
 type SavedRosterData = {
   roster?: RosterItem[];
   selectedFaction?: string;
-  selectedDetachment?: string;
+  selectedDetachments?: string[];
   pointsLimit?: number;
+  forceDisposition?: string;
 };
+
+const FORCE_DISPOSITIONS = [
+  'Take and Hold',
+  'Purge the Foe',
+  'Priority Targets',
+  'Reconnaissance',
+  'Disruption',
+] as const;
 
 function RosterBuilder() {
   const navigate = useNavigate();
@@ -129,6 +184,9 @@ function RosterBuilder() {
                 : [],
               enhancement: item.enhancement ?? null,
               attached_to: typeof item.attached_to === 'string' ? item.attached_to : null,
+              assigned_detachment: typeof item.assigned_detachment === 'string'
+                ? item.assigned_detachment
+                : typeof parsed.selectedDetachment === 'string' ? parsed.selectedDetachment : '',
             }];
           })
         : [];
@@ -136,9 +194,13 @@ function RosterBuilder() {
       return {
         roster,
         selectedFaction: typeof parsed.selectedFaction === 'string' ? parsed.selectedFaction : undefined,
-        selectedDetachment: typeof parsed.selectedDetachment === 'string' ? parsed.selectedDetachment : undefined,
+        selectedDetachments: readDetachmentList(parsed),
         pointsLimit: typeof parsed.pointsLimit === 'number' && Number.isFinite(parsed.pointsLimit)
           ? parsed.pointsLimit
+          : undefined,
+        forceDisposition: typeof parsed.forceDisposition === 'string'
+          && FORCE_DISPOSITIONS.includes(parsed.forceDisposition as typeof FORCE_DISPOSITIONS[number])
+          ? parsed.forceDisposition
           : undefined,
       };
     } catch (error) {
@@ -158,8 +220,19 @@ function RosterBuilder() {
 
   // NEW: Detachment & Points State
   const [detachments, setDetachments] = useState<Detachment[]>([]);
-  const [selectedDetachment, setSelectedDetachment] = useState<string>(savedData.selectedDetachment || "");
+  const [detachmentGroups, setDetachmentGroups] = useState<{
+    factionName: string;
+    subfactionName: string | null;
+    generic: Detachment[];
+    subfaction: Detachment[];
+  }>({ factionName: '', subfactionName: null, generic: [], subfaction: [] });
+  const [selectedDetachments, setSelectedDetachments] = useState<string[]>(savedData.selectedDetachments || []);
+  const [detachmentDPs, setDetachmentDPs] = useState<Record<string, number>>({});
+  const [isDetachmentPickerOpen, setIsDetachmentPickerOpen] = useState(false);
   const [pointsLimit, setPointsLimit] = useState<number>(savedData.pointsLimit || 2000);
+  const [forceDisposition, setForceDisposition] = useState<string>(
+    savedData.forceDisposition ?? FORCE_DISPOSITIONS[0],
+  );
 
   const [search, setSearch] = useState("");
   const [unitCategoryFilter, setUnitCategoryFilter] = useState("all");
@@ -189,8 +262,12 @@ function RosterBuilder() {
   const [selectedSize, setSelectedSize] = useState<number>(0);
   const [selectedWargear, setSelectedWargear] = useState<WargearSelection[]>([]);
   const [selectedEnhancement, setSelectedEnhancement] = useState<any | null>(null);
+  const [selectedUnitDetachment, setSelectedUnitDetachment] = useState<string>('');
   const [editingUnitId, setEditingUnitId] = useState<string | null>(null);
   const [detachmentDetails, setDetachmentDetails] = useState<DetachmentDetails | null>(null);
+  const [fieldManualTab, setFieldManualTab] = useState<FieldManualTab>('army-rule');
+  const [rosterDetailsCache, setRosterDetailsCache] = useState<Record<string, RosterExpandedDetails>>({});
+  const rosterDetailsRequests = useRef(new Set<string>());
   const [keywordPopup, setKeywordPopup] = useState<{ name: string; text: string } | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -200,8 +277,10 @@ function RosterBuilder() {
       !unit.keywords.some(keyword => ['VEHICLE', 'MONSTER'].includes(keyword.toUpperCase()))
     );
     if (leaders.length === 0) {
-      setLegalBodyguardIds({});
-      setLeaderAttachmentErrors({});
+      startTransition(() => {
+        setLegalBodyguardIds({});
+        setLeaderAttachmentErrors({});
+      });
       return;
     }
 
@@ -209,7 +288,7 @@ function RosterBuilder() {
     Promise.all(leaders.map(async leader => {
       try {
         const response = await fetch(
-          `http://127.0.0.1:8000/api/legal-bodyguards/${encodeURIComponent(leader.id)}`
+          `${API_URL}/api/legal-bodyguards/${encodeURIComponent(leader.id)}`
         );
         if (!response.ok) {
           throw new Error(`Legal bodyguard lookup failed with status ${response.status}`);
@@ -246,7 +325,7 @@ function RosterBuilder() {
 
   // 1. Fetch Factions
   useEffect(() => {
-    fetch('http://127.0.0.1:8000/api/factions')
+    fetch(`${API_URL}/api/factions`)
       .then(res => res.json())
       .then(data => {
         setFactions(data);
@@ -259,33 +338,92 @@ function RosterBuilder() {
     const [factionId, subfaction] = selectedFaction.split("|", 2);
     const params = new URLSearchParams({ faction_id: factionId });
     if (subfaction) params.set('subfaction', subfaction);
-    fetch(`http://127.0.0.1:8000/api/detachments?${params.toString()}`)
+    fetch(`${API_URL}/api/detachments?${params.toString()}`)
       .then(res => res.json())
-      .then(data => {
+      .then((body: unknown) => {
+        if (!isDetachmentList(body)) throw new Error('The detachment list response is invalid.');
+        const data = [...body.generic_detachments, ...body.subfaction_detachments];
         setDetachments(data);
-        if (data.length > 0) {
-          setSelectedDetachment(current =>
-            data.some((detachment: Detachment) => detachment.id === current)
-              ? current
-              : data[0].id
-          );
-        } else {
-          setSelectedDetachment("");
-        }
-      });
+        setDetachmentGroups({
+          factionName: body.faction_name,
+          subfactionName: body.subfaction,
+          generic: body.generic_detachments,
+          subfaction: body.subfaction_detachments,
+        });
+        setDetachmentDPs(Object.fromEntries(data.map(detachment => [
+          detachment.id,
+          typeof detachment.detachment_points === 'number' && Number.isFinite(detachment.detachment_points)
+            ? detachment.detachment_points
+            : DEFAULT_DETACHMENT_POINTS,
+        ])));
+        // Keep the player's choices that still exist; never pick one on their behalf.
+        setSelectedDetachments(current => current.filter(id => data.some(detachment => detachment.id === id)));
+      })
+      .catch(error => console.error('Failed to load detachments', error));
   }, [selectedFaction]);
+
+  // A unit whose detachment is missing (old saves, or none chosen yet) belongs to the first one.
+  const getUnitDetachment = (unit: Pick<RosterItem, 'assigned_detachment'>) =>
+    selectedDetachments.includes(unit.assigned_detachment)
+      ? unit.assigned_detachment
+      : selectedDetachments[0] ?? '';
+  const getDetachmentName = (detachmentId: string) =>
+    detachments.find(detachment => detachment.id === detachmentId)?.name || detachmentId;
+  const getDetachmentDP = (detachmentId: string) => detachmentDPs[detachmentId] ?? DEFAULT_DETACHMENT_POINTS;
+  const usedDetachmentPoints = selectedDetachments.reduce((total, id) => total + getDetachmentDP(id), 0);
+  const detachmentPointLimit = getDetachmentPointLimit(pointsLimit);
+  const isOverDetachmentLimit = usedDetachmentPoints > detachmentPointLimit;
+  const primaryDetachment = selectedDetachments[0] || 'none';
+
+  const addDetachment = (detachmentId: string) => {
+    // A detachment that would go over the Detachment Point budget cannot be added.
+    if (selectedDetachments.includes(detachmentId)) return;
+    if (usedDetachmentPoints + getDetachmentDP(detachmentId) > detachmentPointLimit) return;
+    setSelectedDetachments([...selectedDetachments, detachmentId]);
+    setIsDetachmentPickerOpen(false);
+  };
+
+  const removeDetachment = (detachmentId: string) => {
+    const remaining = selectedDetachments.filter(id => id !== detachmentId);
+    const affected = roster.filter(unit => getUnitDetachment(unit) === detachmentId);
+    const losingEnhancements = affected.filter(unit => unit.enhancement);
+    if (affected.length > 0) {
+      const message = remaining.length > 0
+        ? `${affected.length} unit(s) will move to ${getDetachmentName(remaining[0])}`
+          + (losingEnhancements.length > 0 ? ` and ${losingEnhancements.length} will lose their Enhancement` : '')
+          + '. Continue?'
+        : `${affected.length} unit(s) will have no detachment`
+          + (losingEnhancements.length > 0 ? ` and ${losingEnhancements.length} will lose their Enhancement` : '')
+          + '. Continue?';
+      if (!window.confirm(message)) return;
+    }
+    setSelectedDetachments(remaining);
+    setRoster(current => current.map(unit => {
+      if (!affected.some(item => item.instanceId === unit.instanceId)) return unit;
+      // Enhancements belong to the detachment, so they cannot follow the unit to another one.
+      const enhancementCost = unit.enhancement ? Number(unit.enhancement.cost) || 0 : 0;
+      return {
+        ...unit,
+        assigned_detachment: remaining[0] ?? '',
+        enhancement: null,
+        points: unit.points - enhancementCost,
+      };
+    }));
+  };
 
   // 3. Fetch Units for Search
   useEffect(() => {
     if (!selectedFaction) {
-      setGroupedUnits({});
-      setSearchError(null);
+      startTransition(() => {
+        setGroupedUnits({});
+        setSearchError(null);
+      });
       return;
     }
 
     let active = true;
-    setSearchError(null);
-    fetch(`http://127.0.0.1:8000/api/search?q=${search}&faction_id=${encodeURIComponent(selectedFaction)}`)
+    startTransition(() => setSearchError(null));
+    fetch(`${API_URL}/api/search?q=${search}&faction_id=${encodeURIComponent(selectedFaction)}`)
       .then(res => {
         if (!res.ok) throw new Error(`Unit search failed with status ${res.status}`);
         return res.json() as Promise<GroupedUnits>;
@@ -309,30 +447,40 @@ function RosterBuilder() {
   // 4. Validate Roster & Get Advice
   useEffect(() => {
     if (roster.length === 0) {
-      setViolations([]);
-      setValidationError(null);
-      setSuggestions([]);
+      startTransition(() => {
+        setViolations([]);
+        setValidationError(null);
+        setSuggestions([]);
+      });
       return;
     }
 
     let active = true;
-    setValidationError(null);
+    startTransition(() => setValidationError(null));
     const payload = {
       faction_id: selectedFaction.split("|")[0],
-      detachment_id: selectedDetachment || "none",
+      // The validator needs the Chapter to check subfaction detachments.
+      subfaction: selectedFaction.split("|")[1] ?? null,
+      // detachment_id stays for backends that still expect a single detachment.
+      detachment_id: selectedDetachments[0] || 'none',
+      detachments: selectedDetachments,
       points_limit: pointsLimit, // Use dynamic points limit
       entries: roster.map(r => ({
         instance_id: r.instanceId,
         datasheet_id: r.id,
         size: r.size,
+        wargear: normalizeWargear(r.wargear),
         is_warlord: r.is_warlord,
         enhancement: r.enhancement ? r.enhancement.name : null,
-        attached_to: r.attached_to ?? null
+        attached_to: r.attached_to ?? null,
+        assigned_detachment: selectedDetachments.includes(r.assigned_detachment)
+          ? r.assigned_detachment
+          : selectedDetachments[0] ?? '',
       }))
     };
 
     // Validate
-    fetch('http://127.0.0.1:8000/api/validate', {
+    fetch(`${API_URL}/api/validate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
@@ -353,7 +501,7 @@ function RosterBuilder() {
 
     // Get AI Advice (We only ask for advice if the list is valid)
     // Note: For now we are hardcoding "gunline" until we add a playstyle selector
-    fetch(`http://127.0.0.1:8000/api/advise?archetype=gunline`, {
+    fetch(`${API_URL}/api/advise?archetype=gunline`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
@@ -365,34 +513,59 @@ function RosterBuilder() {
     return () => {
       active = false;
     };
-  }, [roster, selectedFaction, selectedDetachment, pointsLimit]);
+  }, [roster, selectedFaction, selectedDetachments, pointsLimit]);
 
   useEffect(() => {
     try {
       localStorage.setItem('40k_roster_data', JSON.stringify({
-        roster, selectedFaction, selectedDetachment, pointsLimit
+        roster, selectedFaction, selectedDetachments, pointsLimit, forceDisposition
       }));
     } catch (error) {
       console.error('Failed to save roster data', error);
     }
-  }, [roster, selectedFaction, selectedDetachment, pointsLimit]);
+  }, [roster, selectedFaction, selectedDetachments, pointsLimit, forceDisposition]);
+
+  const fetchUnitDetails = async (unitId: string, detachmentId: string) => {
+    const res = await fetch(`${API_URL}/api/units/${encodeURIComponent(unitId)}?detachment_id=${encodeURIComponent(detachmentId)}`);
+    if (!res.ok) {
+      const errorBody = await res.json().catch(() => null);
+      throw new Error(errorBody?.detail || `Unit lookup failed with status ${res.status}.`);
+    }
+    const data: unknown = await res.json();
+    if (!isRecord(data) || typeof data.id !== 'string' || typeof data.name !== 'string' || !Array.isArray(data.keywords)) {
+      throw new Error('The unit details response is invalid.');
+    }
+    return data as UnitDetails;
+  };
+
+  // Enhancements come from the unit's own detachment, not the army's first one.
+  const changeUnitDetachment = (detachmentId: string) => {
+    if (!selectedUnitDetails) return;
+    const unitId = selectedUnitDetails.id;
+    setSelectedUnitDetachment(detachmentId);
+    setSelectedEnhancement(null);
+    fetchUnitDetails(unitId, detachmentId)
+      .then(data => {
+        setSelectedUnitDetails(current => (current && current.id === unitId
+          ? { ...current, available_enhancements: data.available_enhancements }
+          : current));
+      })
+      .catch(error => {
+        console.error('Failed to load enhancements for detachment', error);
+        setSelectedUnitDetails(current => (current && current.id === unitId
+          ? { ...current, available_enhancements: [] }
+          : current));
+      });
+  };
 
   const openUnitModal = (unitId: string, instanceId: string | null = null) => {
     setUnitDetailsError(null);
     setSelectedUnitDetails(null);
     setCanLeadUnits([]);
-    fetch(`http://127.0.0.1:8000/api/units/${encodeURIComponent(unitId)}?detachment_id=${encodeURIComponent(selectedDetachment)}`)
-      .then(async res => {
-        if (!res.ok) {
-          const errorBody = await res.json().catch(() => null);
-          throw new Error(errorBody?.detail || `Unit lookup failed with status ${res.status}.`);
-        }
-        const data: unknown = await res.json();
-        if (!isRecord(data) || typeof data.id !== 'string' || typeof data.name !== 'string' || !Array.isArray(data.keywords)) {
-          throw new Error('The unit details response is invalid.');
-        }
-        return data as UnitDetails;
-      })
+    const existingUnit = instanceId ? roster.find(r => r.instanceId === instanceId) : undefined;
+    const unitDetachment = existingUnit ? getUnitDetachment(existingUnit) : selectedDetachments[0] ?? '';
+    setSelectedUnitDetachment(unitDetachment);
+    fetchUnitDetails(unitId, unitDetachment)
       .then(data => {
         setSelectedUnitDetails(data);
         setEditingUnitId(instanceId);
@@ -400,7 +573,7 @@ function RosterBuilder() {
         if (data.keywords.some(
           keyword => typeof keyword === 'string' && keyword.toUpperCase() === 'CHARACTER'
         )) {
-          fetch(`http://127.0.0.1:8000/api/legal-bodyguards/${encodeURIComponent(unitId)}`)
+          fetch(`${API_URL}/api/legal-bodyguards/${encodeURIComponent(unitId)}`)
             .then(async response => {
               if (!response.ok) {
                 throw new Error(`Legal bodyguard lookup failed with status ${response.status}`);
@@ -411,7 +584,7 @@ function RosterBuilder() {
               }
               return Promise.all(bodyguardIds.map(async id => {
                 const bodyguardResponse = await fetch(
-                  `http://127.0.0.1:8000/api/units/${encodeURIComponent(id)}`
+                  `${API_URL}/api/units/${encodeURIComponent(id)}`
                 );
                 if (!bodyguardResponse.ok) {
                   throw new Error(`Bodyguard unit lookup failed with status ${bodyguardResponse.status}`);
@@ -433,7 +606,7 @@ function RosterBuilder() {
         }
 
         setUnitRulesText([]);
-        fetch(`http://127.0.0.1:8000/api/codex/unit/${encodeURIComponent(data.name)}`)
+        fetch(`${API_URL}/api/codex/unit/${encodeURIComponent(data.name)}`)
           .then(res => res.json())
           .then(textData => {
             if (textData.abilities && Array.isArray(textData.abilities)) {
@@ -445,7 +618,6 @@ function RosterBuilder() {
           .catch(() => console.error("Failed to fetch abilities"));
 
         if (instanceId) {
-          const existingUnit = roster.find(r => r.instanceId === instanceId);
           if (existingUnit) {
             setSelectedSize(existingUnit.size);
             setSelectedWargear(normalizeWargear(existingUnit.wargear));
@@ -466,8 +638,9 @@ function RosterBuilder() {
       });
   };
 
-  const openDetachmentDetails = () => {
-    fetch(`http://127.0.0.1:8000/api/detachments/${selectedDetachment}`)
+  const openDetachmentDetails = (detachmentId: string) => {
+    setFieldManualTab('army-rule');
+    fetch(`${API_URL}/api/detachments/${encodeURIComponent(detachmentId)}`)
       .then(async res => {
         if (!res.ok) throw new Error(`Request failed with status ${res.status}`);
         const data: DetachmentDetails = await res.json();
@@ -480,6 +653,82 @@ function RosterBuilder() {
           name: 'Detachment details unavailable',
           error: error instanceof Error ? error.message : 'Could not load detachment details.'
         });
+      });
+  };
+
+  const loadRosterDetails = (unit: RosterItem) => {
+    const cachedDetails = rosterDetailsCache[unit.instanceId];
+    if (
+      rosterDetailsRequests.current.has(unit.instanceId)
+      || cachedDetails?.status === 'loading'
+      || cachedDetails?.status === 'loaded'
+    ) return;
+
+    rosterDetailsRequests.current.add(unit.instanceId);
+    setRosterDetailsCache(current => ({
+      ...current,
+      [unit.instanceId]: {
+        status: 'loading',
+        abilities: [],
+        wargearOptions: [],
+      },
+    }));
+    Promise.allSettled([
+      fetchUnitDetails(unit.id, getUnitDetachment(unit) ?? ''),
+      fetch(`${API_URL}/api/codex/unit/${encodeURIComponent(unit.name)}`)
+        .then(async response => {
+          if (!response.ok) {
+            throw new Error(`Ability lookup failed with status ${response.status}.`);
+          }
+          const result: unknown = await response.json();
+          if (!isRecord(result) || !Array.isArray(result.abilities)) {
+            throw new Error('Ability lookup returned an invalid response.');
+          }
+          return result.abilities.flatMap((ability): { name: string; text: string }[] => {
+            if (
+              !isRecord(ability)
+              || typeof ability.name !== 'string'
+              || typeof ability.text !== 'string'
+            ) return [];
+            return [{ name: ability.name, text: ability.text }];
+          });
+        }),
+    ])
+      .then(([detailsResult, abilitiesResult]) => {
+        const errors = [detailsResult, abilitiesResult]
+          .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
+          .map(result => result.reason instanceof Error
+            ? result.reason.message
+            : 'Could not load unit details.');
+        if (errors.length === 2) {
+          throw new Error(errors.join(' '));
+        }
+        setRosterDetailsCache(current => ({
+          ...current,
+          [unit.instanceId]: {
+            status: 'loaded',
+            abilities: abilitiesResult.status === 'fulfilled' ? abilitiesResult.value : [],
+            wargearOptions: detailsResult.status === 'fulfilled'
+              ? detailsResult.value.wargear_options ?? []
+              : [],
+            error: errors.length > 0 ? errors.join(' ') : undefined,
+          },
+        }));
+      })
+      .catch(error => {
+        console.error(`Failed to load expanded roster details for ${unit.name}`, error);
+        setRosterDetailsCache(current => ({
+          ...current,
+          [unit.instanceId]: {
+            status: 'error',
+            abilities: [],
+            wargearOptions: [],
+            error: error instanceof Error ? error.message : 'Could not load unit details.',
+          },
+        }));
+      })
+      .finally(() => {
+        rosterDetailsRequests.current.delete(unit.instanceId);
       });
   };
 
@@ -516,8 +765,9 @@ function RosterBuilder() {
   const exportRoster = () => {
     const dataStr = JSON.stringify({
       selectedFaction,
-      selectedDetachment,
+      selectedDetachments,
       pointsLimit,
+      forceDisposition,
       roster
     }, null, 2);
 
@@ -547,13 +797,15 @@ function RosterBuilder() {
     const [factionId, subfaction] = selectedFaction.split('|', 2);
     const factionName = factions.find(faction => faction.id === factionId)?.name || factionId;
     const factionLabel = subfaction ? `${factionName} - ${subfaction}` : factionName;
-    const detachmentName = detachments.find(detachment => detachment.id === selectedDetachment)?.name
-      || selectedDetachment
-      || 'None';
+    const detachmentName = selectedDetachments.length > 0
+      ? selectedDetachments.map(getDetachmentName).join(', ')
+      : 'None';
+    const showUnitDetachment = selectedDetachments.length > 1;
     const unitRows = roster.map(unit => {
       const wargear = normalizeWargear(unit.wargear);
       const details = [
         `${unit.size} model${unit.size === 1 ? '' : 's'}`,
+        ...(showUnitDetachment ? [`Detachment: ${getDetachmentName(getUnitDetachment(unit))}`] : []),
         ...wargear.map(item => `${item.quantity > 1 ? `${item.quantity}x ` : ''}${item.name}`),
         ...(unit.enhancement ? [`Enhancement: ${unit.enhancement.name}`] : []),
       ];
@@ -579,7 +831,7 @@ function RosterBuilder() {
         </head>
         <body>
           <h1>${escapeHtml(factionLabel)} Roster</h1>
-          <p><strong>Detachment:</strong> ${escapeHtml(detachmentName)}</p>
+          <p><strong>Detachment${selectedDetachments.length > 1 ? 's' : ''}:</strong> ${escapeHtml(detachmentName)} (${usedDetachmentPoints} / ${detachmentPointLimit} DP)</p>
           <p><strong>Total:</strong> ${totalPoints} pts</p>
           <ul>${unitRows}</ul>
         </body>
@@ -602,9 +854,10 @@ function RosterBuilder() {
         }
 
         const data: unknown = JSON.parse(content);
+        const importedDetachments = isRecord(data) ? readDetachmentList(data) : undefined;
         if (!isRecord(data) ||
           typeof data.selectedFaction !== 'string' ||
-          typeof data.selectedDetachment !== 'string' ||
+          !importedDetachments ||
           typeof data.pointsLimit !== 'number' ||
           !Number.isFinite(data.pointsLimit) ||
           !Array.isArray(data.roster)) {
@@ -642,12 +895,21 @@ function RosterBuilder() {
               : [],
             enhancement: item.enhancement ?? null,
             attached_to: typeof item.attached_to === 'string' ? item.attached_to : null,
+            assigned_detachment: typeof item.assigned_detachment === 'string'
+              ? item.assigned_detachment
+              : importedDetachments[0] ?? '',
           };
         });
 
         setSelectedFaction(data.selectedFaction);
-        setSelectedDetachment(data.selectedDetachment);
+        setSelectedDetachments(importedDetachments);
         setPointsLimit(data.pointsLimit);
+        setForceDisposition(
+          typeof data.forceDisposition === 'string'
+            && FORCE_DISPOSITIONS.includes(data.forceDisposition as typeof FORCE_DISPOSITIONS[number])
+            ? data.forceDisposition
+            : FORCE_DISPOSITIONS[0],
+        );
         setRoster(importedRoster);
       } catch (error) {
         console.error('Failed to parse imported roster', error);
@@ -670,6 +932,10 @@ function RosterBuilder() {
     const pointsTier = selectedUnitDetails.points_options.find(p => p.models === selectedSize);
     const baseCost = pointsTier ? pointsTier.cost : selectedUnitDetails.points_options[0].cost;
     const enhancementCost = selectedEnhancement ? selectedEnhancement.cost : 0;
+    // With one detachment the unit is auto-assigned; with several the modal's choice is used.
+    const unitDetachment = selectedDetachments.includes(selectedUnitDetachment)
+      ? selectedUnitDetachment
+      : selectedDetachments[0] ?? '';
 
     if (editingUnitId) {
       setRoster(roster.map(r => r.instanceId === editingUnitId ? {
@@ -677,7 +943,8 @@ function RosterBuilder() {
         size: selectedSize,
         points: baseCost + enhancementCost,
         wargear: selectedWargear,
-        enhancement: selectedEnhancement
+        enhancement: selectedEnhancement,
+        assigned_detachment: unitDetachment,
       } : r));
     } else {
       const newItem: RosterItem = {
@@ -689,7 +956,8 @@ function RosterBuilder() {
         wargear: selectedWargear,
         instanceId: crypto.randomUUID(),
         keywords: selectedUnitDetails.keywords,
-        enhancement: selectedEnhancement
+        enhancement: selectedEnhancement,
+        assigned_detachment: unitDetachment,
       };
       setRoster([...roster, newItem]);
     }
@@ -716,11 +984,14 @@ function RosterBuilder() {
   const startSimulator = () => {
     if (!selectedFaction || roster.length === 0) return;
 
-    const [factionId] = selectedFaction.split("|", 2);
+    const [factionId, subfaction] = selectedFaction.split("|", 2);
     const activeGameRoster = {
       faction_id: factionId,
-      detachment_id: selectedDetachment || "none",
+      subfaction: subfaction ?? null,
+      detachment_id: primaryDetachment,
+      detachments: selectedDetachments,
       points_limit: pointsLimit,
+      force_disposition: forceDisposition,
       entries: roster.map(unit => ({
         instance_id: unit.instanceId,
         datasheet_id: unit.id,
@@ -730,6 +1001,7 @@ function RosterBuilder() {
         wargear: unit.wargear,
         enhancement: unit.enhancement ? unit.enhancement.name : null,
         attached_to: unit.attached_to ?? null,
+        assigned_detachment: getUnitDetachment(unit),
       })),
     };
 
@@ -756,7 +1028,7 @@ function RosterBuilder() {
 
   const showKeywordDefinition = (keyword: string) => {
     setKeywordPopup({ name: keyword, text: "Loading definition..." });
-    fetch(`http://127.0.0.1:8000/api/keywords/${encodeURIComponent(keyword)}`)
+    fetch(`${API_URL}/api/keywords/${encodeURIComponent(keyword)}`)
       .then(res => {
         if (!res.ok) throw new Error(`Keyword lookup failed with status ${res.status}`);
         return res.json();
@@ -819,8 +1091,8 @@ function RosterBuilder() {
 
     try {
       const [metadataResponse, detachmentsResponse] = await Promise.all([
-        fetch(`http://127.0.0.1:8000/api/faction-metadata/${encodeURIComponent(f.id)}`),
-        fetch(`http://127.0.0.1:8000/api/detachments?faction_id=${encodeURIComponent(f.id)}`),
+        fetch(`${API_URL}/api/faction-metadata/${encodeURIComponent(f.id)}`),
+        fetch(`${API_URL}/api/detachments?faction_id=${encodeURIComponent(f.id)}`),
       ]);
       if (!metadataResponse.ok) {
         throw new Error(`Faction metadata request failed (${metadataResponse.status})`);
@@ -832,8 +1104,9 @@ function RosterBuilder() {
         metadataResponse.json(),
         detachmentsResponse.json(),
       ]);
+      if (!isDetachmentList(detachmentsData)) throw new Error('The detachment list response is invalid.');
       setFactionMeta(metadata);
-      setPreviewDetachments(detachmentsData);
+      setPreviewDetachments(detachmentsData.generic_detachments);
     } catch (error) {
       console.error('Failed to load faction details', error);
       setSelectionError('Could not load faction details. Please try again.');
@@ -898,6 +1171,17 @@ function RosterBuilder() {
               <h1>{tempFaction.name}</h1>
               <p>{factionMeta?.lore || 'Faction lore is not available yet.'}</p>
               <p><strong>Playstyle:</strong> {factionMeta?.playstyle || 'Playstyle information is not available yet.'}</p>
+              <h2 style={{ marginBottom: '0.5rem' }}>Army Rule</h2>
+              {factionMeta?.army_rule ? (
+                <div className="dc-ability-card">
+                  <strong>{factionMeta.army_rule.name}</strong>
+                  <p style={{ whiteSpace: 'pre-wrap', lineHeight: '1.6', color: '#ccc', marginTop: '0.5rem' }}>
+                    {cleanMarkdown(factionMeta.army_rule.description)}
+                  </p>
+                </div>
+              ) : (
+                <p>Army rule text is not available for this faction.</p>
+              )}
               <h2 style={{ marginBottom: '1rem' }}>Available Detachments</h2>
               {isLoadingFaction ? <p>Loading faction details...</p> : (
                 <div className="faction-grid">
@@ -979,22 +1263,46 @@ function RosterBuilder() {
                 if (roster.length > 0 && !window.confirm("Changing factions will clear your current roster. Are you sure?")) return;
                 setRoster([]);
                 setSelectedFaction("");
+                setSelectedDetachments([]);
                 setSelectionStep('grid');
               }}
             >
               Change
             </button>
 
-            <div className="detachment-group">
-              <select className="detachment-select" value={selectedDetachment} onChange={(e) => setSelectedDetachment(e.target.value)}>
-                {detachments.length === 0 && <option value="">No Detachments</option>}
-                {detachments.map(d => <option key={d.id} value={d.id}>{d.name}</option>)}
-              </select>
-              {selectedDetachment && (
-                <button className="info-btn" onClick={openDetachmentDetails}>
-                  ℹ️ Rules
-                </button>
+            <div className="detachment-group detachment-tags" aria-label="Selected detachments">
+              {selectedDetachments.length === 0 && (
+                <span className="detachment-tag-empty">No detachment</span>
               )}
+              {selectedDetachments.map(id => (
+                <span className="detachment-tag" key={id}>
+                  <button
+                    type="button"
+                    className="detachment-tag-name"
+                    onClick={() => openDetachmentDetails(id)}
+                    title="Read detachment rules"
+                  >
+                    {getDetachmentName(id)}
+                  </button>
+                  <span className="detachment-tag-dp">{getDetachmentDP(id)} DP</span>
+                  <button
+                    type="button"
+                    className="detachment-tag-remove"
+                    aria-label={`Remove ${getDetachmentName(id)}`}
+                    onClick={() => removeDetachment(id)}
+                  >
+                    ×
+                  </button>
+                </span>
+              ))}
+              <button
+                type="button"
+                className="info-btn add-detachment-btn"
+                onClick={() => setIsDetachmentPickerOpen(true)}
+                disabled={detachments.length === selectedDetachments.length}
+              >
+                + Add Detachment
+              </button>
             </div>
 
             <select className="points-select" value={pointsLimit} onChange={(e) => setPointsLimit(Number(e.target.value))}>
@@ -1003,12 +1311,30 @@ function RosterBuilder() {
               <option value={2000}>2000 pts</option>
               <option value={3000}>3000 pts</option>
             </select>
+            <label className="force-disposition-picker">
+              <span>FORCE DISPOSITION</span>
+              <select
+                value={forceDisposition}
+                onChange={event => setForceDisposition(event.currentTarget.value)}
+              >
+                {FORCE_DISPOSITIONS.map(disposition => (
+                  <option key={disposition} value={disposition}>{disposition}</option>
+                ))}
+              </select>
+            </label>
           </div>
         </div>
 
         <div className="header-right">
           <div className={`points-display ${isOverLimit ? 'points-error' : ''}`}>
             Total: <strong>{totalPoints}</strong> / {pointsLimit} pts
+          </div>
+          <div
+            className={`points-display dp-tracker ${isOverDetachmentLimit ? 'dp-over-limit' : ''}`}
+            title={`Detachment Points: ${pointsLimit} pts allows ${detachmentPointLimit} DP`}
+            role="status"
+          >
+            DP: <strong>{usedDetachmentPoints}</strong> / {detachmentPointLimit}
           </div>
           <input
             type="file"
@@ -1143,7 +1469,7 @@ function RosterBuilder() {
                 <h2>Active Muster Roster</h2>
                 <span className="roster-overview-subtitle">
                   {selectedFaction.includes('|') ? selectedFaction.split('|')[1] : factions.find(f => f.id === selectedFaction)?.name}
-                  {selectedDetachment && ` · ${detachments.find(detachment => detachment.id === selectedDetachment)?.name || 'Detachment'}`}
+                  {selectedDetachments.length > 0 && ` · ${selectedDetachments.map(getDetachmentName).join(' + ')}`}
                 </span>
               </div>
               {roster.length > 0 && (
@@ -1198,101 +1524,169 @@ function RosterBuilder() {
             <ul className="roster-list">
               {roster.map((unit, index) => (
                 <li key={unit.instanceId} className={`roster-item ${unit.is_warlord ? 'warlord' : ''}`}>
-                  <div className="item-info clickable" onClick={() => openUnitModal(unit.id, unit.instanceId)}>
-                    <div style={{ display: 'flex', flexDirection: 'column', width: '100%' }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                        <div>
-                          <span className="roster-unit-type">
-                            {unit.is_warlord
-                              ? 'SUPREME WARLORD // HIGH COMMAND'
-                              : unit.keywords.some(keyword => keyword.toUpperCase() === 'CHARACTER')
-                                ? 'CHARACTER // OFFICER'
-                                : unit.keywords.some(keyword => keyword.toUpperCase() === 'BATTLELINE')
-                                  ? 'BATTLELINE COHORT'
-                                  : unit.keywords.some(keyword => keyword.toUpperCase() === 'VEHICLE')
-                                    ? 'ARMORED ASSET'
-                                      : unit.keywords.some(keyword => keyword.toUpperCase() === 'MONSTER')
-                                        ? 'MONSTROUS ASSET'
-                                        : unit.keywords.some(keyword => keyword.toUpperCase() === 'MOUNTED')
-                                          ? 'MOUNTED AUXILIA'
-                                          : unit.keywords.some(keyword => keyword.toUpperCase() === 'AIRCRAFT')
-                                            ? 'AERIAL ASSET'
-                                            : 'FIELD FORMATION'}
+                  <div className="roster-item-top-row">
+                    <div className="item-info clickable" onClick={() => openUnitModal(unit.id, unit.instanceId)}>
+                      <span className="roster-unit-type">
+                        {unit.is_warlord
+                          ? 'SUPREME WARLORD'
+                          : unit.keywords.some(keyword => keyword.toUpperCase() === 'CHARACTER')
+                            ? 'CHARACTER'
+                            : unit.keywords.some(keyword => keyword.toUpperCase() === 'BATTLELINE')
+                              ? 'BATTLELINE'
+                              : 'FIELD FORMATION'}
+                      </span>
+                      <div className="roster-unit-title-line">
+                        <span className="roster-unit-name">{unit.name}</span>
+                        <span className="item-size">{unit.size} models</span>
+                        {unit.is_warlord && <span className="warlord-badge">WARLORD</span>}
+                        {getUnitDetachment(unit) && (
+                          <span className="roster-unit-detachment">
+                            {getDetachmentName(getUnitDetachment(unit))}
                           </span>
-                          <span className="roster-unit-name">{unit.name}</span>
-                          <span className="item-size">({unit.size} models)</span>
-                          {unit.is_warlord && <span className="warlord-badge" style={{ marginLeft: '0.5rem' }}>WARLORD</span>}
-                        </div>
-                        <div className="item-actions">
-                          <span className="item-pts">{unit.points} PTS</span>
-                          {unit.keywords && unit.keywords.some(k => k.toUpperCase() === 'CHARACTER') && (
-                            <button className="warlord-btn" onClick={(event) => { event.stopPropagation(); setWarlord(unit.instanceId); }}>👑</button>
-                          )}
-                          <button className="remove-btn" onClick={(event) => { event.stopPropagation(); removeUnit(index); }}>X</button>
-                        </div>
-                      </div>
-                      {unit.keywords?.some(keyword => keyword.toUpperCase() === 'CHARACTER') &&
-                        !unit.keywords.some(keyword => ['VEHICLE', 'MONSTER'].includes(keyword.toUpperCase())) && (
-                          <label
-                            style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginTop: '0.5rem', fontSize: '0.85rem' }}
-                            onClick={event => event.stopPropagation()}
-                          >
-                            <span>Attach to:</span>
-                            <select
-                              aria-label={`Attach ${unit.name} to a unit`}
-                              value={unit.attached_to ?? ''}
-                              onChange={event => setAttachedTo(unit.instanceId, event.target.value || null)}
-                            >
-                              <option value="">Select Unit</option>
-                              {roster
-                                .filter(candidate =>
-                                  legalBodyguardIds[unit.instanceId]?.includes(candidate.id)
-                                )
-                                .map(candidate => (
-                                  <option key={candidate.instanceId} value={candidate.instanceId}>
-                                    {candidate.name}
-                                  </option>
-                                ))}
-                            </select>
-                          </label>
                         )}
-                      {leaderAttachmentErrors[unit.instanceId] && (
-                        <p role="alert" style={{ margin: '0.35rem 0 0', color: '#ff8585', fontSize: '0.8rem' }}>
-                          {leaderAttachmentErrors[unit.instanceId]}
+                        <span className="item-pts">{unit.points} PTS</span>
+                      </div>
+                    </div>
+                    <div className="item-actions roster-item-actions">
+                      {unit.keywords.some(keyword => keyword.toUpperCase() === 'CHARACTER') && (
+                        <button
+                          type="button"
+                          className="warlord-btn"
+                          aria-label={`Set ${unit.name} as Warlord`}
+                          onClick={() => setWarlord(unit.instanceId)}
+                        >
+                          👑
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="remove-btn"
+                        aria-label={`Remove ${unit.name}`}
+                        onClick={() => removeUnit(index)}
+                      >
+                        X
+                      </button>
+                    </div>
+                  </div>
+                  {unit.keywords.some(keyword => keyword.toUpperCase() === 'CHARACTER')
+                    && !unit.keywords.some(keyword => ['VEHICLE', 'MONSTER'].includes(keyword.toUpperCase())) && (
+                    <div className="roster-item-bottom-row">
+                      <label className="roster-attach-control">
+                        <span>Attach to</span>
+                        <select
+                          aria-label={`Attach ${unit.name} to a unit`}
+                          value={unit.attached_to ?? ''}
+                          onChange={event => setAttachedTo(unit.instanceId, event.target.value || null)}
+                        >
+                          <option value="">Select Unit</option>
+                          {roster
+                            .filter(candidate =>
+                              legalBodyguardIds[unit.instanceId]?.includes(candidate.id)
+                            )
+                            .map(candidate => (
+                              <option key={candidate.instanceId} value={candidate.instanceId}>
+                                {candidate.name}
+                              </option>
+                            ))}
+                        </select>
+                      </label>
+                    </div>
+                  )}
+                  {leaderAttachmentErrors[unit.instanceId] && (
+                    <p role="alert" className="roster-attachment-error">
+                      {leaderAttachmentErrors[unit.instanceId]}
+                    </p>
+                  )}
+                  <div className="roster-expanded-details">
+                    <details
+                      className="roster-accordion"
+                      onToggle={event => {
+                        if (event.currentTarget.open) loadRosterDetails(unit);
+                      }}
+                    >
+                      <summary>Wargear</summary>
+                      {rosterDetailsCache[unit.instanceId]?.status === 'loading' && (
+                        <p className="roster-details-message">Loading wargear and abilities...</p>
+                      )}
+                      {rosterDetailsCache[unit.instanceId]?.status === 'error' && (
+                        <p className="roster-details-message" role="alert">
+                          {rosterDetailsCache[unit.instanceId].error}
                         </p>
                       )}
-                      {roster
-                        .filter(character =>
-                          character.attached_to === unit.instanceId &&
-                          character.keywords?.some(keyword => keyword.toUpperCase() === 'CHARACTER')
-                        )
-                        .map(character => (
-                          <div key={character.instanceId} className="roster-led-indicator">
-                            🛡️ Led by {character.name}
-                          </div>
-                        ))}
-                      {/* Bottom Row: Custom Wargear Loadout */}
-                      {unit.wargear && unit.wargear.length > 0 && (
-                        <div style={{ marginTop: '0.5rem', paddingLeft: '0.5rem', borderLeft: '2px solid #444' }}>
-                          {normalizeWargear(unit.wargear).map((w, wIdx) => (
-                            <div key={wIdx} style={{ fontSize: '0.8rem', color: '#aaa', marginTop: '0.2rem' }}>
-                              <span className="roster-wargear-marker">+</span>{' '}
-                              <span className="roster-wargear-name">
-                                {w.quantity > 1 ? `${w.quantity}x ` : ''}{w.name}
-                              </span>
-                              {w.replaced && w.replaced.length > 0 && (
-                                <span style={{ color: '#666' }}> (replaces {w.replaced.join(', ')})</span>
-                              )}
-                            </div>
-                          ))}
-                        </div>
+                      {rosterDetailsCache[unit.instanceId]?.status === 'loaded' && (
+                        <>
+                          {rosterDetailsCache[unit.instanceId].error && (
+                            <p className="roster-details-message" role="alert">
+                              {rosterDetailsCache[unit.instanceId].error}
+                            </p>
+                          )}
+                          <section className="roster-expanded-section">
+                            {unit.wargear.length > 0 ? (
+                              <div className="roster-wargear-list">
+                                {normalizeWargear(unit.wargear).map((w, wIdx) => (
+                                  <div key={`${w.name}-${wIdx}`} className="roster-wargear-entry">
+                                    <span className="roster-wargear-marker">+</span>{' '}
+                                    <span className="roster-wargear-name">
+                                      {w.quantity > 1 ? `${w.quantity}x ` : ''}{w.name}
+                                    </span>
+                                    {w.replaced.length > 0 && (
+                                      <span className="roster-wargear-replaced"> (replaces {w.replaced.join(', ')})</span>
+                                    )}
+                                  </div>
+                                ))}
+                              </div>
+                            ) : <p className="roster-details-message">No custom wargear selected.</p>}
+                            {rosterDetailsCache[unit.instanceId].wargearOptions.length > 0 && (
+                              <ul className="roster-wargear-options">
+                                {rosterDetailsCache[unit.instanceId].wargearOptions.map((option, optionIndex) => (
+                                  <li key={`${option.replaces.join('-')}-${optionIndex}`}>
+                                    Replace {option.replaces.join(', ')} with {option.choices.join(', ')}.
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
+                            {unit.enhancement && (
+                              <p className="roster-enhancement">Enhancement: {unit.enhancement.name}</p>
+                            )}
+                          </section>
+                        </>
                       )}
-                    {unit.enhancement && (
-                      <div style={{ marginTop: '0.5rem', fontSize: '0.8rem', color: 'var(--border-gold)' }}>
-                        ✨ {unit.enhancement.name}
-                      </div>
-                    )}
-                    </div>
+                    </details>
+                    <details
+                      className="roster-accordion"
+                      onToggle={event => {
+                        if (event.currentTarget.open) loadRosterDetails(unit);
+                      }}
+                    >
+                      <summary>Abilities</summary>
+                      {rosterDetailsCache[unit.instanceId]?.status === 'loading' && (
+                        <p className="roster-details-message">Loading wargear and abilities...</p>
+                      )}
+                      {rosterDetailsCache[unit.instanceId]?.status === 'error' && (
+                        <p className="roster-details-message" role="alert">
+                          {rosterDetailsCache[unit.instanceId].error}
+                        </p>
+                      )}
+                      {rosterDetailsCache[unit.instanceId]?.status === 'loaded' && (
+                        <>
+                          {rosterDetailsCache[unit.instanceId].error && (
+                            <p className="roster-details-message" role="alert">
+                              {rosterDetailsCache[unit.instanceId].error}
+                            </p>
+                          )}
+                          <section className="roster-expanded-section">
+                            {rosterDetailsCache[unit.instanceId].abilities.length > 0 ? (
+                              rosterDetailsCache[unit.instanceId].abilities.map((ability, abilityIndex) => (
+                                <article key={`${ability.name}-${abilityIndex}`} className="roster-expanded-ability">
+                                  <strong>{ability.name}</strong>
+                                  <p>{cleanMarkdown(ability.text)}</p>
+                                </article>
+                              ))
+                            ) : <p className="roster-details-message">No ability text is available for this unit.</p>}
+                          </section>
+                        </>
+                      )}
+                    </details>
                   </div>
                 </li>
               ))}
@@ -1560,6 +1954,21 @@ function RosterBuilder() {
                 </select>
               </div>
 
+              {selectedDetachments.length > 1 && (
+                <div className="dc-size-picker">
+                  <label htmlFor="unit-detachment-select">DETACHMENT</label>
+                  <select
+                    id="unit-detachment-select"
+                    value={selectedUnitDetachment}
+                    onChange={event => changeUnitDetachment(event.target.value)}
+                  >
+                    {selectedDetachments.map(id => (
+                      <option key={id} value={id}>{getDetachmentName(id)}</option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
               {selectedUnitDetails.available_enhancements &&
                selectedUnitDetails.available_enhancements.length > 0 &&
                selectedUnitDetails.keywords.some(k => k.toUpperCase() === 'CHARACTER') &&
@@ -1589,7 +1998,7 @@ function RosterBuilder() {
                           type="enhancement"
                           name={selectedEnhancement.name}
                           faction={selectedFaction}
-                          detachment={selectedDetachment}
+                          detachment={selectedUnitDetachment}
                         />
                     </div>
                   )}
@@ -1607,73 +2016,168 @@ function RosterBuilder() {
         </div>
       )}
 
-      {detachmentDetails && (
-        <div className="modal-overlay">
-          <div className="datacard" style={{ maxWidth: '600px' }}>
+      {isDetachmentPickerOpen && (
+        <div className="modal-overlay" onClick={() => setIsDetachmentPickerOpen(false)}>
+          <div
+            className="datacard detachment-picker"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="detachment-picker-title"
+            onClick={event => event.stopPropagation()}
+          >
             <div className="dc-header">
               <div className="dc-title">
-                <h1>{detachmentDetails.name}</h1>
+                <h1 id="detachment-picker-title">Add Detachment</h1>
+                <div className="dc-keywords">{pointsLimit.toLocaleString()} PTS BATTLE SIZE</div>
+              </div>
+              <button className="dc-close" onClick={() => setIsDetachmentPickerOpen(false)}>×</button>
+            </div>
+            <div
+              className={`detachment-picker-total${isOverDetachmentLimit ? ' dp-over-limit' : ''}`}
+              role="status"
+            >
+              <span>Total DP</span>
+              <strong>{usedDetachmentPoints} / {detachmentPointLimit}</strong>
+              <small>
+                {Math.max(0, detachmentPointLimit - usedDetachmentPoints)} DP remaining
+              </small>
+            </div>
+            <div className="dc-scroll-area">
+              {[
+                { key: 'generic', title: `${detachmentGroups.factionName} Detachments`, items: detachmentGroups.generic },
+                ...(detachmentGroups.subfaction.length > 0
+                  ? [{
+                    key: 'subfaction',
+                    title: `${detachmentGroups.subfactionName ?? 'Subfaction'} Detachments`,
+                    items: detachmentGroups.subfaction,
+                  }]
+                  : []),
+              ].map(group => (
+                <section className="detachment-picker-group" key={group.key} aria-label={group.title}>
+                  <h2>{group.title}</h2>
+                  <ul className="detachment-picker-list">
+                    {group.items.map(detachment => {
+                      const cost = getDetachmentDP(detachment.id);
+                      const isSelected = selectedDetachments.includes(detachment.id);
+                      const wouldExceed = usedDetachmentPoints + cost > detachmentPointLimit;
+                      return (
+                        <li
+                          key={detachment.id}
+                          className={`detachment-picker-row${isSelected ? ' selected' : ''}${!isSelected && wouldExceed ? ' over-budget' : ''}`}
+                        >
+                          <span className="detachment-picker-name">
+                            {detachment.name} <span className="detachment-picker-cost">({cost} DP)</span>
+                          </span>
+                          <button
+                            type="button"
+                            className="detachment-picker-add"
+                            disabled={isSelected || wouldExceed}
+                            title={wouldExceed && !isSelected
+                              ? `Needs ${cost} DP; ${Math.max(0, detachmentPointLimit - usedDetachmentPoints)} remaining`
+                              : undefined}
+                            onClick={() => addDetachment(detachment.id)}
+                          >
+                            {isSelected ? 'Added' : 'Add'}
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </section>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {detachmentDetails && (
+        <div className="modal-overlay">
+          <div
+            className="datacard field-manual-card"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="field-manual-title"
+          >
+            <div className="dc-header">
+              <div className="dc-title">
+                <h1 id="field-manual-title">{detachmentDetails.name}</h1>
                 <div className="dc-keywords">FIELD MANUAL</div>
               </div>
               <button className="dc-close" onClick={() => setDetachmentDetails(null)}>×</button>
             </div>
 
-            <div className="dc-scroll-area">
+            <div className="dc-scroll-area field-manual-content">
               {detachmentDetails.error ? (
                 <p className="dc-empty">{detachmentDetails.error}</p>
               ) : (
                 <>
-                  <div className="dc-abilities-section">
-                    <h3>ARMY RULE</h3>
-                    {detachmentDetails.army_rule ? (
-                      <div className="dc-ability-card" style={{ borderLeftColor: 'var(--accent-green)' }}>
-                        <strong>{detachmentDetails.army_rule.name}</strong>
-                        <p style={{ whiteSpace: 'pre-wrap', lineHeight: '1.6', color: '#ccc', marginTop: '0.5rem' }}>
-                          {cleanMarkdown(detachmentDetails.army_rule.description ?? '')}
-                        </p>
-                      </div>
-                    ) : (
-                      <p className="dc-empty">Army rule unavailable.</p>
+                  <div className="field-manual-tabs" role="tablist" aria-label="Field Manual sections">
+                    {([
+                      ['army-rule', 'ARMY RULE'],
+                      ['detachment-rule', 'DETACHMENT RULES'],
+                      ['enhancements', 'ENHANCEMENTS'],
+                      ['stratagems', 'STRATAGEMS'],
+                    ] as const).map(([tab, label]) => (
+                      <button
+                        key={tab}
+                        type="button"
+                        role="tab"
+                        id={`field-manual-tab-${tab}`}
+                        aria-selected={fieldManualTab === tab}
+                        aria-controls="field-manual-panel"
+                        className={fieldManualTab === tab ? 'active' : ''}
+                        onClick={() => setFieldManualTab(tab)}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  <section
+                    className="field-manual-panel"
+                    id="field-manual-panel"
+                    role="tabpanel"
+                    aria-labelledby={`field-manual-tab-${fieldManualTab}`}
+                    tabIndex={0}
+                  >
+                    {fieldManualTab === 'army-rule' && (
+                      detachmentDetails.army_rule ? (
+                        <article className="field-manual-rule-card army">
+                          <h2>{detachmentDetails.army_rule.name}</h2>
+                          <p>{cleanMarkdown(detachmentDetails.army_rule.description ?? '')}</p>
+                        </article>
+                      ) : <p className="dc-empty">Army rule unavailable.</p>
                     )}
-                  </div>
-
-                  <div className="dc-abilities-section">
-                    <h3>DETACHMENT RULE</h3>
-                    {detachmentDetails.rules?.map((r, i) => (
-                      <div key={i} className="dc-ability-card" style={{ borderLeftColor: 'var(--accent-green)' }}>
-                        <strong>{r.name}</strong>
-                        <p style={{ whiteSpace: 'pre-wrap', lineHeight: '1.6', color: '#ccc', marginTop: '0.5rem' }}>
-                          {cleanMarkdown(r.description ?? '')}
-                        </p>
-                      </div>
-                    ))}
-                  </div>
-
-                  <div className="dc-abilities-section" style={{ marginTop: '1.5rem' }}>
-                    <h3>ENHANCEMENTS</h3>
-                    {detachmentDetails.enhancements && detachmentDetails.enhancements.length > 0
-                      ? detachmentDetails.enhancements.map((e, i) => (
-                        <div key={e.id ?? `${e.name}-${i}`} className="dc-ability-card" style={{ borderLeftColor: 'var(--border-gold)' }}>
-                          <strong>{e.name} ({e.cost} pts)</strong>
-                          <p style={{ whiteSpace: 'pre-wrap', lineHeight: '1.6', color: '#ccc', marginTop: '0.5rem' }}>
-                            {cleanMarkdown(e.description ?? 'Rules text pending MCP update')}
-                          </p>
-                        </div>
-                      ))
-                      : <p className="dc-empty">No enhancements are available for this detachment.</p>}
-                  </div>
-
-                  <div className="dc-abilities-section" style={{ marginTop: '1.5rem' }}>
-                    <h3>STRATAGEMS</h3>
-                    {detachmentDetails.stratagems?.map((s, i) => (
-                      <div key={i} className="dc-ability-card" style={{ borderLeftColor: '#007bff' }}>
-                        <strong>{s.name} ({s.cp_cost} CP)</strong>
-                        <p style={{ whiteSpace: 'pre-wrap', lineHeight: '1.6', color: '#ccc', marginTop: '0.5rem' }}>
-                          {cleanMarkdown(s.description ?? '')}
-                        </p>
-                      </div>
-                    ))}
-                  </div>
+                    {fieldManualTab === 'detachment-rule' && (
+                      detachmentDetails.rules?.length ? detachmentDetails.rules.map((rule, index) => (
+                        <article className="field-manual-rule-card detachment" key={`${rule.name}-${index}`}>
+                          <h2>{rule.name}</h2>
+                          {rule.source === 'ability-dsl' && (
+                            <span className="field-manual-source">Mechanical summary from local ability data</span>
+                          )}
+                          {rule.source === 'ability-dsl-untranslated' && (
+                            <span className="field-manual-source">Structured rule data from the local dataset</span>
+                          )}
+                          <p>{cleanMarkdown(rule.description ?? '')}</p>
+                        </article>
+                      )) : <p className="dc-empty">No detachment rule is available.</p>
+                    )}
+                    {fieldManualTab === 'enhancements' && (
+                      detachmentDetails.enhancements?.length ? detachmentDetails.enhancements.map((enhancement, index) => (
+                        <article className="field-manual-rule-card enhancement" key={enhancement.id ?? `${enhancement.name}-${index}`}>
+                          <h2>{enhancement.name} <span>{enhancement.cost} pts</span></h2>
+                          <p>{cleanMarkdown(enhancement.description ?? 'Rules text pending update')}</p>
+                        </article>
+                      )) : <p className="dc-empty">No enhancements are available for this detachment.</p>
+                    )}
+                    {fieldManualTab === 'stratagems' && (
+                      detachmentDetails.stratagems?.length ? detachmentDetails.stratagems.map((stratagem, index) => (
+                        <article className="field-manual-rule-card stratagem" key={`${stratagem.name}-${index}`}>
+                          <h2>{stratagem.name} <span>{stratagem.cp_cost} CP</span></h2>
+                          <p>{cleanMarkdown(stratagem.description ?? '')}</p>
+                        </article>
+                      )) : <p className="dc-empty">No stratagems are available for this detachment.</p>
+                    )}
+                  </section>
                 </>
               )}
             </div>

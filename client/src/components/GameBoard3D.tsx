@@ -1,19 +1,25 @@
-import { useEffect, useRef, useState, type RefObject } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { Canvas, useFrame, useThree } from '@react-three/fiber';
-import { ContactShadows, Edges, Grid, Html, Line, OrbitControls, Text } from '@react-three/drei';
-import { MathUtils, Raycaster, Vector2, type Group, type Mesh, type Object3D } from 'three';
+import { Billboard, ContactShadows, DragControls, Edges, Grid, Html, Line, OrbitControls, Text } from '@react-three/drei';
+import { MathUtils, Matrix4, type MeshBasicMaterial, Raycaster, Vector2, Vector3, type Group, type Mesh, type Object3D } from 'three';
 import {
+  AURA_RANGE_INCHES,
   BOARD_HEIGHT,
   BOARD_PIXELS_PER_INCH,
   BOARD_WIDTH,
   UNIT_CENTER_OFFSET_INCHES,
   UNIT_CENTER_OFFSET_PIXELS,
+  getProjectedAuraColor,
 } from '../constants/gameBoard';
 import { hasLineOfSight } from '../utils/lineOfSight';
 import type { GameState } from '../pages/GameBoard';
 
 type GameBoard3DProps = {
   gameState: GameState;
+  combatDice: {
+    id: number;
+    values: number[];
+  } | null;
   combatLaser: {
     id: number;
     attacker: [number, number];
@@ -50,10 +56,146 @@ type GameBoard3DProps = {
   onTargetSelect: (unit: GameState['player_1_units'][number]) => void;
   onChargeTarget: (unit: GameState['player_1_units'][number]) => void;
   onBoardClick: (x: number, y: number) => void;
+  onModelMove: (unitId: string, modelId: string, x: number, y: number, z: number) => Promise<void>;
 };
 
 const BOARD_WIDTH_3D = BOARD_WIDTH / BOARD_PIXELS_PER_INCH;
 const BOARD_DEPTH_3D = BOARD_HEIGHT / BOARD_PIXELS_PER_INCH;
+
+// Matches check_unit_coherency on the server: within 2" across and 5" up or down.
+const COHERENCY_RANGE_INCHES = 2;
+const COHERENCY_VERTICAL_INCHES = 5;
+const COHERENT_RING_COLOR = '#52dcff';
+const INCOHERENT_RING_COLOR = '#ff4d4d';
+
+function ModelDragControls({
+  position,
+  backendOrigin,
+  draggable,
+  showRing,
+  surfaceHeightAt,
+  squadmates,
+  onMove,
+  onError,
+  onDragStart,
+  onDragEnd,
+  children,
+}: {
+  position: [number, number, number];
+  backendOrigin: [number, number, number];
+  draggable: boolean;
+  showRing: boolean;
+  /** Height of the highest surface at a battlefield (x, y), in the server's coordinates. */
+  surfaceHeightAt: (x: number, y: number) => number;
+  /** Other living models in the unit as battlefield [x, y, z], for the coherency ring. */
+  squadmates: [number, number, number][];
+  onMove: (x: number, y: number, z: number) => Promise<void>;
+  onError: (error: Error) => void;
+  onDragStart: () => void;
+  onDragEnd: () => void;
+  children: ReactNode;
+}) {
+  const [positionX, positionY, positionZ] = position;
+  const originPosition = useMemo(
+    () => new Vector3(positionX, positionY, positionZ),
+    [positionX, positionY, positionZ],
+  );
+  const matrix = useMemo(
+    () => new Matrix4().makeTranslation(positionX, positionY, positionZ),
+    [positionX, positionY, positionZ],
+  );
+  const groupRef = useRef<Group>(null);
+  const dragPosition = useMemo(() => new Vector3(), []);
+  const pendingMove = useRef(false);
+  const snapBack = useRef<{ from: Vector3; elapsed: number } | null>(null);
+  const snapPosition = useRef(new Vector3());
+  const ringMaterialRef = useRef<MeshBasicMaterial>(null);
+
+  useFrame((_, delta) => {
+    const animation = snapBack.current;
+    const group = groupRef.current;
+    if (!animation || !group) return;
+
+    animation.elapsed += delta;
+    const progress = Math.min(animation.elapsed / 0.32, 1);
+    const easedProgress = 1 - (1 - progress) ** 3;
+    snapPosition.current.lerpVectors(animation.from, originPosition, easedProgress);
+    group.matrix.setPosition(snapPosition.current);
+    group.matrixWorldNeedsUpdate = true;
+    if (progress === 1) snapBack.current = null;
+  });
+  const content = (
+    <>
+      {children}
+      {showRing && (
+        <mesh position={[0, 0.15, 0]} rotation={[-Math.PI / 2, 0, 0]} raycast={() => null}>
+          <ringGeometry args={[1.94, 2.04, 48]} />
+          <meshBasicMaterial
+            ref={ringMaterialRef}
+            color={COHERENT_RING_COLOR}
+            transparent
+            opacity={0.75}
+            depthWrite={false}
+            side={2}
+          />
+        </mesh>
+      )}
+    </>
+  );
+
+  if (!draggable) return <group position={originPosition}>{content}</group>;
+
+  return (
+    <DragControls
+      ref={groupRef}
+      matrix={matrix}
+      axisLock="y"
+      onDragStart={() => {
+        dragPosition.copy(originPosition);
+        snapBack.current = null;
+        onDragStart();
+      }}
+      onDrag={localMatrix => {
+        // DragControls keeps the model on a flat plane; lift or drop it onto whatever
+        // surface is under it. localMatrix is the group's own matrix, so this sticks.
+        dragPosition.setFromMatrixPosition(localMatrix);
+        const boardX = backendOrigin[0] + dragPosition.x;
+        const boardY = backendOrigin[1] + dragPosition.z;
+        const boardZ = surfaceHeightAt(boardX, boardY);
+        dragPosition.y = boardZ - backendOrigin[2];
+        localMatrix.setPosition(dragPosition);
+        if (groupRef.current) groupRef.current.matrixWorldNeedsUpdate = true;
+        ringMaterialRef.current?.color.set(
+          squadmates.length === 0 || squadmates.some(([x, y, z]) =>
+            Math.hypot(x - boardX, y - boardY) <= COHERENCY_RANGE_INCHES
+            && Math.abs(z - boardZ) <= COHERENCY_VERTICAL_INCHES
+          )
+            ? COHERENT_RING_COLOR
+            : INCOHERENT_RING_COLOR,
+        );
+      }}
+      onDragEnd={() => {
+        onDragEnd();
+        if (pendingMove.current || originPosition.distanceToSquared(dragPosition) <= 0.0004) return;
+
+        const droppedPosition = dragPosition.clone();
+        pendingMove.current = true;
+        void onMove(
+          backendOrigin[0] + droppedPosition.x,
+          backendOrigin[1] + droppedPosition.z,
+          backendOrigin[2] + droppedPosition.y,
+        ).catch(error => {
+          snapBack.current = { from: droppedPosition, elapsed: 0 };
+          onError(error instanceof Error ? error : new Error('Model movement was rejected.'));
+        }).finally(() => {
+          pendingMove.current = false;
+        });
+      }}
+    >
+      {content}
+    </DragControls>
+  );
+}
 
 function DamagePopup({
   x,
@@ -237,7 +379,10 @@ function BoardPointerHandlers({
   const pointerDownRef = useRef<{ x: number; y: number } | null>(null);
   const hoverPositionRef = useRef<[number, number] | null>(null);
   const handlersRef = useRef({ onHover, onBoardClick, phase, fightMovePhase, isDisembarking });
-  handlersRef.current = { onHover, onBoardClick, phase, fightMovePhase, isDisembarking };
+
+  useEffect(() => {
+    handlersRef.current = { onHover, onBoardClick, phase, fightMovePhase, isDisembarking };
+  }, [onHover, onBoardClick, phase, fightMovePhase, isDisembarking]);
 
   useEffect(() => {
     const canvas = gl.domElement;
@@ -335,6 +480,122 @@ function to3D(x: number, y: number): [number, number, number] {
   return [x - BOARD_WIDTH_3D / 2, 0, y - BOARD_DEPTH_3D / 2];
 }
 
+type BoardTerrain = GameState['terrain'][number];
+
+/**
+ * The highest surface a model at battlefield (x, y) can stand on: the ground or a floor
+ * above that point. This reads the floor data directly rather than raycasting the meshes,
+ * so it agrees exactly with the server's standing_heights check.
+ */
+function surfaceHeightAt(terrain: BoardTerrain[], x: number, y: number): number {
+  let height = 0;
+  for (const piece of terrain) {
+    for (const floor of piece.floors ?? []) {
+      const left = piece.x + (floor.footprint.x ?? 0);
+      const top = piece.y + (floor.footprint.y ?? 0);
+      if (
+        x >= left && x <= left + floor.footprint.width
+        && y >= top && y <= top + floor.footprint.depth
+      ) {
+        height = Math.max(height, floor.z_height);
+      }
+    }
+  }
+  return height;
+}
+
+const FLOOR_THICKNESS = 0.2;
+const PILLAR_SIZE = 0.45;
+// Each corner pillar stops at a different height above its floor so the ruin looks broken.
+const PILLAR_STUBS = [1.1, 0.35, 0.75, 0.15];
+
+/**
+ * A multi-level ruin drawn from its floors. One inch is one 3D unit and Y is up, so a
+ * floor's top surface sits at y = z_height, where models standing on it are placed.
+ */
+function TerrainFloors({ terrain, position }: { terrain: BoardTerrain; position: [number, number, number] }) {
+  const floors = [...(terrain.floors ?? [])].sort((a, b) => a.z_height - b.z_height);
+
+  return (
+    <group position={position}>
+      {floors.map((floor, floorIndex) => {
+        const width = Math.max(0.1, floor.footprint.width);
+        const depth = Math.max(0.1, floor.footprint.depth);
+        const centerX = floor.footprint.x + width / 2 - terrain.width / 2;
+        const centerZ = floor.footprint.y + depth / 2 - terrain.depth / 2;
+        const key = `${terrain.id}-floor-${floorIndex}`;
+
+        if (floor.z_height <= 0) {
+          // Ground floor: rubble underfoot, plus low walls when it blocks line of sight.
+          const nextFloor = floors.find(other => other.z_height > 0);
+          const wallHeight = Math.max(0.5, Math.min(nextFloor?.z_height ?? terrain.height, terrain.height) * 0.8);
+          return (
+            <group key={key} position={[centerX, 0, centerZ]}>
+              <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.02, 0]} receiveShadow>
+                <planeGeometry args={[width, depth]} />
+                <meshStandardMaterial color="#3a3d40" roughness={1} />
+              </mesh>
+              {floor.blocks_los && (
+                <>
+                  <mesh position={[0, wallHeight / 2, -depth / 2 + PILLAR_SIZE / 2]} castShadow receiveShadow>
+                    <boxGeometry args={[width * 0.7, wallHeight, PILLAR_SIZE]} />
+                    <meshStandardMaterial color="#62666a" roughness={0.98} />
+                    <Edges color="#74766e" />
+                  </mesh>
+                  <mesh position={[-width / 2 + PILLAR_SIZE / 2, wallHeight * 0.4, 0]} castShadow receiveShadow>
+                    <boxGeometry args={[PILLAR_SIZE, wallHeight * 0.8, depth * 0.55]} />
+                    <meshStandardMaterial color="#62666a" roughness={0.98} />
+                    <Edges color="#74766e" />
+                  </mesh>
+                </>
+              )}
+            </group>
+          );
+        }
+
+        const isTopFloor = floorIndex === floors.length - 1;
+        const corners: [number, number][] = [
+          [-width / 2 + PILLAR_SIZE / 2, -depth / 2 + PILLAR_SIZE / 2],
+          [width / 2 - PILLAR_SIZE / 2, -depth / 2 + PILLAR_SIZE / 2],
+          [width / 2 - PILLAR_SIZE / 2, depth / 2 - PILLAR_SIZE / 2],
+          [-width / 2 + PILLAR_SIZE / 2, depth / 2 - PILLAR_SIZE / 2],
+        ];
+
+        return (
+          <group key={key} position={[centerX, 0, centerZ]}>
+            <mesh position={[0, floor.z_height - FLOOR_THICKNESS / 2, 0]} castShadow receiveShadow>
+              <boxGeometry args={[width, FLOOR_THICKNESS, depth]} />
+              <meshStandardMaterial
+                color={floor.blocks_los ? '#55595d' : '#6e7276'}
+                roughness={0.95}
+                transparent={!floor.blocks_los}
+                opacity={floor.blocks_los ? 1 : 0.85}
+              />
+              <Edges color="#8a8c84" />
+            </mesh>
+            {corners.map(([cornerX, cornerZ], cornerIndex) => {
+              // Only the top floor's pillars poke above it; lower ones end at their floor.
+              const height = floor.z_height + (isTopFloor ? PILLAR_STUBS[cornerIndex] : 0);
+              return (
+                <mesh
+                  key={cornerIndex}
+                  position={[cornerX, height / 2, cornerZ]}
+                  castShadow
+                  receiveShadow
+                >
+                  <boxGeometry args={[PILLAR_SIZE, height, PILLAR_SIZE]} />
+                  <meshStandardMaterial color="#62666a" roughness={0.98} />
+                  <Edges color="#74766e" />
+                </mesh>
+              );
+            })}
+          </group>
+        );
+      })}
+    </group>
+  );
+}
+
 export default function GameBoard3D({
   gameState,
   combatLaser,
@@ -360,11 +621,24 @@ export default function GameBoard3D({
   onTargetSelect,
   onChargeTarget,
   onBoardClick,
+  onModelMove,
 }: GameBoard3DProps) {
   const [hoverPos, setHoverPos] = useState<[number, number] | null>(null);
+  const [draggedModelId, setDraggedModelId] = useState<string | null>(null);
+  const [isDragging, setIsDragging] = useState(false);
+  const [highlightedModelId, setHighlightedModelId] = useState<string | null>(null);
+  const [dragError, setDragError] = useState<string | null>(null);
+  const [elevationNotice, setElevationNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!elevationNotice) return;
+    const timer = window.setTimeout(() => setElevationNotice(null), 1800);
+    return () => window.clearTimeout(timer);
+  }, [elevationNotice]);
   const [hoveredUnit, setHoveredUnit] =
     useState<GameState['player_1_units'][number] | null>(null);
   const hoverPosRef = useRef<[number, number] | null>(null);
+  const modelHighlightTimeout = useRef<number | null>(null);
   const groundRef = useRef<Mesh>(null);
   const units = [...gameState.player_1_units, ...gameState.player_2_units]
     .filter(unit => unit.is_deployed && !unit.is_embarked && unit.current_wounds > 0);
@@ -377,6 +651,18 @@ export default function GameBoard3D({
   const fightUnits = units.filter(unit =>
     unit.current_wounds > 0 && !unit.is_in_reserves
   );
+
+  useEffect(() => {
+    if (!dragError) return;
+    const timer = window.setTimeout(() => setDragError(null), 3000);
+    return () => window.clearTimeout(timer);
+  }, [dragError]);
+
+  useEffect(() => () => {
+    if (modelHighlightTimeout.current !== null) {
+      window.clearTimeout(modelHighlightTimeout.current);
+    }
+  }, []);
 
   function updateHoverPosition(position: [number, number] | null) {
     hoverPosRef.current = position;
@@ -521,7 +807,10 @@ export default function GameBoard3D({
   }
 
   return (
-    <div className="game-board-3d">
+    <div
+      className="game-board-3d"
+      style={{ width: '100%', height: '100%', position: 'relative', flex: '1 1 auto', minWidth: 0 }}
+    >
       <Canvas
         shadows
         camera={{ position: [72, 64, 86], fov: 42, near: 0.1, far: 240 }}
@@ -600,7 +889,7 @@ export default function GameBoard3D({
               movementRangeUnit.y + UNIT_CENTER_OFFSET_INCHES - BOARD_DEPTH_3D / 2,
             ]}
           >
-            <circleGeometry args={[movementRangeUnit.movement, 64]} />
+            <circleGeometry args={[movementAllowance ?? movementRangeUnit.movement, 64]} />
             <meshBasicMaterial
               color="green"
               transparent
@@ -655,7 +944,7 @@ export default function GameBoard3D({
           .filter(enemy => fightUnits.some(friendly =>
             friendly.team === fightActivePlayer
             && gameState.fight_available_unit_ids.includes(friendly.instance_id)
-            && Math.hypot(enemy.x - friendly.x, enemy.y - friendly.y) <= 1
+            && Math.hypot(enemy.x - friendly.x, enemy.y - friendly.y) <= 2
           ))
           .map(enemy => {
             const [x, , z] = to3D(
@@ -682,7 +971,6 @@ export default function GameBoard3D({
           })}
         {placementUnit
           && hoverPos
-          && hoverPosRef.current !== null
           && (
             phase === 'Deployment'
             || phase === 'Movement'
@@ -692,13 +980,17 @@ export default function GameBoard3D({
             {(() => {
               const modelCount = Math.max(1, Math.floor(placementUnit.model_count));
               const isSingleModel = modelCount === 1;
+              const baseSize = Math.max(
+                0.5,
+                placementUnit.models?.[0]?.base_size ?? placementUnit.base_size ?? 1,
+              );
               const color = isValidGhostPosition(hoverPos[0], hoverPos[1])
                 ? '#35ff70'
                 : '#ff3030';
               const formationRadius = isSingleModel
                 ? 0
                 : Math.min(2.2, Math.max(0.75, modelCount * 0.21));
-              const baseRadius = isSingleModel ? 1 : 0.65;
+              const baseRadius = baseSize / 2;
               const bodyRadius = isSingleModel ? 0.7 : 0.4;
               const modelHeight = isSingleModel ? 1.5 : 0.9;
 
@@ -804,6 +1096,9 @@ export default function GameBoard3D({
             terrain.x + terrain.width / 2,
             terrain.y + terrain.depth / 2,
           );
+          if (terrain.floors?.length) {
+            return <TerrainFloors key={terrain.id} terrain={terrain} position={[x, 0, z]} />;
+          }
           const wallWidth = Math.min(0.8, terrain.width);
           const wallDepth = Math.min(0.8, terrain.depth);
           const fullHeight = Math.max(0.5, terrain.height);
@@ -923,20 +1218,58 @@ export default function GameBoard3D({
             );
           })()}
         {units.map(unit => {
+          const auraColor = getProjectedAuraColor(unit);
+          if (!auraColor) return null;
+          const [x, , z] = to3D(
+            unit.x + UNIT_CENTER_OFFSET_INCHES,
+            unit.y + UNIT_CENTER_OFFSET_INCHES,
+          );
+          return (
+            <group
+              key={`${unit.instance_id}-aura`}
+              position={[x, 0.03, z]}
+              rotation={[-Math.PI / 2, 0, 0]}
+            >
+              <mesh raycast={() => null}>
+                <circleGeometry args={[AURA_RANGE_INCHES, 64]} />
+                <meshBasicMaterial color={auraColor} transparent opacity={0.07} depthWrite={false} side={2} />
+              </mesh>
+              <mesh raycast={() => null}>
+                <ringGeometry args={[AURA_RANGE_INCHES - 0.06, AURA_RANGE_INCHES, 96]} />
+                <meshBasicMaterial color={auraColor} transparent opacity={0.45} depthWrite={false} side={2} />
+              </mesh>
+            </group>
+          );
+        })}
+        {units.map(unit => {
           const [x, , z] = to3D(
             unit.x + UNIT_CENTER_OFFSET_INCHES,
             unit.y + UNIT_CENTER_OFFSET_INCHES,
           );
           const playerColor = unit.team === 1 ? '#3d9b54' : '#c84646';
           const isSelected = selectedUnit?.instance_id === unit.instance_id;
-          const modelCount = Math.max(1, Math.floor(unit.model_count));
+          const livingModels = unit.models?.filter(model => model.wounds > 0) ?? [];
+          const renderedModels = livingModels.length > 0
+            ? livingModels
+            : [{
+                model_id: `${unit.instance_id}-fallback`,
+                x: unit.x,
+                y: unit.y,
+                wounds: 1,
+                base_size: unit.base_size ?? 1,
+              }];
+          const modelCount = renderedModels.length;
           const isSingleModel = modelCount === 1;
-          const modelHeight = isSingleModel ? 1.5 : 0.9;
-          const formationRadius = isSingleModel
-            ? 0
-            : Math.min(2.2, Math.max(0.75, modelCount * 0.21));
-          const baseRadius = isSingleModel ? 1 : 0.65;
-          const bodyRadius = isSingleModel ? 0.7 : 0.4;
+          const isVehicle = unit.keywords.some(keyword =>
+            ['vehicle', 'titanic'].includes(keyword.toLowerCase()),
+          );
+          const modelHeight = isSingleModel && isVehicle ? 1.4 : isSingleModel ? 1.5 : 0.9;
+          const selectionRadius = Math.max(
+            1.3,
+            ...renderedModels.map(model =>
+              Math.hypot(model.x - unit.x, model.y - unit.y) + model.base_size / 2 + 0.3,
+            ),
+          );
           const chargeDistance = chargingUnit
             ? Math.hypot(unit.x - chargingUnit.x, unit.y - chargingUnit.y)
             : Number.POSITIVE_INFINITY;
@@ -953,7 +1286,7 @@ export default function GameBoard3D({
             && gameState.fight_available_unit_ids.includes(unit.instance_id)
             && fightUnits.some(enemy =>
               enemy.team !== fightActivePlayer
-              && Math.hypot(enemy.x - unit.x, enemy.y - unit.y) <= 1
+              && Math.hypot(enemy.x - unit.x, enemy.y - unit.y) <= 2
             );
           const weaponRange = Number.parseFloat(String(selectedWeapon?.range ?? ''));
           const weaponDistance = targetingUnit
@@ -977,32 +1310,44 @@ export default function GameBoard3D({
           const isWeaponFriendly = selectedWeapon !== null
             && phase === 'Shooting'
             && unit.team === activePlayer;
+          const handleUnitSelection = () => {
+            if (disembarkingUnit) return;
+            if (isCharging) {
+              if (chargingUnit && unit.team !== chargingUnit.team) {
+                onChargeTarget(unit);
+              }
+              return;
+            }
+            if (phase === 'Fight' && fightMovePhase) return;
+            if (phase === 'Fight' && unit.team === fightActivePlayer) {
+              onUnitClick(unit);
+              return;
+            }
+            if (selectedWeapon && phase === 'Shooting') {
+              if (unit.team !== activePlayer) onTargetSelect(unit);
+              return;
+            }
+            onUnitClick(unit);
+          };
+          const handleModelClick = (modelId: string) => {
+            setHighlightedModelId(modelId);
+            if (modelHighlightTimeout.current !== null) {
+              window.clearTimeout(modelHighlightTimeout.current);
+            }
+            modelHighlightTimeout.current = window.setTimeout(
+              () => setHighlightedModelId(current => current === modelId ? null : current),
+              900,
+            );
+            handleUnitSelection();
+          };
 
           return (
             <group
               key={unit.instance_id}
-              position={[x, 0, z]}
-              scale={isSelected ? 1.15 : 1}
               userData={{ boardUnit: true }}
               onClick={event => {
                 event.stopPropagation();
-                if (disembarkingUnit) return;
-                if (isCharging) {
-                  if (chargingUnit && unit.team !== chargingUnit.team) {
-                    onChargeTarget(unit);
-                  }
-                  return;
-                }
-                if (phase === 'Fight' && fightMovePhase) return;
-                if (phase === 'Fight' && unit.team === fightActivePlayer) {
-                  onUnitClick(unit);
-                  return;
-                }
-                if (selectedWeapon && phase === 'Shooting') {
-                  if (unit.team !== activePlayer) onTargetSelect(unit);
-                  return;
-                }
-                onUnitClick(unit);
+                handleUnitSelection();
               }}
               onPointerDown={event => event.stopPropagation()}
               onPointerUp={event => event.stopPropagation()}
@@ -1013,30 +1358,111 @@ export default function GameBoard3D({
                 );
               }}
             >
-              {Array.from({ length: modelCount }, (_, modelIndex) => {
-                const angle = (2 * Math.PI * modelIndex) / modelCount;
-                const modelX = Math.cos(angle) * formationRadius;
-                const modelZ = Math.sin(angle) * formationRadius;
+              {renderedModels.map((model, modelIndex) => {
+                const modelBaseSize = Math.max(0.5, model.base_size || unit.base_size || 1);
+                const baseRadius = modelBaseSize / 2;
+                const bodyRadius = Math.min(1, baseRadius * 0.68);
+                const modelElevation = model.z ?? unit.z ?? 0;
+                const isHull = isVehicle && modelBaseSize >= 2.4;
+                const dragKey = `${unit.instance_id}/${model.model_id || modelIndex}`;
+                const isModelHighlighted =
+                  draggedModelId === dragKey || highlightedModelId === dragKey;
+                const isModelDraggable =
+                  phase === 'Movement'
+                  && selectedUnit?.instance_id === unit.instance_id
+                  && unit.team === activePlayer;
 
                 return (
-                  <group key={`${unit.instance_id}-model-${modelIndex}`} position={[modelX, 0, modelZ]}>
-                    <mesh position={[0, 0.06, 0]} castShadow receiveShadow>
+                  <ModelDragControls
+                    key={dragKey}
+                    position={[
+                      model.x + UNIT_CENTER_OFFSET_INCHES - BOARD_WIDTH_3D / 2,
+                      modelElevation,
+                      model.y + UNIT_CENTER_OFFSET_INCHES - BOARD_DEPTH_3D / 2,
+                    ]}
+                    backendOrigin={[
+                      BOARD_WIDTH_3D / 2 - UNIT_CENTER_OFFSET_INCHES,
+                      BOARD_DEPTH_3D / 2 - UNIT_CENTER_OFFSET_INCHES,
+                      0,
+                    ]}
+                    draggable={isModelDraggable}
+                    showRing={draggedModelId === dragKey}
+                    surfaceHeightAt={(boardX, boardY) => surfaceHeightAt(gameState.terrain, boardX, boardY)}
+                    squadmates={renderedModels
+                      .filter(other => other.model_id !== model.model_id)
+                      .map(other => [other.x, other.y, other.z ?? unit.z ?? 0])}
+                    onMove={async (nextX, nextY, nextZ) => {
+                      await onModelMove(unit.instance_id, model.model_id, nextX, nextY, nextZ);
+                      const level = Number(nextZ.toFixed(1));
+                      if (Math.abs(nextZ - modelElevation) > 0.01) {
+                        setElevationNotice(nextZ > modelElevation ? `Climbed to Z: ${level}` : `Dropped to Z: ${level}`);
+                      }
+                    }}
+                    onError={error => {
+                      setDragError(error.message);
+                    }}
+                    onDragStart={() => {
+                      setDraggedModelId(dragKey);
+                      setIsDragging(true);
+                    }}
+                    onDragEnd={() => {
+                      setDraggedModelId(null);
+                      setIsDragging(false);
+                    }}
+                  >
+                    <mesh
+                      position={[0, 0.06, 0]}
+                      castShadow
+                      receiveShadow
+                      onPointerDown={event => {
+                        if (!isModelDraggable) event.stopPropagation();
+                      }}
+                      onClick={event => {
+                        event.stopPropagation();
+                        handleModelClick(dragKey);
+                      }}
+                    >
                       <cylinderGeometry args={[baseRadius, baseRadius, 0.12, 24]} />
                       <meshStandardMaterial color="#111" roughness={0.72} />
                     </mesh>
-                    <mesh position={[0, 0.14, 0]} castShadow receiveShadow>
+                    <mesh
+                      position={[0, 0.14, 0]}
+                      castShadow
+                      receiveShadow
+                      onPointerDown={event => {
+                        if (!isModelDraggable) event.stopPropagation();
+                      }}
+                      onClick={event => {
+                        event.stopPropagation();
+                        handleModelClick(dragKey);
+                      }}
+                    >
                       <cylinderGeometry args={[baseRadius * 0.88, baseRadius * 0.88, 0.04, 24]} />
                       <meshStandardMaterial color="#484b48" roughness={0.94} />
                     </mesh>
-                    <mesh position={[0, 0.2 + modelHeight / 2, 0]} castShadow>
-                      <coneGeometry args={[bodyRadius, modelHeight, 10]} />
+                    <mesh
+                      position={[0, 0.2 + modelHeight / 2, 0]}
+                      castShadow
+                      onPointerDown={event => {
+                        if (!isModelDraggable) event.stopPropagation();
+                      }}
+                      onClick={event => {
+                        event.stopPropagation();
+                        handleModelClick(dragKey);
+                      }}
+                    >
+                      {isHull
+                        ? <boxGeometry args={[modelBaseSize * 0.86, modelHeight, modelBaseSize * 0.62]} />
+                        : <coneGeometry args={[bodyRadius, modelHeight, 10]} />}
                       <meshStandardMaterial
                         color={isWeaponFriendly ? '#27402d' : playerColor}
                         transparent={isWeaponFriendly}
                         opacity={isWeaponFriendly ? 0.4 : 1}
                         roughness={0.78}
                         emissive={
-                          isSelected
+                          isModelHighlighted
+                            ? '#52dcff'
+                            : isSelected
                             ? '#ffd84a'
                             : isChargeValidTarget
                             ? '#ff1010'
@@ -1053,7 +1479,9 @@ export default function GameBoard3D({
                                       : '#000000'
                         }
                         emissiveIntensity={
-                          isSelected
+                          isModelHighlighted
+                            ? 1.5
+                            : isSelected
                             ? 1.1
                             : isChargeValidTarget
                             ? 0.65
@@ -1071,38 +1499,72 @@ export default function GameBoard3D({
                         }
                       />
                     </mesh>
-                    <mesh position={[0, 0.2 + modelHeight * 0.82, 0]} castShadow>
-                      <sphereGeometry args={[isSingleModel ? 0.28 : 0.17, 10, 8]} />
-                      <meshStandardMaterial
-                        color={isSingleModel ? '#c1a55a' : unit.team === 1 ? '#9dbb87' : '#d8a09a'}
-                        transparent={isWeaponFriendly}
-                        opacity={isWeaponFriendly ? 0.4 : 1}
-                        roughness={0.72}
-                        metalness={isSingleModel ? 0.35 : 0}
-                        emissive={isSelected ? '#ffd84a' : '#000000'}
-                        emissiveIntensity={isSelected ? 1.1 : 0}
-                      />
-                    </mesh>
-                    {isSingleModel && (
+                    {!isHull && (
+                      <mesh
+                        position={[0, 0.2 + modelHeight * 0.82, 0]}
+                        castShadow
+                        onPointerDown={event => {
+                          if (!isModelDraggable) event.stopPropagation();
+                        }}
+                        onClick={event => {
+                          event.stopPropagation();
+                          handleModelClick(dragKey);
+                        }}
+                      >
+                        <sphereGeometry args={[isSingleModel ? 0.28 : 0.17, 10, 8]} />
+                        <meshStandardMaterial
+                          color={isSingleModel ? '#c1a55a' : unit.team === 1 ? '#9dbb87' : '#d8a09a'}
+                          transparent={isWeaponFriendly}
+                          opacity={isWeaponFriendly ? 0.4 : 1}
+                          roughness={0.72}
+                          metalness={isSingleModel ? 0.35 : 0}
+                          emissive={isModelHighlighted ? '#52dcff' : isSelected ? '#ffd84a' : '#000000'}
+                          emissiveIntensity={isModelHighlighted ? 1.5 : isSelected ? 1.1 : 0}
+                        />
+                      </mesh>
+                    )}
+                    {isSingleModel && !isHull && (
                       <mesh
                         position={[0, 0.23, 0]}
                         rotation={[-Math.PI / 2, 0, 0]}
                         castShadow
+                        onPointerDown={event => {
+                          if (!isModelDraggable) event.stopPropagation();
+                        }}
+                        onClick={event => {
+                          event.stopPropagation();
+                          handleModelClick(dragKey);
+                        }}
                       >
                         <torusGeometry args={[0.78, 0.07, 8, 24]} />
                         <meshStandardMaterial color="#d3ad55" metalness={0.65} roughness={0.35} />
                       </mesh>
                     )}
-                  </group>
+                    {modelElevation > 0 && (
+                      <Billboard position={[0, 0.2 + modelHeight + 0.45, 0]}>
+                        <Text
+                          fontSize={0.5}
+                          color="#9fe8ff"
+                          outlineWidth={0.05}
+                          outlineColor="#05070a"
+                          anchorX="center"
+                          anchorY="bottom"
+                          raycast={() => null}
+                        >
+                          {`Z: ${Number(modelElevation.toFixed(1))}`}
+                        </Text>
+                      </Billboard>
+                    )}
+                  </ModelDragControls>
                 );
               })}
               {(isSelected || isEnemyTarget || isWeaponEnemyTarget || isChargeValidTarget) && (
                 <mesh
                   rotation={[-Math.PI / 2, 0, 0]}
-                  position={[0, 0.035, 0]}
+                  position={[x, (unit.z ?? 0) + 0.035, z]}
                   raycast={() => null}
                 >
-                  <ringGeometry args={[1.3, 1.48, 48]} />
+                  <ringGeometry args={[selectionRadius, selectionRadius + 0.18, 48]} />
                   <meshBasicMaterial
                     color={
                       isEnemyTarget || isWeaponEnemyTarget || isChargeValidTarget
@@ -1115,7 +1577,7 @@ export default function GameBoard3D({
                   />
                 </mesh>
               )}
-              <Html center position={[0, modelHeight + 0.7, 0]} distanceFactor={14}>
+              <Html center position={[x, (unit.z ?? 0) + modelHeight + 0.7, z]} distanceFactor={14}>
                 <div
                   style={{
                     display: 'grid',
@@ -1132,17 +1594,79 @@ export default function GameBoard3D({
                 >
                   <span>{unit.name}</span>
                   <span>{unit.current_wounds}/{unit.max_wounds} W</span>
+                  {unit.judgement_tokens > 0 && (
+                    <span
+                      style={{
+                        justifySelf: 'center',
+                        padding: '0 5px',
+                        border: '1px solid #ffb0b0',
+                        background: unit.team === 1 ? '#2f7d44' : '#a33a3a',
+                        color: '#fff',
+                        fontWeight: 700,
+                      }}
+                    >
+                      J: {unit.judgement_tokens}
+                    </span>
+                  )}
                 </div>
               </Html>
             </group>
           );
         })}
+        {dragError && (
+          <Html fullscreen>
+            <div
+              role="alert"
+              style={{
+                position: 'absolute',
+                top: 20,
+                left: '50%',
+                transform: 'translateX(-50%)',
+                padding: '10px 16px',
+                border: '1px solid #e85a5a',
+                borderRadius: 6,
+                background: 'rgba(40, 8, 8, 0.94)',
+                color: '#fff',
+                font: 'bold 13px sans-serif',
+                pointerEvents: 'none',
+              }}
+            >
+              {dragError}
+            </div>
+          </Html>
+        )}
+        {elevationNotice && !dragError && (
+          <Html fullscreen>
+            <div
+              role="status"
+              style={{
+                position: 'absolute',
+                top: 20,
+                left: '50%',
+                transform: 'translateX(-50%)',
+                padding: '10px 16px',
+                border: '1px solid #52dcff',
+                borderRadius: 6,
+                background: 'rgba(5, 22, 30, 0.94)',
+                color: '#e6faff',
+                font: 'bold 13px sans-serif',
+                pointerEvents: 'none',
+              }}
+            >
+              {elevationNotice}
+            </div>
+          </Html>
+        )}
         <OrbitControls
           makeDefault
+          enabled={!isDragging}
+          enablePan={true}
+          enableZoom={true}
+          enableRotate={true}
           target={[0, 0, 0]}
-          minDistance={12}
-          maxDistance={150}
-          maxPolarAngle={Math.PI / 2.03}
+          minDistance={10}
+          maxDistance={200}
+          maxPolarAngle={Math.PI / 2.1}
         />
       </Canvas>
     </div>

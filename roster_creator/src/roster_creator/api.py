@@ -1,37 +1,86 @@
+import copy
 import json
 import logging
 import math
 import random
 import re
-from dataclasses import asdict
+from dataclasses import asdict as dataclass_asdict
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, List, Literal, Optional
+from typing import Any, Callable, List, Literal, Optional
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from wh40kdc import Dataset
 from .mathhammer import Context, Target, expected_damage, profile_from_dataset
-from .validator import Roster, RosterEntry, validate
+from .validator import (
+    Roster,
+    RosterEntry,
+    WargearSelection,
+    detachment_point_limit,
+    detachment_points,
+    subfaction_faction,
+    validate,
+)
 from .ai.advisor import get_suggestions
 from .engine.state import (
     BoardUnit,
+    Model,
+    ArmyRule,
+    ChoiceArmyRule,
     FACTION_RULES,
+    FORCE_DISPOSITIONS,
     GameState,
+    MISSION_MATRIX,
     MISSION_DATA,
+    PRIMARY_MISSION_NAMES,
+    SECONDARY_MISSION_DECK,
+    SYNAPTIC_IMPERATIVES,
     Terrain,
+    model_elevation_is_supported,
     apply_heroic_intervention,
     apply_damage_by_model_with_fnp,
     calculate_shooting,
+    calculate_shooting_volley,
+    combine_weapon_results,
+    is_ranged_weapon,
+    select_shooting_weapons,
     check_battle_shock,
     check_line_of_sight,
+    advance_fight_pile_in,
     calculate_primary_score,
     calculate_mortal_wounds,
+    check_unit_coherency,
+    get_active_auras,
+    get_closest_model_distance,
+    EMPOWER_ADVANCE_CHARGE_BUFF,
+    ORDER_BUFFS,
+    ORDER_ADVANCE_BONUS,
+    FIRST_PLAYER,
+    award_pain_token,
+    grant_miracle_die,
+    issue_order,
+    spend_miracle_die,
+    spend_pain_tokens,
     get_movement_blocking_terrain,
+    get_model_movement_blocking_terrain,
+    get_model_count,
+    translate_unit_models,
+    unit_model_center,
+    unit_is_coherent,
+    set_model_count,
     complete_fight_activation,
     create_game_from_rosters,
     get_deployment_zones,
+    get_objectives_for_map,
+    army_rules_for_rosters,
+    army_rule_for_faction,
+    normalize_army_rule_faction,
+    player_has_army_rule,
+    register_unit_destruction,
+    resolve_destruction_triggers,
+    teleport_assault,
     get_heroic_intervention_candidates,
     has_infiltrators_keyword,
     is_ork_unit,
@@ -44,29 +93,15 @@ from .engine.state import (
     weapon_keyword_rules,
 )
 from .mcp_client import MCP_SERVER_DIR, call_mcp_tool
+from .game_sessions import (
+    COMBAT_STAGES,
+    GameNotFound,
+    GameSession,
+    GameStore,
+    PendingCombat,
+    redact_combat_result,
+)
 
-
-GENERIC_ASTARTES_DETACHMENTS = [
-    "Gladius Task Force", "Anvil Siege Force", "Ironstorm Spearhead",
-    "Vanguard Spearhead", "Firestorm Assault Force", "Stormlance Task Force",
-    "Orbital Assault Force", "1st Company Task Force",
-]
-
-SUBFACTION_DETACHMENTS = {
-    "Imperial Fists": ["Emperor’s Shield"],
-    "Dark Angels": ["Unforgiven Task Force", "Inner Circle Task Force", "Company of Hunters", "Lion's Blade Task Force", "Dark Age Arsenal", "Darkflight Pursuit", "Interrogation Conclave", "Wrath of the Rock"],
-    "Blood Angels": ["Sons of Sanguinius", "Liberator Assault Group", "Angelic Host", "Rage-cursed Onslaught"],
-    "Space Wolves": ["Champions of Russ", "Saga of the Beastslayer", "Saga of the Great Wolf"],
-    "Black Templars": ["Righteous Crusaders", "Wrathful Procession", "Godhammer Assault Force"],
-}
-
-SUBFACTION_FACTION_IDS = {
-    "Imperial Fists": "imperial-fists",
-    "Dark Angels": "dark-angels",
-    "Blood Angels": "blood-angels",
-    "Space Wolves": "space-wolves",
-    "Black Templars": "black-templars",
-}
 
 ASTARTES_CHAPTER_FACTION_IDS = {
     "black-templars",
@@ -148,7 +183,7 @@ app = FastAPI(title="40Ksim Validator API")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -156,6 +191,29 @@ app.add_middleware(
 
 ds = Dataset.embedded()
 logger = logging.getLogger(__name__)
+
+
+def asdict(instance: Any) -> dict[str, Any]:
+    result = dataclass_asdict(instance)
+    if isinstance(instance, GameState):
+        for team in ("player_1_units", "player_2_units"):
+            for unit_data in result[team]:
+                unit_data["model_count"] = sum(
+                    model["wounds"] > 0 for model in unit_data["models"]
+                )
+    return result
+
+
+def sync_unit_model_wounds(unit_data: dict[str, Any]) -> None:
+    unit = BoardUnit(**unit_data)
+    set_model_count(
+        unit,
+        math.ceil(unit.current_wounds / max(1, unit.wounds_per_model)),
+    )
+    serialized = dataclass_asdict(unit)
+    unit_data["models"] = serialized["models"]
+    unit_data["model_count"] = get_model_count(unit)
+    unit_data["x"], unit_data["y"] = unit_model_center(unit)
 
 
 def mcp_faction_id(faction_id: str) -> str:
@@ -232,6 +290,170 @@ async def call_40k_tool(tool_name: str, arguments: dict) -> str:
     if result.startswith("Error"):
         raise HTTPException(status_code=502, detail=result)
     return result
+
+
+def translate_ability_dsl(ability: Any) -> str | None:
+    if not isinstance(ability, dict):
+        return None
+
+    def translate(node: Any) -> str | None:
+        if isinstance(node, str):
+            aliases = {
+                "shoot_after_advance": "This unit is eligible to shoot in a turn in which it Advanced.",
+                "shoot-after-advance": "This unit is eligible to shoot in a turn in which it Advanced.",
+                "charge_after_advance": "This unit is eligible to declare a charge in a turn in which it Advanced.",
+                "charge-after-advance": "This unit is eligible to declare a charge in a turn in which it Advanced.",
+                "shoot_after_fall_back": "This unit is eligible to shoot in a turn in which it Fell Back.",
+                "shoot-after-fall-back": "This unit is eligible to shoot in a turn in which it Fell Back.",
+                "charge_after_fall_back": "This unit is eligible to declare a charge in a turn in which it Fell Back.",
+                "charge-after-fall-back": "This unit is eligible to declare a charge in a turn in which it Fell Back.",
+            }
+            return aliases.get(node.strip().casefold())
+        if isinstance(node, list):
+            translated = [translate(item) for item in node]
+            return "; ".join(item for item in translated if item) if all(translated) else None
+        if not isinstance(node, dict):
+            return None
+
+        effect_type = str(node.get("type", "")).casefold().replace("_", "-")
+        if effect_type == "sequence":
+            steps = node.get("steps")
+            return translate(steps) if isinstance(steps, list) and steps else None
+        if effect_type == "conditional":
+            condition = node.get("condition")
+            effect = translate(node.get("effect"))
+            if not isinstance(condition, dict) or not effect:
+                return None
+            condition_type = str(condition.get("type", "")).casefold().replace("_", "-")
+            parameters = condition.get("parameters", {})
+            if not isinstance(parameters, dict):
+                parameters = {}
+            condition_text = {
+                "advanced-this-turn": "this unit Advanced this turn",
+                "unit-below-starting-strength": "this unit is below its Starting Strength",
+                "unit-below-half-strength": "this unit is Below Half-strength",
+                "is-battle-shocked": "this unit is Battle-shocked",
+                "opponent-unit-within-range": (
+                    f"an enemy unit is within "
+                    f"{parameters.get('range_inches', '?')} inches"
+                ),
+                "phase-is": (
+                    f"it is the {parameters.get('phase', 'specified')} phase"
+                ),
+            }.get(condition_type)
+            return f"If {condition_text}, {effect[0].lower() + effect[1:]}" if condition_text else None
+        if effect_type == "select-units":
+            effect = translate(node.get("effect"))
+            selector = node.get("selector", {})
+            if not effect or not isinstance(selector, dict):
+                return None
+            count = selector.get("max_count")
+            count_text = f"up to {count} " if isinstance(count, int) else ""
+            owner = "friendly " if selector.get("owner") == "friendly" else ""
+            return f"Select {count_text}{owner}units: {effect[0].lower() + effect[1:]}"
+
+        modifier = node.get("modifier", {})
+        if not isinstance(modifier, dict):
+            modifier = {}
+        if effect_type == "ability-grant":
+            grant = str(modifier.get("grant_type", "")).casefold().replace("_", "-")
+            grants = {
+                "shoot-after-advance": "This unit is eligible to shoot in a turn in which it Advanced.",
+                "charge-after-advance": "This unit is eligible to declare a charge in a turn in which it Advanced.",
+                "shoot-after-fall-back": "This unit is eligible to shoot in a turn in which it Fell Back.",
+                "charge-after-fall-back": "This unit is eligible to declare a charge in a turn in which it Fell Back.",
+                "deep-strike": "This unit has the Deep Strike ability.",
+                "fight-first": "This unit has the Fights First ability.",
+            }
+            return grants.get(grant)
+        if effect_type == "keyword-grant":
+            keywords = modifier.get("keywords", [modifier.get("keyword")])
+            if not isinstance(keywords, list):
+                return None
+            keywords = [str(keyword).strip() for keyword in keywords if keyword]
+            if not keywords:
+                return None
+            weapon_type = str(modifier.get("weapon_type", "")).casefold()
+            subject = f"This unit's {weapon_type} weapons" if weapon_type else "This unit"
+            ability_names = ", ".join(f"[{keyword.title()}]" for keyword in keywords)
+            verb = "gain" if weapon_type else "gains"
+            return f"{subject} {verb} {ability_names}."
+        if effect_type in {"stat-modifier", "movement-modifier", "roll-modifier", "bs-modifier"}:
+            stat = str(modifier.get("stat", "")).upper()
+            operation = str(modifier.get("operation", "add")).casefold()
+            value = modifier.get("value", modifier.get("distance", modifier.get("amount")))
+            if not isinstance(value, (int, float)):
+                return None
+            if effect_type == "movement-modifier":
+                move_type = str(modifier.get("move_type", "")).replace("-", " ")
+                return f"This unit receives a {value:g}-inch {move_type} move.".strip()
+            if effect_type in {"roll-modifier", "bs-modifier"}:
+                roll = str(modifier.get("roll", "hit")).casefold()
+                if effect_type == "bs-modifier":
+                    roll = "hit"
+                direction = "add" if operation in {"add", "improve"} else "subtract"
+                return f"{'Add' if direction == 'add' else 'Subtract'} {value:g} to {roll.title()} rolls for this unit."
+            stat_names = {"M": "Move", "S": "Strength", "A": "Attacks", "OC": "Objective Control", "T": "Toughness"}
+            stat_name = stat_names.get(stat)
+            if not stat_name:
+                return None
+            if operation == "set":
+                return f"Set this unit's {stat_name} characteristic to {value:g}."
+            sign = "+" if operation in {"add", "improve"} else "-"
+            return f"{sign}{value:g} to this unit's {stat_name} characteristic."
+        if effect_type == "feel-no-pain":
+            threshold = modifier.get("threshold")
+            return f"This unit has Feel No Pain {threshold}+." if isinstance(threshold, int) else None
+        if effect_type in {"deep-strike", "fight-first", "fight-on-death"}:
+            names = {
+                "deep-strike": "Deep Strike",
+                "fight-first": "Fights First",
+                "fight-on-death": "Fight on Death",
+            }
+            return f"This unit has the {names[effect_type]} ability."
+        if effect_type == "mortal-wounds":
+            count = modifier.get("count")
+            return f"This unit inflicts {count} mortal wound(s)." if count is not None else None
+        if effect_type == "cp-refund":
+            amount = modifier.get("amount")
+            return f"Refund {amount} CP." if isinstance(amount, (int, float)) else None
+        if effect_type == "resurrection":
+            count = modifier.get("count")
+            return f"Return {count} destroyed model(s) to this unit." if count is not None else None
+        return None
+
+    return translate(ability.get("effect"))
+
+
+def extract_mcp_detachment_text(
+    response: str,
+    detachment_name: str,
+    rule_name: str,
+) -> str | None:
+    normalized_detachment = normalize_rule_name(detachment_name)
+    if not response.strip() or any(
+        marker in response.casefold()
+        for marker in (
+            "vector index not built",
+            "no results found",
+            "connection failed",
+            "error from 40k mcp",
+        )
+    ):
+        return None
+    for block in re.split(r"(?m)^###\s+\d+\.", response):
+        match = re.search(r"(?m)^\*\*Detachment:\*\*\s*(.+?)\s*$", block)
+        if not match or normalize_rule_name(match.group(1)) != normalized_detachment:
+            continue
+        rule_match = re.search(
+            r"(?m)^\[Detachment Rule:[^\]]+\]\s*\([^)]*\)\s*[^:]+:\s*(.+(?:\n(?!\*\*).+)*)",
+            block,
+        )
+        if rule_match:
+            text = rule_match.group(1).strip()
+            if text and normalize_rule_name(text) != normalize_rule_name(rule_name):
+                return text
+    return None
 
 
 def normalize_rule_name(name: str) -> str:
@@ -332,20 +554,62 @@ def get_weapon_name(weapon_id: str) -> str:
     return weapon_id
 
 
+class WargearSelectionData(BaseModel):
+    name: str
+    replaced: list[str] = Field(default_factory=list)
+    quantity: int = Field(default=1, ge=1)
+
+
 class EntryData(BaseModel):
     instance_id: str
     datasheet_id: str
     size: int
     points: int | None = None
+    wargear: list[WargearSelectionData | str] = Field(default_factory=list)
     is_warlord: bool = False
     enhancement: Optional[str] = None
     attached_to: Optional[str] = None
+    assigned_detachment: Optional[str] = None
 
 class RosterData(BaseModel):
     faction_id: str
     detachment_id: str
     points_limit: int
     entries: List[EntryData]
+    detachments: List[str] = Field(default_factory=list)
+    subfaction: Optional[str] = None
+    force_disposition: str = "Take and Hold"
+
+
+def roster_from_data(roster_data: RosterData) -> Roster:
+    return Roster(
+        faction_id=roster_data.faction_id,
+        detachment_id=roster_data.detachment_id,
+        points_limit=roster_data.points_limit,
+        entries=[
+            RosterEntry(
+                instance_id=e.instance_id,
+                datasheet_id=e.datasheet_id,
+                size=e.size,
+                wargear=[
+                    WargearSelection(
+                        name=selection.name,
+                        replaced=selection.replaced,
+                        quantity=selection.quantity,
+                    ) if isinstance(selection, WargearSelectionData) else selection
+                    for selection in e.wargear
+                ],
+                is_warlord=e.is_warlord,
+                enhancement=e.enhancement,
+                attached_to=e.attached_to,
+                assigned_detachment=e.assigned_detachment,
+            )
+            for e in roster_data.entries
+        ],
+        detachment_ids=list(roster_data.detachments),
+        subfaction=roster_data.subfaction or None,
+        force_disposition=roster_data.force_disposition,
+    )
 
 
 class MathhammerContext(BaseModel):
@@ -379,8 +643,15 @@ class EngineStartGameRequest(BaseModel):
         "Hammer and Anvil",
         "Search and Destroy",
     ] = "Dawn of War"
-    primary_mission: str = "Take and Hold"
+    mission_mode: Literal["Matched Play", "Open Play"] = "Matched Play"
+    primary_mission: str | None = None
     player_1_secondaries: list[str] = Field(default_factory=list)
+
+
+class PrimaryMissionRequest(BaseModel):
+    mission_mode: Literal["Matched Play", "Open Play"]
+    player_1_force_disposition: str
+    player_2_force_disposition: str
 
 
 class EngineEndTurnRequest(BaseModel):
@@ -393,18 +664,43 @@ class EngineEndTurnRequest(BaseModel):
     player_2_detachment_id: str = "none"
     waaagh_active: bool = False
     active_doctrine: Literal["Assault", "Devastator", "Tactical"] | None = None
+    kata_stance: str | None = None
+    doctrina_imperative: str | None = None
+    synaptic_imperative: str | None = None
+    active_army_rules: list[dict[str, Any]] = Field(default_factory=list)
+    pending_army_rule_choices: list[dict[str, Any]] = Field(default_factory=list)
+    fate_dice_pool: list[int] = Field(default_factory=list)
+    fate_dice_player: int | None = None
+    fate_die_value: int | None = Field(default=None, ge=1, le=6)
+    fate_die_roll_type: str | None = None
+    blood_tithe_points: int = Field(default=0, ge=0)
+    blood_tithe_player: int | None = None
+    blood_tithe_charge_bonus: int = Field(default=0, ge=0)
+    blood_tithe_registered_destructions: list[str] = Field(default_factory=list)
+    miracle_dice_pool: list[int] = Field(default_factory=list)
+    miracle_dice_player: int | None = None
+    miracle_die_unit_id: str | None = None
+    acts_of_faith_used: list[str] = Field(default_factory=list)
+    pain_tokens: int = Field(default=0, ge=0)
+    pain_player: int | None = None
+    orders_issued: list[str] = Field(default_factory=list)
+    reanimation_used: bool = False
+    teleport_assault_available: bool = False
     player_1_units: list[dict[str, Any]]
     player_2_units: list[dict[str, Any]]
-    player_1_vp: int = 0
-    player_2_vp: int = 0
-    player_1_cp: int = 0
-    player_2_cp: int = 0
+    player_1_vp: int = Field(default=0, ge=0, le=100)
+    player_2_vp: int = Field(default=0, ge=0, le=100)
+    player_1_cp: int = Field(default=0, ge=0, le=6)
+    player_2_cp: int = Field(default=0, ge=0, le=6)
     deployment_map: Literal[
         "Dawn of War",
         "Hammer and Anvil",
         "Search and Destroy",
     ] = "Dawn of War"
     primary_mission: str = "Take and Hold"
+    mission_mode: Literal["Matched Play", "Open Play"] = "Matched Play"
+    player_1_force_disposition: str = "Take and Hold"
+    player_2_force_disposition: str = "Purge the Foe"
     player_1_zone: dict[str, int] = Field(
         default_factory=lambda: get_deployment_zones("Dawn of War")[0]
     )
@@ -412,17 +708,24 @@ class EngineEndTurnRequest(BaseModel):
         default_factory=lambda: get_deployment_zones("Dawn of War")[1]
     )
     objectives: list[dict[str, Any]] = Field(
-        default_factory=lambda: [
-            {"id": 1, "x": 45.0, "y": 15.0, "controlled_by": 0},
-            {"id": 2, "x": 45.0, "y": 33.0, "controlled_by": 0},
-            {"id": 3, "x": 45.0, "y": 51.0, "controlled_by": 0},
-        ]
+        default_factory=lambda: get_objectives_for_map("Dawn of War")
     )
     primary_scored: list[str] = Field(default_factory=list)
     player_1_secondaries: list[str] = Field(default_factory=list)
+    secondary_deck: list[dict[str, Any]] = Field(
+        default_factory=lambda: [card.copy() for card in SECONDARY_MISSION_DECK]
+    )
+    secondary_hand: list[dict[str, Any]] = Field(default_factory=list)
+    player_1_secondary_hand: list[dict[str, Any]] = Field(default_factory=list)
+    player_2_secondary_hand: list[dict[str, Any]] = Field(default_factory=list)
+    player_1_secondary_drawn_turn: int = 0
+    player_2_secondary_drawn_turn: int = 0
+    secondary_discard_pile: list[dict[str, Any]] = Field(default_factory=list)
     terrain: list[dict[str, Any]] = Field(default_factory=list)
     fight_active_player: int = Field(default=1, ge=1, le=2)
     fight_available_unit_ids: list[str] = Field(default_factory=list)
+    fight_pile_in_player: int | None = Field(default=None, ge=1, le=2)
+    fight_pile_in_unit_ids: list[str] = Field(default_factory=list)
     winner: Optional[str] = None
 
 
@@ -437,8 +740,15 @@ class EngineDeployUnitRequest(EngineEndTurnRequest):
 
 
 class EngineActivateArmyRuleRequest(EngineEndTurnRequest):
-    army_rule: Literal["waaagh", "combat-doctrine"]
+    army_rule: Literal[
+        "waaagh",
+        "combat-doctrine",
+        "martial-katah",
+        "doctrina-imperatives",
+        "synaptic-imperatives",
+    ]
     doctrine: Literal["Assault", "Devastator", "Tactical"] | None = None
+    choice: str | None = None
 
 
 class EngineMoveUnitRequest(EngineEndTurnRequest):
@@ -461,10 +771,25 @@ class EngineFightMoveRequest(EngineEndTurnRequest):
     move_type: Literal["pile-in", "consolidation"]
 
 
+class EngineModelMoveAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    unit_id: str
+    model_id: str
+    x: float = Field(allow_inf_nan=False)
+    y: float = Field(allow_inf_nan=False)
+    z: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+
+
 class EngineShootRequest(BaseModel):
     attacker_id: str
     attacker_name: str
     attacker_model_count: int = Field(default=1, ge=1)
+    attacker_base_size: float = Field(default=1.0, gt=0)
+    attacker_z: float = Field(default=0.0, ge=0, allow_inf_nan=False)
+    attacker_models: list[dict[str, Any]] = Field(default_factory=list)
+    attacker_current_wounds: int = Field(default=1, ge=0)
+    attacker_max_wounds: int = Field(default=1, ge=1)
     attacker_leader_name: str | None = None
     attacker_leader_keywords: list[str] = Field(default_factory=list)
     attacker_has_attached_character: bool = False
@@ -473,6 +798,16 @@ class EngineShootRequest(BaseModel):
     attacker_enhancement: str | None = None
     attacker_attacks_bonus: int = Field(default=0, ge=0)
     attacker_has_advanced: bool = False
+    attacker_has_shot: bool = False
+    attacker_faction_id: str = ""
+    attacker_leadership: int = Field(default=7, ge=2, le=12)
+    attacker_active_auras: list[str] = Field(default_factory=list)
+    attacker_turn_buffs: list[str] = Field(default_factory=list)
+    target_active_auras: list[str] = Field(default_factory=list)
+    target_judgement_tokens: int = Field(default=0, ge=0, le=3)
+    dark_pact_choice: Literal["Lethal Hits", "Sustained Hits"] | None = None
+    kata_stance: str | None = None
+    doctrina_imperative: str | None = None
     waaagh_active: bool = False
     active_doctrine: Literal["Assault", "Devastator", "Tactical"] | None = None
     target_id: str
@@ -482,6 +817,9 @@ class EngineShootRequest(BaseModel):
     target_current_wounds: int = Field(default=1, ge=0)
     target_max_wounds: int = Field(default=1, ge=1)
     target_model_count: int = Field(default=1, ge=0)
+    target_base_size: float = Field(default=1.0, gt=0)
+    target_z: float = Field(default=0.0, ge=0, allow_inf_nan=False)
+    target_models: list[dict[str, Any]] = Field(default_factory=list)
     target_wounds_per_model: int = Field(default=1, ge=1)
     target_invulnerable_save: int | None = Field(default=None, ge=2, le=7)
     target_feel_no_pain: int | None = Field(default=None, ge=2, le=6)
@@ -495,14 +833,29 @@ class EngineShootRequest(BaseModel):
     target_x: float = 0.0
     target_y: float = 0.0
     terrain: list[dict[str, Any]] = Field(default_factory=list)
-    weapon: dict[str, Any]
+    # One weapon for a melee attack; `weapons` is the whole volley for a ranged attack.
+    weapon: dict[str, Any] | None = None
+    weapons: list[dict[str, Any]] = Field(default_factory=list)
+
+
+def get_weapon_range(weapon: dict[str, Any]) -> float | None:
+    raw_range = weapon.get("range")
+    if isinstance(raw_range, (int, float)) and not isinstance(raw_range, bool):
+        return float(raw_range)
+    if isinstance(raw_range, str):
+        if raw_range.casefold() == "melee":
+            return None
+        range_match = re.search(r"\d+(?:\.\d+)?", raw_range)
+        if range_match:
+            return float(range_match.group())
+    return None
 
 
 class EngineCombatRerollRequest(BaseModel):
     stage: Literal["hit", "wound", "save"]
     rerolling_player: int = Field(default=1, ge=1, le=2)
-    player_1_cp: int = Field(default=0, ge=0)
-    player_2_cp: int = Field(default=0, ge=0)
+    player_1_cp: int = Field(default=0, ge=0, le=6)
+    player_2_cp: int = Field(default=0, ge=0, le=6)
     attack_rolls: list[int] = Field(default_factory=list)
     hit_rolls: list[int]
     hit_results: list[bool]
@@ -539,7 +892,55 @@ class EngineChargeRequest(EngineEndTurnRequest):
     target_id: str
     target_name: str
     distance: float = Field(ge=0)
+    fate_die: int | None = Field(default=None, ge=1, le=6)
+    charge_rolls: list[int] = Field(default_factory=list)
     overwatch_decision: Literal["pending", "yes", "no"] = "pending"
+
+
+class EngineFightPileInRequest(EngineEndTurnRequest):
+    finish_player: bool = False
+
+
+class EngineSpendFateDieRequest(EngineEndTurnRequest):
+    die_index: int = Field(ge=0)
+    roll_type: Literal["charge", "save", "hit"]
+
+
+class EngineSpendMiracleDieRequest(EngineEndTurnRequest):
+    die_index: int = Field(ge=0)
+    unit_id: str
+
+
+class EngineMiracleCombatRequest(BaseModel):
+    game_state: EngineEndTurnRequest
+    combat: EngineCombatRerollRequest
+    die_index: int = Field(ge=0)
+    roll_index: int = Field(ge=0)
+    unit_id: str
+
+
+class EngineSpendPainTokensRequest(EngineEndTurnRequest):
+    unit_id: str
+    buff: Literal["advance-charge", "melee-hit"]
+
+
+class EngineIssueOrderRequest(EngineEndTurnRequest):
+    officer_id: str
+    target_id: str
+    order: Literal["Take Aim!", "Move! Move! Move!"]
+
+
+class EngineSpendBloodTitheRequest(EngineEndTurnRequest):
+    buff: Literal["feel-no-pain", "charge"]
+
+
+class EngineTeleportAssaultRequest(EngineEndTurnRequest):
+    instance_ids: list[str] = Field(default_factory=list)
+
+
+class EngineUnitDestroyedRequest(EngineEndTurnRequest):
+    destroyed_unit_id: str
+    destroyer_id: str | None = None
 
 
 class EngineHeroicInterventionRequest(EngineEndTurnRequest):
@@ -628,41 +1029,66 @@ def get_faction_metadata(faction_id: str):
     except json.JSONDecodeError as error:
         raise HTTPException(status_code=500, detail="Faction metadata file contains invalid JSON") from error
 
-    return metadata.get(
+    faction_metadata = metadata.get(
         faction_id,
         {"lore": "", "playstyle": "", "subfactions": {}},
     )
+    army_rule = FACTION_RULES.get(normalize_army_rule_faction(faction_id))
+    return {
+        **faction_metadata,
+        "army_rule": (
+            {"name": army_rule["name"], "description": army_rule["desc"]}
+            if army_rule is not None
+            else None
+        ),
+    }
+
+def detachment_summary(detachment: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": detachment.get("id"),
+        "name": detachment.get("name"),
+        "detachment_points": detachment_points(detachment),
+    }
+
 
 @app.get("/api/detachments")
-def get_detachments(faction_id: str = "", subfaction: str = ""):
-    results = ds.detachments
-    if faction_id == "adeptus-astartes":
-        allowed_names = GENERIC_ASTARTES_DETACHMENTS + (
-            SUBFACTION_DETACHMENTS.get(subfaction, []) if subfaction else []
-        )
-        allowed_faction_ids = {"adeptus-astartes"}
-        if subfaction in SUBFACTION_FACTION_IDS:
-            allowed_faction_ids.add(SUBFACTION_FACTION_IDS[subfaction])
+def get_detachments(faction_id: str = "", subfaction: str = "", points_limit: int = 2000):
+    """List a faction's detachments, with a subfaction's own detachments kept apart.
 
-        filtered_results = []
-        seen_ids = set()
-        for detachment in results:
-            detachment_id = detachment.get("id")
-            if (
-                detachment.get("faction_id") in allowed_faction_ids
-                and detachment.get("name") in allowed_names
-                and detachment_id not in seen_ids
-            ):
-                filtered_results.append({
-                    "id": detachment_id,
-                    "name": detachment.get("name"),
-                })
-                seen_ids.add(detachment_id)
-        return filtered_results
-    if faction_id:
-        results = [d for d in results if d.get('faction_id') == faction_id]
+    faction_id may carry the subfaction after a bar ("adeptus-astartes|Salamanders").
+    Chapters are separate factions in the dataset that repeat the generic Space Marine
+    detachments; only the ones unique to the Chapter (Forgefather's Seekers) are
+    returned as subfaction detachments. Subfactions without detachments of their own,
+    such as Necron Dynasties, get only the generic list.
+    """
+    if "|" in faction_id:
+        faction_id, subfaction = faction_id.split("|", 1)
+    faction = next((item for item in ds.factions if item.id == faction_id), None)
+    generic = [
+        detachment for detachment in ds.detachments
+        if not faction_id or detachment.get("faction_id") == faction_id
+    ]
+    chapter = subfaction_faction(ds, faction_id, subfaction) if faction_id else None
+    generic_names = {normalize_rule_name(item.get("name", "")) for item in generic}
+    specific = [
+        detachment for detachment in ds.detachments
+        if chapter is not None
+        and detachment.get("faction_id") == chapter.id
+        and normalize_rule_name(detachment.get("name", "")) not in generic_names
+    ]
 
-    return [{"id": d.get('id'), "name": d.get('name')} for d in results]
+    def by_name(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return sorted((detachment_summary(item) for item in items), key=lambda item: item["name"] or "")
+
+    return {
+        "faction_id": faction_id,
+        "faction_name": faction.name if faction else faction_id,
+        "subfaction": chapter.name if chapter else (subfaction or None),
+        "detachment_point_limit": detachment_point_limit(points_limit),
+        "generic_detachments": by_name(generic),
+        "subfaction_detachments": by_name(specific),
+    }
+
 
 @app.get("/api/detachments/{detachment_id}")
 async def get_detachment_details(detachment_id: str):
@@ -682,21 +1108,70 @@ async def get_detachment_details(detachment_id: str):
 
     faction_id = mcp_faction_id(detachment.get("faction_id", ""))
     detachment_name = detachment.get("name", "")
-    mcp_detachment = next(
-        (
-            item
-            for item in load_mcp_faction_file(faction_id, "detachments.json")
-            if normalize_rule_name(item.get("name", ""))
-            == normalize_rule_name(detachment_name)
-        ),
-        {},
-    )
-    rule_text = mcp_detachment.get("ruleText", "").strip()
-    if not rule_text:
-        rule_text = (
-            "Full rules text currently unavailable from 40k MCP data. "
-            "Please check the official supplement."
+    try:
+        mcp_detachment = next(
+            (
+                item
+                for item in load_mcp_faction_file(faction_id, "detachments.json")
+                if normalize_rule_name(item.get("name", ""))
+                == normalize_rule_name(detachment_name)
+            ),
+            {},
         )
+    except HTTPException as error:
+        logger.warning(
+            "MCP detachment data unavailable for %s: %s",
+            detachment_id,
+            error.detail,
+        )
+        mcp_detachment = {}
+
+    rule_name = mcp_detachment.get("ruleName", "Detachment Ability")
+    rule_text = str(mcp_detachment.get("ruleText", "")).strip()
+    rule_source = "mcp" if rule_text else None
+    if not rule_text:
+        try:
+            mcp_search_result = await call_40k_tool(
+                "search_rules",
+                {
+                    "query": f"{rule_name} detachment rule for {detachment_name}",
+                    "type": "detachment_rule",
+                    "faction": faction_id,
+                    "limit": 5,
+                },
+            )
+        except HTTPException as error:
+            logger.warning(
+                "MCP rule search unavailable for detachment %s: %s",
+                detachment_id,
+                error.detail,
+            )
+            mcp_search_result = ""
+        rule_text = extract_mcp_detachment_text(
+            mcp_search_result,
+            detachment_name,
+            rule_name,
+        ) or ""
+        if rule_text:
+            rule_source = "mcp"
+
+    if not rule_text:
+        ability_id = detachment.get("detachment_rule_id")
+        ability = ds.abilities.find(ability_id) if ability_id else None
+        ability_data = getattr(ability, "raw", ability)
+        translated_text = translate_ability_dsl(ability_data)
+        if translated_text:
+            rule_text = translated_text
+            rule_source = "ability-dsl"
+        elif isinstance(ability_data, dict) and ability_data.get("effect") is not None:
+            rule_text = (
+                "Structured rule data is present, but this effect does not have a "
+                "readable translation yet."
+            )
+            rule_source = "ability-dsl-untranslated"
+    if not rule_text:
+        rule_text = "Rules text pending update"
+        rule_source = "pending"
 
     stratagem_text = await call_40k_tool(
         "list_stratagems",
@@ -757,8 +1232,9 @@ async def get_detachment_details(detachment_id: str):
             "description": army_rule["desc"],
         },
         "rules": [{
-            "name": mcp_detachment.get("ruleName", "Detachment Ability"),
+            "name": rule_name,
             "description": rule_text,
+            "source": rule_source,
         }],
         "stratagems": stratagems,
         "enhancements": enhancements,
@@ -1050,7 +1526,8 @@ def get_legal_bodyguards(unit_id: str) -> list[str]:
 async def get_codex_detachment(detachment_name: str, faction: str = ""):
     faction_id = faction.split("|", 1)[0].casefold()
     subfaction = faction.split("|", 1)[1] if "|" in faction else ""
-    subfaction_id = SUBFACTION_FACTION_IDS.get(subfaction, "").casefold()
+    chapter = subfaction_faction(ds, faction_id, subfaction)
+    subfaction_id = chapter.id.casefold() if chapter else ""
     detachment = next(
         (
             item
@@ -1238,24 +1715,23 @@ def calculate_mathhammer(request: MathhammerRequest):
 
 @app.post("/api/validate")
 def validate_roster(roster_data: RosterData):
-    entries = [RosterEntry(instance_id=e.instance_id, datasheet_id=e.datasheet_id, size=e.size, is_warlord=e.is_warlord, enhancement=e.enhancement, attached_to=e.attached_to) for e in roster_data.entries]
-    roster = Roster(faction_id=roster_data.faction_id, detachment_id=roster_data.detachment_id, points_limit=roster_data.points_limit, entries=entries)
-    violations = validate(roster, ds)
+    violations = validate(roster_from_data(roster_data), ds)
     return {"violations": [v.__dict__ for v in violations]}
 
 
-@app.post("/api/engine/start-game")
 def start_engine_game(request: EngineStartGameRequest):
-    if request.primary_mission not in {
-        mission["name"] for mission in MISSION_DATA["primary"].values()
-    }:
-        raise HTTPException(status_code=422, detail="Unknown primary mission.")
-    if any(
-        secondary not in {
-            mission["name"] for mission in MISSION_DATA["secondary"].values()
-        }
-        for secondary in request.player_1_secondaries
-    ):
+    player_1_disposition = request.roster_1.get("force_disposition", FORCE_DISPOSITIONS[0])
+    player_2_disposition = request.roster_2.get("force_disposition", FORCE_DISPOSITIONS[1])
+    primary_mission = resolve_primary_mission(
+        request.mission_mode,
+        player_1_disposition,
+        player_2_disposition,
+        request.primary_mission if request.mission_mode == "Open Play" else None,
+    )
+    valid_secondaries = {
+        mission["name"] for mission in MISSION_DATA["secondary"].values()
+    } | {card["name"] for card in SECONDARY_MISSION_DECK}
+    if any(secondary not in valid_secondaries for secondary in request.player_1_secondaries):
         raise HTTPException(status_code=422, detail="Unknown secondary mission.")
     try:
         roster_1 = prepare_roster_enhancements(request.roster_1)
@@ -1267,9 +1743,41 @@ def start_engine_game(request: EngineStartGameRequest):
         )
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
-    game_state.primary_mission = request.primary_mission
+    game_state.primary_mission = primary_mission
+    game_state.mission_mode = request.mission_mode
+    game_state.player_1_force_disposition = player_1_disposition
+    game_state.player_2_force_disposition = player_2_disposition
     game_state.player_1_secondaries = request.player_1_secondaries
+    game_state.secondary_deck = [card.copy() for card in SECONDARY_MISSION_DECK]
+    random.shuffle(game_state.secondary_deck)
+    game_state.secondary_hand = []
+    game_state.player_1_secondary_hand = []
+    game_state.player_2_secondary_hand = []
+    game_state.player_1_secondary_drawn_turn = 0
+    game_state.player_2_secondary_drawn_turn = 0
+    game_state.secondary_discard_pile = []
     return asdict(game_state)
+
+
+def resolve_primary_mission(
+    mission_mode: str,
+    player_1_disposition: str,
+    player_2_disposition: str,
+    open_play_mission: str | None = None,
+) -> str:
+    if player_1_disposition not in FORCE_DISPOSITIONS:
+        raise HTTPException(status_code=422, detail="Unknown Player 1 force disposition.")
+    if player_2_disposition not in FORCE_DISPOSITIONS:
+        raise HTTPException(status_code=422, detail="Unknown Player 2 force disposition.")
+    if mission_mode == "Matched Play":
+        return MISSION_MATRIX[(player_1_disposition, player_2_disposition)]
+    if mission_mode != "Open Play":
+        raise HTTPException(status_code=422, detail="Unknown mission mode.")
+    if open_play_mission is not None:
+        if open_play_mission not in PRIMARY_MISSION_NAMES:
+            raise HTTPException(status_code=422, detail="Unknown primary mission.")
+        return open_play_mission
+    return random.choice(PRIMARY_MISSION_NAMES)
 
 
 def prepare_roster_enhancements(roster_data: dict[str, Any]) -> dict[str, Any]:
@@ -1332,12 +1840,31 @@ def get_engine_mission_data():
     return MISSION_DATA
 
 
+@app.get("/api/engine/force-dispositions")
+def get_force_dispositions():
+    return {"force_dispositions": FORCE_DISPOSITIONS}
+
+
+@app.post("/api/engine/primary-mission")
+def draw_primary_mission(request: PrimaryMissionRequest):
+    mission_name = resolve_primary_mission(
+        request.mission_mode,
+        request.player_1_force_disposition,
+        request.player_2_force_disposition,
+    )
+    mission = next(
+        mission
+        for mission in MISSION_DATA["primary"].values()
+        if mission["name"] == mission_name
+    )
+    return {"primary_mission": mission_name, "mission": mission}
+
+
 @app.get("/api/engine/faction-rules")
 def get_engine_faction_rules():
     return FACTION_RULES
 
 
-@app.post("/api/engine/deploy-unit")
 def deploy_engine_unit(request: EngineDeployUnitRequest):
     if request.active_player not in (1, 2):
         raise HTTPException(status_code=422, detail="Invalid active player.")
@@ -1435,8 +1962,11 @@ def deploy_engine_unit(request: EngineDeployUnitRequest):
     deployed_unit = next(
         unit for unit in deployed_units if unit.instance_id == request.unit_id
     )
-    deployed_unit.x = request.x
-    deployed_unit.y = request.y
+    translate_unit_models(
+        deployed_unit,
+        request.x - deployed_unit.x,
+        request.y - deployed_unit.y,
+    )
     deployed_unit.is_deployed = True
     deployed_unit.is_in_reserves = False
     deployed_unit.has_moved = False
@@ -1447,7 +1977,6 @@ def deploy_engine_unit(request: EngineDeployUnitRequest):
     return asdict(game_state)
 
 
-@app.post("/api/engine/move-unit")
 def move_engine_unit(request: EngineMoveUnitRequest):
     if request.phase != "Movement":
         raise HTTPException(status_code=409, detail="Units can only move during the Movement phase.")
@@ -1473,29 +2002,46 @@ def move_engine_unit(request: EngineMoveUnitRequest):
             status_code=409,
             detail="This unit has already moved this turn.",
         )
+    if selected_unit.get("has_advanced", False) and not request.advance_move:
+        raise HTTPException(
+            status_code=409,
+            detail="This unit has already chosen to Advance this turn.",
+        )
     if not (0 <= request.x <= 82 and 0 <= request.y <= 58):
         raise HTTPException(status_code=422, detail="Unit must remain fully on the battlefield.")
 
     movement_allowance = float(selected_unit.get("movement", 6.0))
+    turn_buffs = selected_unit.get("turn_buffs", [])
     if request.advance_move:
-        movement_allowance += float(request.movement_bonus or 0.0)
+        # Move! Move! Move! replaces the Advance roll with a flat bonus.
+        movement_allowance += (
+            ORDER_ADVANCE_BONUS
+            if ORDER_BUFFS["Move! Move! Move!"] in turn_buffs
+            else float(request.movement_bonus or 0.0)
+        )
+        if EMPOWER_ADVANCE_CHARGE_BUFF in turn_buffs:
+            movement_allowance += 1.0
     if ((request.x - selected_unit.get("x", 0)) ** 2 + (
         request.y - selected_unit.get("y", 0)
     ) ** 2) ** 0.5 > movement_allowance:
         raise HTTPException(status_code=422, detail="Cannot move there. Out of movement range.")
-    if request.fall_back:
-        enemy_units = request.player_2_units if request.active_player == 1 else request.player_1_units
-        if any(
-            enemy.get("current_wounds", 0) > 0
-            and ((request.x - enemy.get("x", 0)) ** 2 + (
-                request.y - enemy.get("y", 0)
-            ) ** 2) ** 0.5 <= 1
-            for enemy in enemy_units
-        ):
-            raise HTTPException(
-                status_code=422,
-                detail="A unit Falling Back must end more than 1 inch from every enemy unit.",
-            )
+
+    start_x = float(selected_unit.get("x", 0))
+    start_y = float(selected_unit.get("y", 0))
+    delta_x = request.x - start_x
+    delta_y = request.y - start_y
+    enemy_units = request.player_2_units if request.active_player == 1 else request.player_1_units
+    for enemy in enemy_units:
+        if enemy.get("current_wounds", 0) <= 0 or not enemy.get("is_deployed", False):
+            continue
+        for enemy_x, enemy_y in living_model_positions(enemy):
+            for model_x, model_y in living_model_positions(selected_unit):
+                if math.hypot((model_x + delta_x) - enemy_x, (model_y + delta_y) - enemy_y) <= ENGAGEMENT_RANGE_INCHES:
+                    if request.fall_back:
+                        detail = f"A unit Falling Back must end more than {ENGAGEMENT_RANGE_INCHES:g} inches from every enemy unit."
+                    else:
+                        detail = "Cannot end a move within Engagement Range of an enemy model."
+                    raise HTTPException(status_code=422, detail=detail)
 
     state_data = request.model_dump(exclude={
         "unit_id",
@@ -1542,22 +2088,41 @@ def move_engine_unit(request: EngineMoveUnitRequest):
             detail=detail,
         )
 
-    moving_unit.x = request.x
-    moving_unit.y = request.y
+    if not unit_is_coherent(moving_unit):
+        raise HTTPException(
+            status_code=422,
+            detail="Invalid move: Model would break Unit Coherency.",
+        )
+    translate_unit_models(
+        moving_unit,
+        request.x - moving_unit.x,
+        request.y - moving_unit.y,
+    )
     moving_unit.has_moved = True
     moving_unit.has_advanced = bool(request.advance_move)
+    moving_unit.advance_movement = movement_allowance if request.advance_move else 0.0
     moving_unit.has_fallen_back = bool(request.fall_back)
     return asdict(game_state)
 
 
-@app.post("/api/engine/fight-move")
 def move_engine_fight_unit(request: EngineFightMoveRequest):
     if request.phase != "Fight":
         raise HTTPException(
             status_code=409,
             detail="Pile-In and Consolidation moves are only available during the Fight phase.",
         )
-    if request.unit_id not in request.fight_available_unit_ids:
+    is_pile_in = request.move_type == "pile-in"
+    eligible_ids = (
+        request.fight_pile_in_unit_ids
+        if is_pile_in
+        else request.fight_available_unit_ids
+    )
+    expected_player = (
+        request.fight_pile_in_player if is_pile_in else request.fight_active_player
+    )
+    if is_pile_in and request.fight_pile_in_player is None:
+        raise HTTPException(status_code=409, detail="Pile-In moves are already complete.")
+    if request.unit_id not in eligible_ids:
         raise HTTPException(status_code=409, detail="Unit is not eligible to fight right now.")
     if not (0 <= request.x <= 82 and 0 <= request.y <= 58):
         raise HTTPException(status_code=422, detail="Unit must remain fully on the battlefield.")
@@ -1569,14 +2134,14 @@ def move_engine_fight_unit(request: EngineFightMoveRequest):
     )
     if moving_data is None:
         raise HTTPException(status_code=404, detail="Unit not found.")
-    if moving_data.get("team") != request.fight_active_player:
+    if moving_data.get("team") != expected_player:
         raise HTTPException(status_code=422, detail="Unit does not belong to the active fight player.")
     if not moving_data.get("is_deployed", False) or moving_data.get("current_wounds", 0) <= 0:
         raise HTTPException(status_code=409, detail="Unit must be deployed and alive to move.")
 
     enemies = [
         unit for unit in units
-        if unit.get("team") != request.fight_active_player
+        if unit.get("team") != expected_player
         and unit.get("is_deployed", False)
         and unit.get("current_wounds", 0) > 0
         and not unit.get("is_in_reserves", False)
@@ -1630,8 +2195,22 @@ def move_engine_fight_unit(request: EngineFightMoveRequest):
     if blocking_terrain is not None:
         raise HTTPException(status_code=422, detail="Cannot move through solid terrain.")
 
-    moving_unit.x = request.x
-    moving_unit.y = request.y
+    if not unit_is_coherent(moving_unit):
+        raise HTTPException(
+            status_code=422,
+            detail="Invalid move: Model would break Unit Coherency.",
+        )
+    translate_unit_models(
+        moving_unit,
+        request.x - moving_unit.x,
+        request.y - moving_unit.y,
+    )
+    if is_pile_in:
+        game_state.fight_pile_in_unit_ids = [
+            unit_id for unit_id in game_state.fight_pile_in_unit_ids
+            if unit_id != request.unit_id
+        ]
+        advance_fight_pile_in(game_state)
     return asdict(game_state)
 
 
@@ -1645,10 +2224,35 @@ def build_engine_game_state(state_data: dict[str, Any]) -> GameState:
     state_data["terrain"] = [
         Terrain(**terrain) for terrain in state_data["terrain"]
     ]
+    hydrated_rules: list[ArmyRule] = []
+    for rule in state_data.get("active_army_rules", []):
+        if isinstance(rule, ArmyRule):
+            hydrated_rules.append(rule)
+            continue
+        if not isinstance(rule, dict):
+            continue
+        faction_id = str(rule.get("faction_id", ""))
+        definition = army_rule_for_faction(faction_id)
+        if isinstance(definition, ChoiceArmyRule):
+            hydrated_rules.append(ChoiceArmyRule(
+                faction_id,
+                str(rule.get("name", definition.name)),
+                str(rule.get("description", definition.description)),
+                int(rule.get("owner_player_id", 1)),
+                str(rule.get("choice_key", definition.choice_key)),
+                tuple(rule.get("choices", definition.choices)),
+            ))
+        elif definition is not None:
+            hydrated_rules.append(ArmyRule(
+                faction_id,
+                str(rule.get("name", definition.name)),
+                str(rule.get("description", definition.description)),
+                int(rule.get("owner_player_id", 1)),
+            ))
+    state_data["active_army_rules"] = hydrated_rules
     return GameState(**state_data)
 
 
-@app.post("/api/engine/finish-deployment")
 def finish_engine_deployment(request: EngineEndTurnRequest):
     if request.phase != "Deployment":
         raise HTTPException(
@@ -1671,14 +2275,17 @@ def finish_engine_deployment(request: EngineEndTurnRequest):
     if game_state.active_player == game_state.attacker_id:
         game_state.active_player = game_state.defender_id
     else:
+        # The roll-off only sets the deployment order: Player 1 always takes Turn 1.
         game_state.phase = "Command"
-        game_state.active_player = game_state.defender_id
-        game_state.gain_cp(game_state.defender_id)
+        game_state.active_player = FIRST_PLAYER
+        game_state.gain_cp(FIRST_PLAYER)
+        game_state.aura_log = get_active_auras(game_state, game_state.active_player, "Command")
+        grant_miracle_die(game_state)
+        game_state.trigger_army_rules(game_state.active_player)
 
     return asdict(game_state)
 
 
-@app.post("/api/engine/activate-army-rule")
 def activate_engine_army_rule(request: EngineActivateArmyRuleRequest):
     if request.phase != "Command":
         raise HTTPException(
@@ -1686,13 +2293,27 @@ def activate_engine_army_rule(request: EngineActivateArmyRuleRequest):
             detail="Army rules can only be activated during the Command phase.",
         )
     game_state = build_engine_game_state(
-        request.model_dump(exclude={"army_rule", "doctrine"})
+        request.model_dump(exclude={"army_rule", "doctrine", "choice"})
     )
     active_units = (
         game_state.player_1_units
         if game_state.active_player == 1
         else game_state.player_2_units
     )
+    faction_by_rule = {
+        "combat-doctrine": "adeptus-astartes",
+        "martial-katah": "adeptus-custodes",
+        "doctrina-imperatives": "adeptus-mechanicus",
+        "synaptic-imperatives": "tyranids",
+        "waaagh": "orks",
+    }
+    expected_faction = faction_by_rule[request.army_rule]
+    if not any(
+        rule.owner_player_id == game_state.active_player
+        and rule.faction_id == expected_faction
+        for rule in game_state.active_army_rules
+    ) and game_state.active_army_rules and request.army_rule != "waaagh":
+        raise HTTPException(status_code=422, detail="This army does not have that Army Rule.")
     if request.army_rule == "waaagh":
         if not any(is_ork_unit(unit) for unit in active_units):
             raise HTTPException(
@@ -1709,33 +2330,99 @@ def activate_engine_army_rule(request: EngineActivateArmyRuleRequest):
             if is_ork_unit(unit) and unit.invulnerable_save is None:
                 unit.invulnerable_save = 5
     else:
-        if request.doctrine is None:
+        choice = request.doctrine if request.army_rule == "combat-doctrine" else request.choice
+        valid_choices = {
+            "combat-doctrine": {"Assault", "Devastator", "Tactical"},
+            "martial-katah": {"Rendax", "Dacatarai"},
+            "doctrina-imperatives": {"Protector", "Conqueror"},
+            "synaptic-imperatives": set(SYNAPTIC_IMPERATIVES),
+        }[request.army_rule]
+        if choice not in valid_choices:
             raise HTTPException(
                 status_code=422,
-                detail="A Combat Doctrine must be selected.",
+                detail="Select a valid Army Rule choice.",
             )
-        if game_state.active_doctrine is not None:
+        selected_already = (
+            game_state.active_doctrine if request.army_rule == "combat-doctrine"
+            else game_state.kata_stance if request.army_rule == "martial-katah"
+            else game_state.synaptic_imperative if request.army_rule == "synaptic-imperatives"
+            else game_state.doctrina_imperative
+        )
+        if selected_already is not None:
             raise HTTPException(
                 status_code=409,
-                detail="A Combat Doctrine is already active.",
+                detail="An Army Rule choice is already active this Command phase.",
             )
-        game_state.active_doctrine = request.doctrine
+        if request.army_rule == "combat-doctrine":
+            game_state.active_doctrine = choice
+        elif request.army_rule == "martial-katah":
+            game_state.kata_stance = choice
+        elif request.army_rule == "synaptic-imperatives":
+            game_state.synaptic_imperative = choice
+            # Refresh only: Command-phase healing already ran when the phase began.
+            get_active_auras(game_state, game_state.active_player, "Imperative")
+        else:
+            game_state.doctrina_imperative = choice
+        game_state.pending_army_rule_choices = [
+            pending for pending in game_state.pending_army_rule_choices
+            if not (
+                pending.get("player_id") == game_state.active_player
+                and pending.get("faction_id") == expected_faction
+            )
+        ]
 
     return asdict(game_state)
 
 
-@app.post("/api/engine/start-fight")
+def start_engine_shooting(request: EngineEndTurnRequest):
+    if request.phase != "Movement":
+        raise HTTPException(
+            status_code=409,
+            detail="The Shooting phase can only begin after the Movement phase.",
+        )
+    game_state = build_engine_game_state(request.model_dump())
+    game_state.phase = "Shooting"
+    get_active_auras(game_state, game_state.active_player, "Shooting")
+    return asdict(game_state)
+
+
 def start_engine_fight(request: EngineEndTurnRequest):
     state_data = request.model_dump()
     state_data["phase"] = "Fight"
     game_state = build_engine_game_state(state_data)
     for unit in [*game_state.player_1_units, *game_state.player_2_units]:
         unit.has_fought = False
-    refresh_fight_activations(game_state, preferred_player=request.active_player)
+    units = [*game_state.player_1_units, *game_state.player_2_units]
+    game_state.fight_pile_in_unit_ids = [
+        unit.instance_id
+        for unit in units
+        if unit.is_deployed
+        and unit.current_wounds > 0
+        and not unit.has_fought
+        and any(
+            enemy.team != unit.team
+            and enemy.is_deployed
+            and enemy.current_wounds > 0
+            and math.hypot(unit.x - enemy.x, unit.y - enemy.y) <= 2
+            for enemy in units
+        )
+    ]
+    game_state.fight_pile_in_player = request.active_player
+    game_state.fight_active_player = request.active_player
+    game_state.fight_available_unit_ids = []
+    advance_fight_pile_in(game_state)
     return asdict(game_state)
 
 
-@app.post("/api/engine/score-primary")
+def skip_engine_fight_pile_in(request: EngineFightPileInRequest):
+    game_state = build_engine_game_state(request.model_dump(exclude={"finish_player"}))
+    try:
+        advance_fight_pile_in(game_state, finish_player=request.finish_player)
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return asdict(game_state)
+
+
 def score_engine_primary(request: EngineEndTurnRequest):
     if request.phase != "Command":
         raise HTTPException(
@@ -1745,10 +2432,10 @@ def score_engine_primary(request: EngineEndTurnRequest):
     game_state = build_engine_game_state(request.model_dump())
     calculate_primary_score(game_state, request.active_player)
     game_state.phase = "Movement"
+    game_state.teleport_assault_available = False
     return asdict(game_state)
 
 
-@app.post("/api/engine/fight-activation")
 def activate_engine_fight_unit(request: EngineFightActivationRequest):
     game_state = build_engine_game_state(
         request.model_dump(exclude={"unit_id"})
@@ -1760,41 +2447,101 @@ def activate_engine_fight_unit(request: EngineFightActivationRequest):
     return asdict(game_state)
 
 
-@app.post("/api/engine/end-turn")
 def end_engine_turn(request: EngineEndTurnRequest):
+    if request.phase == "Fight" and request.fight_pile_in_player is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="Complete both players' Pile-In moves before ending the turn.",
+        )
     if request.phase == "Fight" and request.fight_available_unit_ids:
         raise HTTPException(
             status_code=409,
             detail="Complete all eligible Fight activations before ending the turn.",
         )
     state_data = request.model_dump()
-    state_data["player_1_units"] = [
-        BoardUnit(**unit) for unit in state_data["player_1_units"]
-    ]
-    state_data["player_2_units"] = [
-        BoardUnit(**unit) for unit in state_data["player_2_units"]
-    ]
-    state_data["terrain"] = [
-        Terrain(**terrain) for terrain in state_data["terrain"]
-    ]
-    game_state = GameState(**state_data)
+    game_state = build_engine_game_state(state_data)
+    coherency_log: list[str] = []
     for unit in [*game_state.player_1_units, *game_state.player_2_units]:
-        check_battle_shock(unit)
+        while not check_unit_coherency(unit)[0]:
+            living_models = [model for model in unit.models if model.wounds > 0]
+            if not living_models:
+                break
+
+            def isolation_score(model: Model) -> float:
+                distances = [
+                    math.hypot(model.x - other.x, model.y - other.y)
+                    for other in living_models
+                    if other.model_id != model.model_id
+                    and abs(model.z - other.z) <= 5
+                ]
+                return min(distances, default=math.inf)
+
+            casualty = max(living_models, key=isolation_score)
+            unit.models.remove(casualty)
+            unit.current_wounds = max(0, unit.current_wounds - casualty.wounds)
+            if unit.models:
+                unit.x, unit.y = unit_model_center(unit)
+                unit.z = sum(model.z for model in unit.models) / len(unit.models)
+            coherency_log.append(
+                f"{unit.name} lost model {casualty.model_id} to regain Unit Coherency."
+            )
     calculate_primary_score(game_state, request.active_player)
     if request.active_player == 2:
         for unit in [*game_state.player_1_units, *game_state.player_2_units]:
-            unit.has_charged = False
             unit.has_fought = False
             unit.has_moved = False
             unit.has_advanced = False
+            unit.advance_movement = 0.0
             unit.has_fallen_back = False
             unit.cannot_charge_this_turn = False
             unit.remained_stationary = False
         game_state.fight_available_unit_ids = []
         game_state.fight_active_player = 1
-    updated_state = asdict(game_state)
+        game_state.fight_pile_in_player = None
+        game_state.fight_pile_in_unit_ids = []
 
     next_active_player = 3 - request.active_player
+    incoming_units = (
+        game_state.player_1_units
+        if next_active_player == 1
+        else game_state.player_2_units
+    )
+    # Auras come first: Shadow of Chaos healing and its Battle-shock bonus both
+    # apply to this Command phase's tests.
+    game_state.synaptic_imperative = None
+    game_state.aura_log = get_active_auras(game_state, next_active_player, "Command")
+    for unit in incoming_units:
+        if check_battle_shock(unit):
+            award_pain_token(game_state, unit)
+    outgoing_units = (
+        game_state.player_1_units
+        if request.active_player == 1
+        else game_state.player_2_units
+    )
+    for unit in outgoing_units:
+        unit.turn_buffs = []
+    game_state.orders_issued = []
+    # A reserved charge die does not carry over into the next turn.
+    game_state.fate_die_value = None
+    game_state.fate_die_roll_type = None
+    game_state.miracle_die_unit_id = None
+    if request.active_player == 2 and request.turn < 5:
+        grant_miracle_die(game_state)
+    for unit in incoming_units:
+        unit.has_charged = False
+        unit.has_shot = False
+
+    game_state.waaagh_active = False
+    game_state.active_doctrine = None
+    game_state.kata_stance = None
+    game_state.doctrina_imperative = None
+    game_state.reanimation_used = False
+    game_state.trigger_army_rules(next_active_player)
+    game_state.teleport_assault_available = player_has_army_rule(
+        game_state, next_active_player, "grey-knights"
+    )
+    updated_state = asdict(game_state)
+
     command_state = GameState(
         player_1_cp=game_state.player_1_cp,
         player_2_cp=game_state.player_2_cp,
@@ -1806,18 +2553,45 @@ def end_engine_turn(request: EngineEndTurnRequest):
         updated_state["turn"] += 1
     updated_state["active_player"] = next_active_player
     updated_state["phase"] = "Command"
-    if updated_state["turn"] > 5:
+    updated_state["secondary_hand"] = updated_state[
+        f"player_{next_active_player}_secondary_hand"
+    ].copy()
+    if request.active_player == 2 and request.turn >= 5:
         if game_state.player_1_vp > game_state.player_2_vp:
             updated_state["winner"] = "Player 1"
         elif game_state.player_2_vp > game_state.player_1_vp:
             updated_state["winner"] = "Player 2"
         else:
             updated_state["winner"] = "Draw"
+    updated_state["coherency_log"] = coherency_log
     return updated_state
 
 
-@app.post("/api/engine/trigger-reanimation")
+def use_engine_teleport_assault(request: EngineTeleportAssaultRequest):
+    if request.phase != "Command" or not request.teleport_assault_available:
+        raise HTTPException(
+            status_code=409,
+            detail="Teleport Assault is only available as the turn passes to the Grey Knights player.",
+        )
+    game_state = build_engine_game_state(request.model_dump(exclude={"instance_ids"}))
+    try:
+        teleport_assault(game_state, request.active_player, request.instance_ids)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    return asdict(game_state)
+
+
 def trigger_engine_reanimation(request: EngineReanimationRequest):
+    if request.phase != "Command":
+        raise HTTPException(
+            status_code=409,
+            detail="Reanimation Protocols can only be triggered during the Command phase.",
+        )
+    if request.reanimation_used:
+        raise HTTPException(
+            status_code=409,
+            detail="Reanimation Protocols have already been triggered this phase.",
+        )
     state_data = request.model_dump()
     state_data["player_1_units"] = [
         BoardUnit(**unit) for unit in state_data["player_1_units"]
@@ -1830,15 +2604,26 @@ def trigger_engine_reanimation(request: EngineReanimationRequest):
     ]
     game_state = GameState(**state_data)
     reanimation_log = game_state.trigger_reanimation()
+    game_state.reanimation_used = True
     return {
         "game_state": asdict(game_state),
         "reanimation_log": reanimation_log,
     }
 
 
-@app.post("/api/engine/shoot")
 def shoot_engine_attack(request: EngineShootRequest):
-    is_melee = str(request.weapon.get("range", "")).casefold() == "melee"
+    weapons = list(request.weapons) or ([request.weapon] if request.weapon is not None else [])
+    if not weapons:
+        raise HTTPException(status_code=422, detail="Choose a weapon to attack with.")
+    melee_weapons = [weapon for weapon in weapons if not is_ranged_weapon(weapon)]
+    is_melee = bool(melee_weapons)
+    if is_melee and len(weapons) > 1:
+        raise HTTPException(status_code=422, detail="A melee attack uses one weapon at a time.")
+    if not is_melee and request.attacker_has_shot:
+        raise HTTPException(
+            status_code=409,
+            detail="This unit has already shot this turn.",
+        )
     if (
         not is_melee
         and request.attacker_has_advanced
@@ -1862,16 +2647,24 @@ def shoot_engine_attack(request: EngineShootRequest):
         instance_id=request.attacker_id,
         name=request.attacker_name,
         team=1,
-        current_wounds=1,
-        max_wounds=1,
+        faction_id=request.attacker_faction_id,
+        active_auras=request.attacker_active_auras,
+        turn_buffs=request.attacker_turn_buffs,
+        current_wounds=request.attacker_current_wounds,
+        max_wounds=request.attacker_max_wounds,
         model_count=request.attacker_model_count,
+        base_size=request.attacker_base_size,
+        models=request.attacker_models,
+        leadership=request.attacker_leadership,
         x=request.attacker_x,
         y=request.attacker_y,
+        z=request.attacker_z,
         keywords=request.attacker_keywords,
         enhancement=request.attacker_enhancement,
         attacks_bonus=request.attacker_attacks_bonus,
+        has_shot=request.attacker_has_shot,
     )
-    print(f"Attacker Model Count: {attacker.model_count}")
+    print(f"Attacker Model Count: {get_model_count(attacker)}")
     attached_leader = (
         BoardUnit(
             instance_id=f"{request.attacker_id}-leader",
@@ -1888,9 +2681,13 @@ def shoot_engine_attack(request: EngineShootRequest):
         instance_id=request.target_id,
         name=request.target_name,
         team=2,
+        active_auras=request.target_active_auras,
+        judgement_tokens=request.target_judgement_tokens,
         current_wounds=request.target_current_wounds,
         max_wounds=request.target_max_wounds,
         model_count=request.target_model_count,
+        base_size=request.target_base_size,
+        models=request.target_models,
         toughness=request.target_toughness,
         save=request.target_save,
         invulnerable_save=request.target_invulnerable_save,
@@ -1900,8 +2697,21 @@ def shoot_engine_attack(request: EngineShootRequest):
         wounds_per_model=request.target_wounds_per_model,
         x=request.target_x,
         y=request.target_y,
+        z=request.target_z,
     )
     try:
+        # A weapon is in range when the closest models are within its range.
+        # Weapons that cannot reach the target do not fire; the rest still do.
+        distance = get_closest_model_distance(attacker, target)
+        weapons = [
+            weapon for weapon in weapons
+            if (weapon_range := get_weapon_range(weapon)) is None or distance <= weapon_range
+        ]
+        if not weapons:
+            raise HTTPException(
+                status_code=422,
+                detail="Target is out of weapon range.",
+            )
         terrain = [Terrain(**piece) for piece in request.terrain]
         if (
             not is_melee
@@ -1911,25 +2721,75 @@ def shoot_engine_attack(request: EngineShootRequest):
                 status_code=422,
                 detail="Line of Sight blocked by terrain.",
             )
-        if str(request.weapon.get("range", "")).casefold() == "melee":
-            return resolve_melee(
+        faction_id = normalize_army_rule_faction(request.attacker_faction_id)
+        if faction_id == "chaos-space-marines" and request.dark_pact_choice is None:
+            raise HTTPException(
+                status_code=409,
+                detail="Choose a Dark Pact before this unit attacks.",
+            )
+        if faction_id != "chaos-space-marines" and request.dark_pact_choice is not None:
+            raise HTTPException(status_code=422, detail="Dark Pacts are only available to Chaos Space Marines.")
+        dark_pact_result = None
+        attack_weapons = [dict(weapon) for weapon in weapons]
+        if faction_id == "chaos-space-marines":
+            pact_rolls = [random.randint(1, 6), random.randint(1, 6)]
+            pact_passed = sum(pact_rolls) >= attacker.leadership
+            pact_damage = 0
+            if pact_passed:
+                # The Pact is made once for the unit and applies to every weapon it attacks with.
+                for attack_weapon in attack_weapons:
+                    attack_weapon["keywords"] = [
+                        *attack_weapon.get("keywords", []),
+                        "Lethal Hits" if request.dark_pact_choice == "Lethal Hits" else "Sustained Hits 1",
+                    ]
+            else:
+                pact_damage = calculate_mortal_wounds(
+                    attacker,
+                    random.randint(1, 3),
+                )["damage"]
+            dark_pact_result = {
+                "choice": request.dark_pact_choice,
+                "leadership": attacker.leadership,
+                "rolls": pact_rolls,
+                "passed": pact_passed,
+                "mortal_damage": pact_damage,
+                "attacker_current_wounds": attacker.current_wounds,
+            }
+        if is_melee:
+            melee_result = resolve_melee(
                 attacker,
                 target,
-                request.weapon,
+                attack_weapons[0],
                 attached_leader,
                 detachment_id=request.attacker_detachment_id,
                 has_attached_character=request.attacker_has_attached_character,
                 waaagh_active=request.waaagh_active,
+                kata_stance=request.kata_stance,
+                doctrina_imperative=request.doctrina_imperative,
             )
-        return calculate_shooting(
+            melee_result["weapon_name"] = str(attack_weapons[0].get("name", "Weapon"))
+            result = combine_weapon_results([melee_result])
+            result["dark_pact"] = dark_pact_result
+            result["attacker_current_wounds"] = attacker.current_wounds
+            return result
+        result = calculate_shooting_volley(
             attacker,
             target,
-            request.weapon,
+            attack_weapons,
+            distance=distance,
             attached_leader=attached_leader,
             detachment_id=request.attacker_detachment_id,
             has_attached_character=request.attacker_has_attached_character,
             waaagh_active=request.waaagh_active,
+            terrain_list=terrain,
+            kata_stance=request.kata_stance,
+            doctrina_imperative=request.doctrina_imperative,
         )
+        attacker.has_shot = True
+        result["has_shot"] = attacker.has_shot
+        result["dark_pact"] = dark_pact_result
+        result["attacker_current_wounds"] = attacker.current_wounds
+        return result
     except TypeError as error:
         raise HTTPException(
             status_code=422,
@@ -1939,16 +2799,7 @@ def shoot_engine_attack(request: EngineShootRequest):
         raise HTTPException(status_code=422, detail=str(error)) from error
 
 
-@app.post("/api/engine/combat-reroll")
-def reroll_engine_combat_dice(request: EngineCombatRerollRequest):
-    cp_field = f"player_{request.rerolling_player}_cp"
-    command_points = getattr(request, cp_field)
-    if command_points < 1:
-        raise HTTPException(
-            status_code=409,
-            detail="The player using Command Re-roll has no CP.",
-        )
-
+def validate_combat_dice(request: EngineCombatRerollRequest) -> None:
     combat_dice = (
         (request.hit_rolls, request.hit_results),
         (request.wound_rolls, request.wound_results),
@@ -1958,16 +2809,6 @@ def reroll_engine_combat_dice(request: EngineCombatRerollRequest):
         raise HTTPException(
             status_code=422,
             detail="Combat roll and result counts must match.",
-        )
-    stage_results = {
-        "hit": request.hit_results,
-        "wound": request.wound_results,
-        "save": request.save_results,
-    }[request.stage]
-    if all(stage_results):
-        raise HTTPException(
-            status_code=422,
-            detail=f"There are no failed {request.stage} rolls to re-roll.",
         )
     if request.damage_rolls and len(request.damage_rolls) != len(request.save_results):
         raise HTTPException(
@@ -1980,6 +2821,84 @@ def reroll_engine_combat_dice(request: EngineCombatRerollRequest):
             detail="Damage values must correspond to the save rolls.",
         )
 
+
+def reroll_failures(rolls: list[int], results: list[bool], target: int) -> tuple[list[int], list[bool]]:
+    updated_rolls = [
+        random.randint(1, 6) if not succeeded else roll
+        for roll, succeeded in zip(rolls, results)
+    ]
+    return updated_rolls, [roll >= target for roll in updated_rolls]
+
+
+def reroll_engine_combat_dice(request: EngineCombatRerollRequest):
+    cp_field = f"player_{request.rerolling_player}_cp"
+    command_points = getattr(request, cp_field)
+    if command_points < 1:
+        raise HTTPException(
+            status_code=409,
+            detail="The player using Command Re-roll has no CP.",
+        )
+    validate_combat_dice(request)
+    stage_results = {
+        "hit": request.hit_results,
+        "wound": request.wound_results,
+        "save": request.save_results,
+    }[request.stage]
+    if all(stage_results):
+        raise HTTPException(
+            status_code=422,
+            detail=f"There are no failed {request.stage} rolls to re-roll.",
+        )
+
+    result = recalculate_combat(request, reroll_failures)
+    result["player_1_cp"] = request.player_1_cp - (
+        1 if request.rerolling_player == 1 else 0
+    )
+    result["player_2_cp"] = request.player_2_cp - (
+        1 if request.rerolling_player == 2 else 0
+    )
+    return result
+
+
+def substitute_engine_miracle_combat_roll(request: EngineMiracleCombatRequest):
+    combat = request.combat
+    validate_combat_dice(combat)
+    stage_rolls = {
+        "hit": combat.hit_rolls,
+        "wound": combat.wound_rolls,
+        "save": combat.save_rolls,
+    }[combat.stage]
+    if request.roll_index >= len(stage_rolls):
+        raise HTTPException(status_code=422, detail=f"There is no {combat.stage} roll at that position.")
+
+    game_state = build_engine_game_state(request.game_state.model_dump())
+    try:
+        value = spend_miracle_die(
+            game_state,
+            combat.rerolling_player,
+            request.die_index,
+            request.unit_id,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+    def substitute_die(rolls: list[int], results: list[bool], target: int) -> tuple[list[int], list[bool]]:
+        updated_rolls = list(rolls)
+        updated_rolls[request.roll_index] = value
+        return updated_rolls, [roll >= target for roll in updated_rolls]
+
+    return {
+        "game_state": asdict(game_state),
+        "combat_result": recalculate_combat(combat, substitute_die),
+        "value": value,
+    }
+
+
+def recalculate_combat(
+    request: EngineCombatRerollRequest,
+    update_stage_dice: Callable[[list[int], list[bool], int], tuple[list[int], list[bool]]],
+) -> dict[str, Any]:
+    """Change one stage's dice, then re-resolve everything after that stage."""
     hit_rolls = list(request.hit_rolls)
     hit_results = list(request.hit_results)
     wound_rolls = list(request.wound_rolls)
@@ -2006,15 +2925,8 @@ def reroll_engine_combat_dice(request: EngineCombatRerollRequest):
         for roll, succeeded in zip(hit_rolls, hit_results)
     ) * sustained_hits
 
-    def reroll_failures(rolls: list[int], results: list[bool], target: int) -> tuple[list[int], list[bool]]:
-        updated_rolls = [
-            random.randint(1, 6) if not succeeded else roll
-            for roll, succeeded in zip(rolls, results)
-        ]
-        return updated_rolls, [roll >= target for roll in updated_rolls]
-
     if request.stage == "hit":
-        hit_rolls, hit_results = reroll_failures(
+        hit_rolls, hit_results = update_stage_dice(
             hit_rolls, hit_results, request.hit_target
         )
         critical_hits = sum(
@@ -2048,7 +2960,7 @@ def reroll_engine_combat_dice(request: EngineCombatRerollRequest):
             roll >= request.save_target for roll in save_rolls
         ]
     elif request.stage == "wound":
-        wound_rolls, wound_results = reroll_failures(
+        wound_rolls, wound_results = update_stage_dice(
             wound_rolls, wound_results, request.wound_target
         )
         devastating_wound_count = (
@@ -2069,7 +2981,7 @@ def reroll_engine_combat_dice(request: EngineCombatRerollRequest):
             if devastating_wounds
             else 0
         )
-        save_rolls, save_results = reroll_failures(
+        save_rolls, save_results = update_stage_dice(
             save_rolls, save_results, request.save_target
         )
 
@@ -2134,8 +3046,9 @@ def reroll_engine_combat_dice(request: EngineCombatRerollRequest):
         wounds_per_model=request.target_wounds_per_model,
         feel_no_pain=request.target_feel_no_pain,
     )
-    damage_target.model_count = math.ceil(
-        damage_target.current_wounds / max(1, damage_target.wounds_per_model)
+    set_model_count(
+        damage_target,
+        math.ceil(damage_target.current_wounds / max(1, damage_target.wounds_per_model)),
     )
     (
         normal_damage,
@@ -2186,16 +3099,119 @@ def reroll_engine_combat_dice(request: EngineCombatRerollRequest):
             f"({damage} damage) to {request.target_name}."
         ),
     }
-    result["player_1_cp"] = request.player_1_cp - (
-        1 if request.rerolling_player == 1 else 0
-    )
-    result["player_2_cp"] = request.player_2_cp - (
-        1 if request.rerolling_player == 2 else 0
-    )
     return result
 
 
-@app.post("/api/engine/charge")
+def spend_engine_miracle_die(request: EngineSpendMiracleDieRequest):
+    if request.phase != "Charge":
+        raise HTTPException(status_code=409, detail="Miracle Dice are reserved here for Charge rolls only.")
+    game_state = build_engine_game_state(request.model_dump(exclude={"die_index", "unit_id"}))
+    if game_state.fate_die_value is not None:
+        raise HTTPException(status_code=409, detail="A die is already reserved for a charge roll.")
+    try:
+        value = spend_miracle_die(game_state, request.active_player, request.die_index, request.unit_id)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    game_state.fate_die_value = value
+    game_state.fate_die_roll_type = "charge"
+    game_state.miracle_die_unit_id = request.unit_id
+    return {"game_state": asdict(game_state), "value": value}
+
+
+def spend_engine_pain_tokens(request: EngineSpendPainTokensRequest):
+    game_state = build_engine_game_state(request.model_dump(exclude={"unit_id", "buff"}))
+    try:
+        spent = spend_pain_tokens(game_state, request.active_player, request.unit_id, request.buff)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    return {"game_state": asdict(game_state), "spent": spent, "buff": request.buff}
+
+
+def issue_engine_order(request: EngineIssueOrderRequest):
+    if request.phase != "Command":
+        raise HTTPException(status_code=409, detail="Orders can only be issued in the Command phase.")
+    game_state = build_engine_game_state(
+        request.model_dump(exclude={"officer_id", "target_id", "order"})
+    )
+    try:
+        issue_order(
+            game_state,
+            request.active_player,
+            request.officer_id,
+            request.target_id,
+            request.order,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    return asdict(game_state)
+
+
+def spend_engine_fate_die(request: EngineSpendFateDieRequest):
+    game_state = build_engine_game_state(request.model_dump(exclude={"die_index", "roll_type"}))
+    if game_state.fate_dice_player != request.active_player:
+        raise HTTPException(status_code=409, detail="The active player has no Fate Dice pool.")
+    if game_state.fate_die_value is not None:
+        raise HTTPException(status_code=409, detail="A Fate Die is already reserved for a roll.")
+    if request.die_index >= len(game_state.fate_dice_pool):
+        raise HTTPException(status_code=422, detail="Fate Die index is outside the available pool.")
+    value = game_state.fate_dice_pool.pop(request.die_index)
+    game_state.fate_die_value = value
+    game_state.fate_die_roll_type = request.roll_type
+    return {
+        "game_state": asdict(game_state),
+        "value": value,
+        "roll_type": request.roll_type,
+    }
+
+
+def spend_engine_blood_tithe(request: EngineSpendBloodTitheRequest):
+    game_state = build_engine_game_state(request.model_dump(exclude={"buff"}))
+    if game_state.blood_tithe_player != request.active_player:
+        raise HTTPException(status_code=409, detail="The active player has no Blood Tithe pool.")
+    cost = 1 if request.buff == "feel-no-pain" else 2
+    if game_state.blood_tithe_points < cost:
+        raise HTTPException(status_code=409, detail="Not enough Blood Tithe points for that buff.")
+    game_state.blood_tithe_points -= cost
+    if request.buff == "feel-no-pain":
+        for unit in game_state.player_1_units if request.active_player == 1 else game_state.player_2_units:
+            if unit.current_wounds > 0 and (unit.feel_no_pain is None or unit.feel_no_pain > 6):
+                unit.feel_no_pain = 6
+    else:
+        game_state.blood_tithe_charge_bonus += 1
+    return {"game_state": asdict(game_state), "spent": cost, "buff": request.buff}
+
+
+def register_engine_unit_destruction(request: EngineUnitDestroyedRequest):
+    game_state = build_engine_game_state(
+        request.model_dump(exclude={"destroyed_unit_id", "destroyer_id"})
+    )
+    unit = next(
+        (candidate for candidate in [*game_state.player_1_units, *game_state.player_2_units]
+         if candidate.instance_id == request.destroyed_unit_id),
+        None,
+    )
+    if (
+        unit is None
+        or unit.team == request.active_player
+        or unit.current_wounds <= 0
+        or unit.instance_id in game_state.blood_tithe_registered_destructions
+    ):
+        raise HTTPException(status_code=422, detail="Destruction event must identify a living enemy unit.")
+    points = register_unit_destruction(
+        game_state,
+        request.active_player,
+        unit.faction_id,
+        unit.instance_id,
+        destroyer_id=request.destroyer_id,
+    )
+    completed = score_secondary_missions(game_state, request.active_player, unit)
+    return {
+        "game_state": asdict(game_state),
+        "blood_tithe_points": points,
+        "secondary_objectives_completed": completed,
+    }
+
+
 def resolve_engine_charge(request: EngineChargeRequest):
     if request.phase != "Charge":
         raise HTTPException(
@@ -2203,7 +3219,7 @@ def resolve_engine_charge(request: EngineChargeRequest):
             detail="Charges can only be resolved during the Charge phase.",
         )
     game_state = build_engine_game_state(request.model_dump(
-        exclude={"attacker_id", "attacker_name", "target_id", "target_name", "distance", "overwatch_decision"}
+        exclude={"attacker_id", "attacker_name", "target_id", "target_name", "distance", "fate_die", "charge_rolls", "overwatch_decision"}
     ))
     units = [*game_state.player_1_units, *game_state.player_2_units]
     attacker = next(
@@ -2216,6 +3232,20 @@ def resolve_engine_charge(request: EngineChargeRequest):
     )
     if attacker is None or target is None:
         raise HTTPException(status_code=404, detail="Charging or target unit was not found.")
+    if request.fate_die is not None and (
+        request.active_player not in (game_state.fate_dice_player, game_state.miracle_dice_player)
+        or (
+            game_state.miracle_dice_player == request.active_player
+            and game_state.miracle_die_unit_id != request.attacker_id
+        )
+        or game_state.fate_die_value != request.fate_die
+        or game_state.fate_die_roll_type != "charge"
+    ):
+        raise HTTPException(status_code=409, detail="That Fate Die is not available for a charge roll.")
+    # Measured between the closest models; the 2D6 charge roll must reach this distance.
+    actual_distance = get_closest_model_distance(attacker, target)
+    if actual_distance > 12:
+        raise HTTPException(status_code=422, detail="Charge target is more than 12 inches away.")
     if attacker.team != request.active_player or target.team == attacker.team:
         raise HTTPException(status_code=422, detail="Invalid charging unit or target.")
     if attacker.cannot_charge_this_turn:
@@ -2239,13 +3269,13 @@ def resolve_engine_charge(request: EngineChargeRequest):
     defender_cp = (
         game_state.player_1_cp if target.team == 1 else game_state.player_2_cp
     )
-    overwatch_weapon = next(
-        (
-            weapon for weapon in target.weapons
-            if str(weapon.get("range", "")).casefold() != "melee"
-        ),
-        None,
-    )
+    # Overwatch fires every ranged weapon that can reach the charging unit.
+    overwatch_distance = get_closest_model_distance(target, attacker)
+    overwatch_weapons = [
+        weapon for weapon in select_shooting_weapons(target, target.weapons)
+        if (weapon_range := get_weapon_range(weapon)) is None or overwatch_distance <= weapon_range
+    ]
+    overwatch_weapon = overwatch_weapons[0] if overwatch_weapons else None
     if (
         request.overwatch_decision == "pending"
         and defender_cp >= 1
@@ -2264,46 +3294,93 @@ def resolve_engine_charge(request: EngineChargeRequest):
         else:
             game_state.player_2_cp -= 1
         try:
-            overwatch_result = calculate_shooting(
+            overwatch_result = calculate_shooting_volley(
                 target,
                 attacker,
-                overwatch_weapon,
+                overwatch_weapons,
+                distance=overwatch_distance,
                 overwatch=True,
                 waaagh_active=game_state.waaagh_active,
+                terrain_list=game_state.terrain,
             )
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
+        # The volley works on a copy, so all of its damage is still to be applied.
         attacker.current_wounds = max(
             0,
             attacker.current_wounds - int(overwatch_result["damage"]),
         )
-        attacker.model_count = min(
-            attacker.model_count,
+        set_model_count(
+            attacker,
+            min(
+            get_model_count(attacker),
             math.ceil(attacker.current_wounds / max(1, attacker.wounds_per_model)),
+            ),
         )
+        if attacker.current_wounds <= 0:
+            register_unit_destruction(
+                game_state,
+                target.team,
+                attacker.faction_id,
+                attacker.instance_id,
+                destroyer_id=target.instance_id,
+            )
+            secondary_objectives_completed = score_secondary_missions(
+                game_state,
+                target.team,
+                attacker,
+            )
+        else:
+            secondary_objectives_completed = []
         return {
             "overwatch_prompt": False,
             "overwatch_result": overwatch_result,
             "charge_result": None,
             "game_state": asdict(game_state),
+            "secondary_objectives_completed": secondary_objectives_completed,
         }
 
-    if attacker.current_wounds <= 0:
+    if attacker.current_wounds <= 0 or attacker.is_in_reserves:
         charge_result = {"success": False, "rolls": [], "total": 0}
     else:
         try:
-            charge_result = resolve_charge(attacker, target, request.distance)
+            charge_result = resolve_charge(
+                attacker,
+                target,
+                actual_distance,
+                fate_die=request.fate_die,
+                dice_rolls=request.charge_rolls or None,
+                charge_bonus=(
+                    game_state.blood_tithe_charge_bonus
+                    if game_state.blood_tithe_player == request.active_player
+                    else 0
+                ) + (1 if EMPOWER_ADVANCE_CHARGE_BUFF in attacker.turn_buffs else 0),
+            )
+            if (
+                game_state.blood_tithe_player == request.active_player
+                and game_state.blood_tithe_charge_bonus
+            ):
+                game_state.blood_tithe_charge_bonus = 0
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
         if charge_result["success"]:
             dx = attacker.x - target.x
             dy = attacker.y - target.y
             separation = math.hypot(dx, dy) or 1
-            attacker.x = target.x + dx / separation
-            attacker.y = target.y + dy / separation
+            destination_x = target.x + dx / separation * 2
+            destination_y = target.y + dy / separation * 2
+            translate_unit_models(
+                attacker,
+                destination_x - attacker.x,
+                destination_y - attacker.y,
+            )
             attacker.has_charged = True
             attacker.is_in_melee = True
             target.is_in_melee = True
+    if request.fate_die is not None:
+        game_state.fate_die_value = None
+        game_state.fate_die_roll_type = None
+        game_state.miracle_die_unit_id = None
 
     return {
         "overwatch_prompt": False,
@@ -2324,7 +3401,6 @@ def resolve_engine_charge(request: EngineChargeRequest):
     }
 
 
-@app.post("/api/engine/heroic-intervention")
 def resolve_engine_heroic_intervention(
     request: EngineHeroicInterventionRequest,
 ):
@@ -2381,7 +3457,6 @@ def resolve_engine_heroic_intervention(
     return asdict(game_state)
 
 
-@app.post("/api/engine/grenade")
 def resolve_engine_grenade(request: EngineGrenadeRequest):
     if request.phase != "Shooting":
         raise HTTPException(
@@ -2402,6 +3477,11 @@ def resolve_engine_grenade(request: EngineGrenadeRequest):
     )
     if attacker is None or target is None:
         raise HTTPException(status_code=404, detail="A Grenade unit was not found.")
+    if attacker.is_battle_shocked:
+        raise HTTPException(
+            status_code=409,
+            detail="Battle-shocked units cannot use Stratagems.",
+        )
     if (
         attacker.team != request.active_player
         or target.team == attacker.team
@@ -2424,6 +3504,8 @@ def resolve_engine_grenade(request: EngineGrenadeRequest):
         grenade_result = resolve_grenade_stratagem(attacker, target)
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
+    if target.current_wounds <= 0:
+        resolve_destruction_triggers(game_state, target, attacker.instance_id)
     return {
         "game_state": asdict(game_state),
         "grenade_result": grenade_result,
@@ -2432,7 +3514,1380 @@ def resolve_engine_grenade(request: EngineGrenadeRequest):
 
 @app.post("/api/advise")
 def get_advice(roster_data: RosterData):
-    entries = [RosterEntry(instance_id=e.instance_id, datasheet_id=e.datasheet_id, size=e.size, is_warlord=e.is_warlord, enhancement=e.enhancement, attached_to=e.attached_to) for e in roster_data.entries]
-    roster = Roster(faction_id=roster_data.faction_id, detachment_id=roster_data.detachment_id, points_limit=roster_data.points_limit, entries=entries)
+    roster = roster_from_data(roster_data)
     suggestions = get_suggestions(roster, "gunline", ds)
     return {"suggestions": [s.__dict__ for s in suggestions]}
+
+
+# ---------------------------------------------------------------------------
+# Server-authoritative game sessions
+#
+# The client sends {"game_id": ..., "action_data": {...}} and never game state.
+# Each route loads the stored state, checks the action against it, applies it
+# with the rules functions above, stores the result and returns it.
+# ---------------------------------------------------------------------------
+
+ACTIVE_GAMES = GameStore()
+
+# These are the GameState fields that survive between requests. Anything else
+# in a rules result (aura_log, cult_ambush_log) only describes that one action.
+STATE_FIELDS = frozenset(EngineEndTurnRequest.model_fields)
+
+# A roster may only choose units and options. Stats such as invulnerable_save or
+# feel_no_pain come from the datasheets and enhancements on the server.
+ROSTER_FIELDS = frozenset({
+    "faction_id",
+    "subfaction",
+    "detachment_id",
+    "detachments",
+    "points_limit",
+    "force_disposition",
+    "entries",
+})
+ROSTER_ENTRY_FIELDS = frozenset({
+    "instance_id",
+    "datasheet_id",
+    "size",
+    "points",
+    "is_warlord",
+    "wargear",
+    "enhancement",
+    "attached_to",
+    "assigned_detachment",
+})
+
+MELEE_RANGE_INCHES = 2.0
+EMBARK_RANGE_INCHES = 3.0
+BODYGUARD_SCREEN_INCHES = 3.0
+BOARD_MAX_X = 82
+BOARD_MAX_Y = 58
+
+
+class EngineActionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    game_id: str = Field(min_length=1, max_length=64)
+    action_data: dict[str, Any] = Field(default_factory=dict)
+
+
+class EngineActionData(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class EmptyActionData(EngineActionData):
+    pass
+
+
+class UnitActionData(EngineActionData):
+    unit_id: str
+
+
+class EmbarkActionData(EngineActionData):
+    transport_id: str
+    passenger_id: str
+
+
+class DisembarkActionData(EmbarkActionData):
+    x: float
+    y: float
+
+
+class DeploymentOrderActionData(EngineActionData):
+    winner_role: Literal["attacker", "defender"]
+
+
+class ShootActionData(EngineActionData):
+    attacker_id: str
+    target_id: str
+    # Only melee attacks pick a weapon. A ranged attack fires every ranged weapon.
+    weapon_index: int | None = Field(default=None, ge=0)
+    dark_pact_choice: Literal["Lethal Hits", "Sustained Hits"] | None = None
+
+
+class CombatStageActionData(EngineActionData):
+    stage: Literal["hit", "wound", "save"]
+
+
+class MiracleCombatActionData(CombatStageActionData):
+    die_index: int = Field(ge=0)
+    roll_index: int = Field(ge=0)
+
+
+class ChargeActionData(EngineActionData):
+    attacker_id: str
+    target_id: str
+    overwatch_decision: Literal["pending", "yes", "no"] = "pending"
+    use_reserved_die: bool = False
+
+
+class DeclareChargeActionData(EngineActionData):
+    attacker_id: str
+
+
+def parse_model(model: type[BaseModel], data: dict[str, Any]) -> Any:
+    try:
+        return model(**data)
+    except ValidationError as error:
+        raise HTTPException(
+            status_code=422,
+            detail=error.errors(include_url=False, include_context=False, include_input=False),
+        ) from error
+
+
+def get_session(game_id: str) -> GameSession:
+    try:
+        return ACTIVE_GAMES.get(game_id)
+    except GameNotFound as error:
+        raise HTTPException(status_code=404, detail="Game not found. Start a new game.") from error
+
+
+def store_state(session: GameSession, state: dict[str, Any]) -> None:
+    session.state = copy.deepcopy({key: value for key, value in state.items() if key in STATE_FIELDS})
+
+
+def respond(
+    session: GameSession,
+    state: dict[str, Any] | None = None,
+    extras: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "game_id": session.game_id,
+        "game_state": copy.deepcopy(state) if state is not None else session.state_copy(),
+    }
+    if extras:
+        body.update(extras)
+    return body
+
+
+def hydrate_state(session: GameSession) -> GameState:
+    request = parse_model(EngineEndTurnRequest, session.state_copy())
+    return build_engine_game_state(request.model_dump())
+
+
+def split_rules_result(result: Any) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    if not isinstance(result, dict):
+        return None, {}
+    if "player_1_units" in result:
+        return (
+            {key: value for key, value in result.items() if key in STATE_FIELDS},
+            {key: value for key, value in result.items() if key not in STATE_FIELDS},
+        )
+    if isinstance(result.get("game_state"), dict):
+        return result["game_state"], {key: value for key, value in result.items() if key != "game_state"}
+    return None, dict(result)
+
+
+def state_action_fields(model: type[BaseModel]) -> tuple[set[str], set[str]]:
+    """Return the fields a client may send for this rules model, and the state
+    fields the model reuses under the same name with a different meaning."""
+    shadowed = {
+        name
+        for name in STATE_FIELDS
+        if name in model.model_fields
+        and model.model_fields[name].annotation != EngineEndTurnRequest.model_fields[name].annotation
+    }
+    return (set(model.model_fields) - STATE_FIELDS) | shadowed, shadowed
+
+
+def run_state_action(
+    session: GameSession,
+    model: type[BaseModel],
+    handler: Callable[[Any], Any],
+    action_data: dict[str, Any],
+    server_values: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    """Run a rules function on the stored state plus the client's action fields."""
+    server_values = server_values or {}
+    allowed, shadowed = state_action_fields(model)
+    unexpected = sorted(set(action_data) - (allowed - set(server_values)))
+    if unexpected:
+        raise HTTPException(
+            status_code=422,
+            detail=f"These fields cannot be sent with this action: {', '.join(unexpected)}.",
+        )
+    previous = session.state_copy()
+    request = parse_model(model, {**previous, **action_data, **server_values})
+    state, extras = split_rules_result(handler(request))
+    if state is not None:
+        for name in shadowed:
+            state[name] = previous[name]
+        store_state(session, state)
+    return state, extras
+
+
+def begin_action(session: GameSession, commit_combat: bool = True) -> None:
+    if session.state.get("winner"):
+        raise HTTPException(status_code=409, detail="The game is over.")
+    if commit_combat:
+        # An attack that was rolled but never confirmed still happened.
+        commit_pending_combat(session)
+
+
+def all_units(state: dict[str, Any]) -> list[dict[str, Any]]:
+    return [*state["player_1_units"], *state["player_2_units"]]
+
+
+def find_unit(state: dict[str, Any], unit_id: str) -> dict[str, Any]:
+    unit = next((unit for unit in all_units(state) if unit.get("instance_id") == unit_id), None)
+    if unit is None:
+        raise HTTPException(status_code=404, detail="Unit not found.")
+    return unit
+
+
+def unit_distance(first: dict[str, Any], second: dict[str, Any]) -> float:
+    return math.hypot(first.get("x", 0) - second.get("x", 0), first.get("y", 0) - second.get("y", 0))
+
+
+def is_on_battlefield(unit: dict[str, Any]) -> bool:
+    return (
+        unit.get("is_deployed", False)
+        and not unit.get("is_embarked", False)
+        and not unit.get("is_in_reserves", False)
+        and unit.get("current_wounds", 0) > 0
+    )
+
+
+def has_keyword(unit: dict[str, Any], keyword: str) -> bool:
+    return any(str(item).casefold() == keyword.casefold() for item in unit.get("keywords", []))
+
+
+def require_phase(state: dict[str, Any], phase: str, detail: str) -> None:
+    if state.get("phase") != phase:
+        raise HTTPException(status_code=409, detail=detail)
+
+
+def require_active_unit(state: dict[str, Any], unit_id: str) -> dict[str, Any]:
+    unit = find_unit(state, unit_id)
+    if unit.get("team") != state.get("active_player"):
+        raise HTTPException(status_code=422, detail="Unit does not belong to the active player.")
+    return unit
+
+
+def sanitize_roster(roster: dict[str, Any]) -> dict[str, Any]:
+    cleaned = {key: value for key, value in roster.items() if key in ROSTER_FIELDS}
+    entries = roster.get("entries", [])
+    if isinstance(entries, list):
+        cleaned["entries"] = [
+            {key: value for key, value in entry.items() if key in ROSTER_ENTRY_FIELDS}
+            if isinstance(entry, dict)
+            else entry
+            for entry in entries
+        ]
+    return cleaned
+
+
+# --- Combat bookkeeping ------------------------------------------------------
+
+def commit_pending_combat(session: GameSession) -> dict[str, Any] | None:
+    """Apply the damage of the attack in progress to the stored state."""
+    pending = session.pending_combat
+    if pending is None:
+        return None
+    session.pending_combat = None
+    game_state = hydrate_state(session)
+    team_units = game_state.player_1_units if pending.target_team == 1 else game_state.player_2_units
+    target = next((unit for unit in team_units if unit.instance_id == pending.target_id), None)
+    if target is None or target.current_wounds <= 0:
+        return {
+            "damage_applied": 0,
+            "target_id": pending.target_id,
+            "target_destroyed": False,
+            "secondary_objectives_completed": [],
+        }
+
+    damage = max(0, min(target.current_wounds, int(pending.result.get("damage", 0) or 0)))
+    remaining = target.current_wounds - damage
+    destroyed = False
+    secondary_objectives_completed: list[dict[str, Any]] = []
+    if remaining <= 0:
+        register_unit_destruction(
+            game_state,
+            pending.attacker_team,
+            target.faction_id,
+            target.instance_id,
+            destroyer_id=pending.attacker_id,
+        )
+        # Cult Ambush can send the unit to Reserves instead of destroying it.
+        if not target.is_in_reserves:
+            team_units.remove(target)
+            game_state.fight_available_unit_ids = [
+                unit_id for unit_id in game_state.fight_available_unit_ids if unit_id != target.instance_id
+            ]
+            destroyed = True
+            secondary_objectives_completed = score_secondary_missions(
+                game_state,
+                pending.attacker_team,
+                target,
+            )
+    else:
+        target.current_wounds = remaining
+        set_model_count(
+            target,
+            math.ceil(remaining / max(1, target.wounds_per_model)),
+        )
+
+    new_state = asdict(game_state)
+    store_state(session, new_state)
+    return {
+        "damage_applied": damage,
+        "target_id": pending.target_id,
+        "target_destroyed": destroyed,
+        "game_state": new_state,
+        "secondary_objectives_completed": secondary_objectives_completed,
+    }
+
+
+def score_secondary_missions(
+    game_state: GameState,
+    player_id: int,
+    destroyed_unit: BoardUnit,
+) -> list[dict[str, Any]]:
+    hand = getattr(game_state, f"player_{player_id}_secondary_hand")
+    keywords = {keyword.casefold() for keyword in destroyed_unit.keywords}
+    matching_conditions = {
+        "destroy_character": "character" in keywords,
+        "destroy_vehicle_or_monster": bool({"vehicle", "monster"} & keywords),
+        "destroy_infantry": "infantry" in keywords,
+    }
+    completed: list[dict[str, Any]] = []
+    for card in hand.copy():
+        if not matching_conditions.get(str(card.get("condition_type", "")), False):
+            continue
+        hand.remove(card)
+        game_state.secondary_discard_pile.append(card)
+        points = max(0, int(card.get("vp_value", 0)))
+        vp_key = f"player_{player_id}_vp"
+        awarded = min(points, max(0, 100 - int(getattr(game_state, vp_key))))
+        setattr(game_state, vp_key, getattr(game_state, vp_key) + awarded)
+        completed.append({
+            "id": card.get("id"),
+            "name": card.get("name", "Secondary Objective"),
+            "vp_awarded": awarded,
+            "message": f"Secondary Objective Completed: {card.get('name', 'Secondary Objective')} (+{awarded} VP)",
+        })
+    game_state.secondary_hand = getattr(
+        game_state,
+        f"player_{game_state.active_player}_secondary_hand",
+    ).copy()
+    return completed
+
+
+def pending_weapon_results(pending: PendingCombat) -> list[dict[str, Any]]:
+    """The attack's per-weapon results; an attack made with one weapon is a list of one."""
+    return copy.deepcopy(pending.result.get("weapon_results") or [pending.result])
+
+
+def store_weapon_results(pending: PendingCombat, weapon_results: list[dict[str, Any]]) -> None:
+    pending.result = {**pending.result, **combine_weapon_results(weapon_results)}
+
+
+def update_weapon_dice(
+    session: GameSession,
+    pending: PendingCombat,
+    stage: str,
+    should_update: Callable[[int, dict[str, Any]], bool],
+    recalculate: Callable[[int, EngineCombatRerollRequest], dict[str, Any]],
+) -> None:
+    """Change one stage's dice weapon by weapon, in the order the weapons fired.
+
+    Each recalculated weapon sees the target as the weapons before it left it.
+    """
+    remaining = int(find_unit(session.state, pending.target_id).get("current_wounds", 0))
+    updated: list[dict[str, Any]] = []
+    for index, weapon_result in enumerate(pending_weapon_results(pending)):
+        if should_update(index, weapon_result):
+            request = build_combat_dice_request(session, pending, stage, weapon_result, remaining)
+            weapon_result = {**weapon_result, **recalculate(index, request)}
+        remaining = max(0, remaining - int(weapon_result.get("damage", 0) or 0))
+        weapon_result["target_current_wounds"] = remaining
+        updated.append(weapon_result)
+    store_weapon_results(pending, updated)
+
+
+def build_combat_dice_request(
+    session: GameSession,
+    pending: PendingCombat,
+    stage: str,
+    result: dict[str, Any] | None = None,
+    target_current_wounds: int | None = None,
+) -> EngineCombatRerollRequest:
+    result = pending.result if result is None else result
+    target = find_unit(session.state, pending.target_id)
+    attacker = find_unit(session.state, pending.attacker_id)
+    current_wounds = target.get("current_wounds", 1) if target_current_wounds is None else target_current_wounds
+    wounds_per_model = max(1, int(target.get("wounds_per_model", 1) or 1))
+    return parse_model(EngineCombatRerollRequest, {
+        "stage": stage,
+        "rerolling_player": pending.target_team if stage == "save" else pending.attacker_team,
+        "player_1_cp": session.state.get("player_1_cp", 0),
+        "player_2_cp": session.state.get("player_2_cp", 0),
+        "attack_rolls": result.get("attack_rolls", []),
+        "hit_rolls": result.get("hit_rolls", []),
+        "hit_results": result.get("hit_results", []),
+        "hit_target": result.get("hit_target"),
+        "wound_rolls": result.get("wound_rolls", []),
+        "wound_results": result.get("wound_results", []),
+        "wound_target": result.get("wound_target"),
+        "save_rolls": result.get("save_rolls", []),
+        "save_results": result.get("save_results", []),
+        "save_target": result.get("save_target"),
+        "damage_per_wound": result.get("damage_per_wound", 1),
+        "damage_characteristic": result.get("damage_characteristic"),
+        "damage_rolls": result.get("damage_rolls", []),
+        "damage_values": result.get("damage_values", []),
+        "target_current_wounds": current_wounds,
+        "target_model_count": math.ceil(max(0, current_wounds) / wounds_per_model),
+        "target_wounds_per_model": wounds_per_model,
+        "target_feel_no_pain": target.get("feel_no_pain"),
+        "lethal_wounds": result.get("lethal_wounds", 0),
+        "mortal_wounds": result.get("mortal_wounds", 0),
+        "mortal_damage": result.get("mortal_damage", 0),
+        "mortal_wound_dice": result.get("mortal_wound_dice", []),
+        "fnp_rolls": result.get("fnp_rolls", []),
+        "fnp_results": result.get("fnp_results", []),
+        "weapon_keywords": result.get("weapon_keywords", []),
+        "modifiers": result.get("modifiers", []),
+        "attacker_name": attacker.get("name", ""),
+        "target_name": target.get("name", ""),
+    })
+
+
+def require_pending_stage(session: GameSession, stage: str) -> PendingCombat:
+    pending = session.pending_combat
+    if pending is None:
+        raise HTTPException(status_code=409, detail="There is no attack in progress.")
+    if stage != pending.revealed_stage:
+        raise HTTPException(
+            status_code=409,
+            detail="Only the dice currently on the table can be changed.",
+        )
+    return pending
+
+
+def build_shoot_request(session: GameSession, action: ShootActionData) -> tuple[EngineShootRequest, bool]:
+    state = session.state
+    attacker = find_unit(state, action.attacker_id)
+    target = find_unit(state, action.target_id)
+    weapons = attacker.get("weapons", [])
+    volley: list[dict[str, Any]] = []
+    weapon: dict[str, Any] | None = None
+    if action.weapon_index is None:
+        is_melee = False
+        volley = select_shooting_weapons(BoardUnit(**attacker), copy.deepcopy(weapons))
+        if not volley:
+            raise HTTPException(status_code=422, detail="This unit has no ranged weapons.")
+    else:
+        if action.weapon_index >= len(weapons):
+            raise HTTPException(status_code=422, detail="That weapon is not carried by the attacking unit.")
+        weapon = copy.deepcopy(weapons[action.weapon_index])
+        is_melee = not is_ranged_weapon(weapon)
+        if not is_melee and state.get("phase") == "Shooting":
+            raise HTTPException(
+                status_code=422,
+                detail="A unit fires all of its ranged weapons together. Leave out weapon_index.",
+            )
+    if attacker.get("team") == target.get("team"):
+        raise HTTPException(status_code=422, detail="Attacks must target an enemy unit.")
+    if not is_on_battlefield(attacker) or not is_on_battlefield(target):
+        raise HTTPException(status_code=409, detail="Both units must be alive and on the battlefield.")
+
+    if is_melee:
+        require_phase(state, "Fight", "Melee attacks are made in the Fight phase.")
+        if (
+            action.attacker_id not in state.get("fight_available_unit_ids", [])
+            or attacker.get("team") != state.get("fight_active_player")
+        ):
+            raise HTTPException(status_code=409, detail="This unit is not eligible to fight right now.")
+        if action.attacker_id in session.melee_attackers:
+            raise HTTPException(status_code=409, detail="This unit has already made its melee attacks.")
+        if unit_distance(attacker, target) > MELEE_RANGE_INCHES + 1e-6:
+            raise HTTPException(status_code=422, detail="Target is not within Engagement Range.")
+    else:
+        require_phase(state, "Shooting", "Ranged attacks are made in the Shooting phase.")
+        if attacker.get("team") != state.get("active_player"):
+            raise HTTPException(status_code=422, detail="Only the active player's units can shoot.")
+
+    units = all_units(state)
+    leader = next(
+        (
+            unit for unit in units
+            if unit.get("is_attached_leader")
+            and unit.get("attached_to") == attacker["instance_id"]
+            and unit.get("current_wounds", 0) > 0
+        ),
+        None,
+    )
+    bodyguard_alive = (
+        target.get("is_attached_leader", False)
+        and any(
+            unit.get("instance_id") == target.get("attached_to") and unit.get("current_wounds", 0) > 0
+            for unit in units
+        )
+    ) or any(
+        unit.get("team") == target.get("team")
+        and unit.get("instance_id") != target["instance_id"]
+        and unit.get("current_wounds", 0) > 0
+        and unit.get("is_deployed", False)
+        and not has_keyword(unit, "CHARACTER")
+        and unit_distance(unit, target) <= BODYGUARD_SCREEN_INCHES
+        for unit in units
+    )
+    team = int(attacker.get("team", 1))
+    request = parse_model(EngineShootRequest, {
+        "attacker_id": attacker["instance_id"],
+        "attacker_name": attacker.get("name", ""),
+        "attacker_model_count": max(1, attacker.get("model_count", 1)),
+        "attacker_base_size": attacker.get("base_size", 1.0),
+        "attacker_z": attacker.get("z", 0.0),
+        "attacker_models": attacker.get("models", []),
+        "attacker_current_wounds": attacker.get("current_wounds", 1),
+        "attacker_max_wounds": max(1, attacker.get("max_wounds", 1)),
+        "attacker_leader_name": leader.get("name") if leader else None,
+        "attacker_leader_keywords": leader.get("keywords", []) if leader else [],
+        "attacker_has_attached_character": bool(leader and has_keyword(leader, "CHARACTER")),
+        "attacker_detachment_id": state.get(f"player_{team}_detachment_id", "none"),
+        "attacker_keywords": attacker.get("keywords", []),
+        "attacker_enhancement": attacker.get("enhancement"),
+        "attacker_attacks_bonus": attacker.get("attacks_bonus", 0),
+        "attacker_has_advanced": attacker.get("has_advanced", False),
+        "attacker_has_shot": attacker.get("has_shot", False),
+        "attacker_faction_id": session.player_factions.get(team, attacker.get("faction_id", "")),
+        "attacker_leadership": attacker.get("leadership", 7),
+        "attacker_active_auras": attacker.get("active_auras", []),
+        "attacker_turn_buffs": attacker.get("turn_buffs", []),
+        "target_active_auras": target.get("active_auras", []),
+        "target_judgement_tokens": target.get("judgement_tokens", 0),
+        "dark_pact_choice": action.dark_pact_choice,
+        "kata_stance": state.get("kata_stance"),
+        "doctrina_imperative": state.get("doctrina_imperative"),
+        "waaagh_active": state.get("waaagh_active", False),
+        "active_doctrine": state.get("active_doctrine"),
+        "target_id": target["instance_id"],
+        "target_name": target.get("name", ""),
+        "target_toughness": target.get("toughness", 4),
+        "target_save": target.get("save", 3),
+        "target_current_wounds": target.get("current_wounds", 1),
+        "target_max_wounds": max(1, target.get("max_wounds", 1)),
+        "target_model_count": target.get("model_count", 1),
+        "target_base_size": target.get("base_size", 1.0),
+        "target_z": target.get("z", 0.0),
+        "target_models": target.get("models", []),
+        "target_wounds_per_model": max(1, target.get("wounds_per_model", 1)),
+        "target_invulnerable_save": target.get("invulnerable_save"),
+        "target_feel_no_pain": target.get("feel_no_pain"),
+        "target_keywords": target.get("keywords", []),
+        "target_enhancement": target.get("enhancement"),
+        "target_is_attached_leader": target.get("is_attached_leader", False),
+        "target_has_character_keyword": has_keyword(target, "CHARACTER"),
+        "target_bodyguard_alive": bodyguard_alive,
+        "attacker_x": attacker.get("x", 0.0),
+        "attacker_y": attacker.get("y", 0.0),
+        "target_x": target.get("x", 0.0),
+        "target_y": target.get("y", 0.0),
+        "terrain": state.get("terrain", []),
+        "weapon": weapon,
+        "weapons": volley,
+    })
+    return request, is_melee
+
+
+# --- Routes ------------------------------------------------------------------
+
+@app.post("/api/engine/start-game")
+def start_engine_session(request: EngineStartGameRequest):
+    sanitized = request.model_copy(update={
+        "roster_1": sanitize_roster(request.roster_1),
+        "roster_2": sanitize_roster(request.roster_2),
+    })
+    state = start_engine_game(sanitized)
+    session = ACTIVE_GAMES.create(
+        {key: value for key, value in state.items() if key in STATE_FIELDS},
+        {
+            1: str(sanitized.roster_1.get("faction_id", "")),
+            2: str(sanitized.roster_2.get("faction_id", "")),
+        },
+    )
+    return respond(session, state)
+
+
+@app.get("/api/engine/games/{game_id}")
+def get_engine_game(game_id: str):
+    session = get_session(game_id)
+    with session.lock:
+        extras = (
+            {"combat_result": redact_combat_result(session.pending_combat)}
+            if session.pending_combat is not None
+            else {}
+        )
+        return respond(session, None, extras)
+
+
+SIMPLE_STATE_ACTIONS: dict[str, tuple[type[BaseModel], Callable[[Any], Any]]] = {
+    "deploy-unit": (EngineDeployUnitRequest, deploy_engine_unit),
+    "fight-move": (EngineFightMoveRequest, move_engine_fight_unit),
+    "fight-pile-in": (EngineFightPileInRequest, skip_engine_fight_pile_in),
+    "finish-deployment": (EngineEndTurnRequest, finish_engine_deployment),
+    "activate-army-rule": (EngineActivateArmyRuleRequest, activate_engine_army_rule),
+    "start-shooting": (EngineEndTurnRequest, start_engine_shooting),
+    "score-primary": (EngineEndTurnRequest, score_engine_primary),
+    "fight-activation": (EngineFightActivationRequest, activate_engine_fight_unit),
+    "teleport-assault": (EngineTeleportAssaultRequest, use_engine_teleport_assault),
+    "trigger-reanimation": (EngineReanimationRequest, trigger_engine_reanimation),
+    "spend-miracle-die": (EngineSpendMiracleDieRequest, spend_engine_miracle_die),
+    "spend-pain-tokens": (EngineSpendPainTokensRequest, spend_engine_pain_tokens),
+    "issue-order": (EngineIssueOrderRequest, issue_engine_order),
+    "spend-fate-die": (EngineSpendFateDieRequest, spend_engine_fate_die),
+    "spend-blood-tithe": (EngineSpendBloodTitheRequest, spend_engine_blood_tithe),
+    "grenade": (EngineGrenadeRequest, resolve_engine_grenade),
+}
+
+
+def register_simple_state_action(
+    action: str,
+    model: type[BaseModel],
+    handler: Callable[[Any], Any],
+) -> None:
+    def endpoint(request: EngineActionRequest):
+        session = get_session(request.game_id)
+        with session.lock:
+            begin_action(session)
+            state, extras = run_state_action(session, model, handler, request.action_data)
+            return respond(session, state, extras)
+
+    endpoint.__name__ = f"engine_{action.replace('-', '_')}"
+    app.post(f"/api/engine/{action}")(endpoint)
+
+
+for _action, (_model, _handler) in SIMPLE_STATE_ACTIONS.items():
+    register_simple_state_action(_action, _model, _handler)
+
+
+@app.post("/api/engine/roll-off")
+def engine_roll_off(request: EngineActionRequest):
+    session = get_session(request.game_id)
+    with session.lock:
+        begin_action(session)
+        parse_model(EmptyActionData, request.action_data)
+        state = session.state
+        require_phase(state, "Deployment", "The roll-off happens before deployment.")
+        if session.deployment_order_chosen or any(unit.get("is_deployed") for unit in all_units(state)):
+            raise HTTPException(status_code=409, detail="The deployment order has already been decided.")
+        first, second = random.randint(1, 6), random.randint(1, 6)
+        session.roll_off = {
+            "p1": first,
+            "p2": second,
+            "winner": None if first == second else (1 if first > second else 2),
+        }
+        return respond(session, None, {"roll_off": dict(session.roll_off)})
+
+
+@app.post("/api/engine/choose-deployment-order")
+def engine_choose_deployment_order(request: EngineActionRequest):
+    session = get_session(request.game_id)
+    with session.lock:
+        begin_action(session)
+        action = parse_model(DeploymentOrderActionData, request.action_data)
+        state = session.state
+        require_phase(state, "Deployment", "The deployment order is chosen before deployment.")
+        winner = (session.roll_off or {}).get("winner")
+        if winner is None:
+            raise HTTPException(status_code=409, detail="Roll off (and re-roll any tie) before choosing.")
+        if session.deployment_order_chosen or any(unit.get("is_deployed") for unit in all_units(state)):
+            raise HTTPException(status_code=409, detail="The deployment order has already been decided.")
+        attacker = winner if action.winner_role == "attacker" else 3 - winner
+        state["attacker_id"] = attacker
+        state["defender_id"] = 3 - attacker
+        state["active_player"] = attacker
+        session.deployment_order_chosen = True
+        return respond(session)
+
+
+@app.post("/api/engine/declare-advance")
+def engine_declare_advance(request: EngineActionRequest):
+    """Roll a unit's Advance on the server, once, before it moves."""
+    session = get_session(request.game_id)
+    with session.lock:
+        begin_action(session)
+        action = parse_model(UnitActionData, request.action_data)
+        state = session.state
+        require_phase(state, "Movement", "Units can only Advance during the Movement phase.")
+        unit = require_active_unit(state, action.unit_id)
+        if not is_on_battlefield(unit):
+            raise HTTPException(status_code=409, detail="Unit must be on the battlefield to Advance.")
+        if unit.get("has_moved"):
+            raise HTTPException(status_code=409, detail="This unit has already moved this turn.")
+        if action.unit_id not in session.advance_rolls:
+            has_order = ORDER_BUFFS["Move! Move! Move!"] in unit.get("turn_buffs", [])
+            # Move! Move! Move! replaces the roll with a flat bonus.
+            session.advance_rolls[action.unit_id] = None if has_order else random.randint(1, 6)
+        roll = session.advance_rolls[action.unit_id]
+        bonus = ORDER_ADVANCE_BONUS if roll is None else roll
+        empower_bonus = (
+            1 if EMPOWER_ADVANCE_CHARGE_BUFF in unit.get("turn_buffs", []) else 0
+        )
+        unit["has_advanced"] = True
+        unit["advance_movement"] = (
+            float(unit.get("movement", 6.0)) + bonus + empower_bonus
+        )
+        return respond(session, None, {
+            "unit_id": action.unit_id,
+            "advance_roll": roll,
+            "d6_result": roll,
+            "advance_bonus": bonus,
+            "movement_allowance": unit["advance_movement"],
+            "has_advanced": True,
+        })
+
+
+FRIENDLY_SPACING_INCHES = 1.5
+ENGAGEMENT_RANGE_INCHES = 2.0
+
+
+def segment_passes_within(
+    start: tuple[float, float],
+    end: tuple[float, float],
+    center: tuple[float, float],
+    radius: float,
+) -> bool:
+    segment_x, segment_y = end[0] - start[0], end[1] - start[1]
+    length_squared = segment_x ** 2 + segment_y ** 2
+    projection = 0.0 if length_squared == 0 else max(0.0, min(1.0, (
+        (center[0] - start[0]) * segment_x + (center[1] - start[1]) * segment_y
+    ) / length_squared))
+    closest = (start[0] + projection * segment_x, start[1] + projection * segment_y)
+    return math.hypot(closest[0] - center[0], closest[1] - center[1]) <= radius
+
+
+def living_model_positions(unit: dict[str, Any]) -> list[tuple[float, float]]:
+    models = unit.get("models")
+    if isinstance(models, list):
+        positions = [
+            (float(model["x"]), float(model["y"]))
+            for model in models
+            if isinstance(model, dict) and float(model.get("wounds", 0)) > 0
+            and "x" in model and "y" in model
+        ]
+        if positions:
+            return positions
+    return [(float(unit.get("x", 0)), float(unit.get("y", 0)))]
+
+
+def model_within_engagement_range_of_enemy(
+    state: dict[str, Any],
+    mover_team: int,
+    model_x: float,
+    model_y: float,
+) -> bool:
+    for other in all_units(state):
+        if other.get("team") == mover_team or not other.get("is_deployed") or other.get("current_wounds", 0) <= 0:
+            continue
+        for enemy_x, enemy_y in living_model_positions(other):
+            if math.hypot(model_x - enemy_x, model_y - enemy_y) <= ENGAGEMENT_RANGE_INCHES:
+                return True
+    return False
+
+
+def unit_ends_within_enemy_engagement_range(
+    state: dict[str, Any],
+    unit_id: str,
+    destination_x: float,
+    destination_y: float,
+) -> bool:
+    mover = find_unit(state, unit_id)
+    start_x, start_y = float(mover.get("x", 0)), float(mover.get("y", 0))
+    delta_x, delta_y = destination_x - start_x, destination_y - start_y
+    for model_x, model_y in living_model_positions(mover):
+        if model_within_engagement_range_of_enemy(
+            state,
+            int(mover.get("team", 0)),
+            model_x + delta_x,
+            model_y + delta_y,
+        ):
+            return True
+    return False
+
+
+def check_move_path(state: dict[str, Any], unit_id: str, x: float, y: float) -> None:
+    """A move may not pass through other friendly units or end in enemy Engagement Range."""
+    mover = find_unit(state, unit_id)
+    start = (float(mover.get("x", 0)), float(mover.get("y", 0)))
+    end = (float(x), float(y))
+    for other in all_units(state):
+        if other is mover or not other.get("is_deployed") or other.get("current_wounds", 0) <= 0:
+            continue
+        friendly = other.get("team") == mover.get("team")
+        center = (float(other.get("x", 0)), float(other.get("y", 0)))
+        if friendly:
+            radius = FRIENDLY_SPACING_INCHES
+            if math.hypot(start[0] - center[0], start[1] - center[1]) <= radius:
+                # Already this close: the unit may only move away.
+                moving_away = (
+                    (start[0] - center[0]) * (end[0] - start[0])
+                    + (start[1] - center[1]) * (end[1] - start[1])
+                ) >= 0
+                blocked = math.hypot(end[0] - center[0], end[1] - center[1]) <= radius or not moving_away
+            else:
+                blocked = segment_passes_within(start, end, center, radius)
+            if blocked:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Cannot move through another friendly unit.",
+                )
+
+    if unit_ends_within_enemy_engagement_range(state, unit_id, end[0], end[1]):
+        raise HTTPException(
+            status_code=422,
+            detail="Cannot end a move within Engagement Range of an enemy model.",
+        )
+
+
+@app.post("/api/engine/move-unit")
+def engine_move_unit(request: EngineActionRequest):
+    session = get_session(request.game_id)
+    with session.lock:
+        begin_action(session)
+        data = request.action_data
+        unit_id, x, y = data.get("unit_id"), data.get("x"), data.get("y")
+        if isinstance(unit_id, str) and isinstance(x, (int, float)) and isinstance(y, (int, float)):
+            check_move_path(session.state, unit_id, x, y)
+        bonus = 0.0
+        if data.get("advance_move") is True:
+            unit_id = data.get("unit_id")
+            if unit_id not in session.advance_rolls:
+                raise HTTPException(status_code=409, detail="Declare the Advance before moving.")
+            bonus = float(session.advance_rolls[unit_id] or 0)
+        state, extras = run_state_action(
+            session,
+            EngineMoveUnitRequest,
+            move_engine_unit,
+            data,
+            server_values={"movement_bonus": bonus},
+        )
+        return respond(session, state, extras)
+
+
+@app.post("/api/engine/move-model")
+def engine_move_model(request: EngineActionRequest):
+    session = get_session(request.game_id)
+    with session.lock:
+        begin_action(session)
+        action = parse_model(EngineModelMoveAction, request.action_data)
+        state = session.state
+        require_phase(state, "Movement", "Models can only move during the Movement phase.")
+        unit = require_active_unit(state, action.unit_id)
+        if not is_on_battlefield(unit):
+            raise HTTPException(status_code=409, detail="Unit must be on the battlefield.")
+        if not (0 <= action.x <= 82 and 0 <= action.y <= 58):
+            raise HTTPException(status_code=422, detail="Model must remain fully on the battlefield.")
+
+        model_data = unit.get("models", [])
+        if not isinstance(model_data, list):
+            raise HTTPException(status_code=409, detail="Unit model data is invalid.")
+        model = next(
+            (item for item in model_data if item.get("model_id") == action.model_id),
+            None,
+        )
+        if model is None:
+            raise HTTPException(status_code=404, detail="Model not found in this unit.")
+        if model.get("wounds", 0) <= 0:
+            raise HTTPException(status_code=409, detail="Destroyed models cannot move.")
+
+        origins = session.model_move_origins.get(action.unit_id)
+        if origins is None:
+            if unit.get("has_moved"):
+                raise HTTPException(status_code=409, detail="This unit has already moved this turn.")
+            origins = {
+                item["model_id"]: (
+                    float(item["x"]),
+                    float(item["y"]),
+                    float(item.get("z", 0.0)),
+                )
+                for item in model_data
+                if item.get("wounds", 0) > 0
+            }
+        origin = origins.get(action.model_id)
+        if origin is None:
+            raise HTTPException(status_code=409, detail="Model movement origin is unavailable.")
+        destination_z = float(model.get("z", 0.0)) if action.z is None else action.z
+        allowance = float(unit.get("advance_movement") or unit.get("movement", 6.0))
+        # Climbing and jumping down count in full on top of the distance moved across the
+        # board, so a 6" move can cross 3" and climb 3", but not cross 3" and climb 6".
+        horizontal = math.hypot(action.x - origin[0], action.y - origin[1])
+        vertical = abs(destination_z - origin[2])
+        if horizontal + vertical > allowance + 1e-9:
+            raise HTTPException(status_code=422, detail="Cannot move there. Out of movement range.")
+        if model_within_engagement_range_of_enemy(state, int(unit.get("team", 0)), action.x, action.y):
+            raise HTTPException(
+                status_code=422,
+                detail="Cannot end a move within Engagement Range of an enemy model.",
+            )
+
+        previous_x, previous_y, previous_z = (
+            float(model["x"]),
+            float(model["y"]),
+            float(model.get("z", 0.0)),
+        )
+        terrain_data = state.get("terrain", [])
+        terrain = [
+            Terrain(**piece)
+            for piece in terrain_data
+            if isinstance(piece, dict)
+        ]
+        if not model_elevation_is_supported(terrain, action.x, action.y, destination_z):
+            raise HTTPException(
+                status_code=422,
+                detail="Models must stand on the ground or on a terrain floor at that height.",
+            )
+        blocking_terrain = get_model_movement_blocking_terrain(
+            Model(**model),
+            action.x,
+            action.y,
+            terrain,
+            origin_x=previous_x,
+            origin_y=previous_y,
+            unit_keywords=unit.get("keywords", []),
+        )
+        if blocking_terrain is not None:
+            detail = (
+                "This unit cannot move through breachable terrain."
+                if blocking_terrain.breachable
+                and not ({"INFANTRY", "BEASTS"} & {
+                    str(keyword).upper() for keyword in unit.get("keywords", [])
+                })
+                else "Cannot move through solid terrain."
+            )
+            raise HTTPException(status_code=422, detail=detail)
+
+        model["x"], model["y"], model["z"] = action.x, action.y, destination_z
+        hydrated_unit = BoardUnit(**unit)
+        is_coherent, _ = check_unit_coherency(hydrated_unit)
+        if not is_coherent:
+            model["x"], model["y"], model["z"] = (
+                previous_x,
+                previous_y,
+                previous_z,
+            )
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid move: Model would break Unit Coherency.",
+            )
+
+        unit["x"], unit["y"] = unit_model_center(hydrated_unit)
+        unit["z"] = sum(
+            float(item.get("z", 0.0)) for item in unit["models"]
+        ) / max(1, len(unit["models"]))
+        unit["has_moved"] = True
+        unit["model_count"] = get_model_count(hydrated_unit)
+        session.model_move_origins[action.unit_id] = origins
+        store_state(session, state)
+        return respond(session)
+
+
+@app.post("/api/engine/remain-stationary")
+def engine_remain_stationary(request: EngineActionRequest):
+    session = get_session(request.game_id)
+    with session.lock:
+        begin_action(session)
+        action = parse_model(UnitActionData, request.action_data)
+        state = session.state
+        require_phase(state, "Movement", "Units can only remain stationary during the Movement phase.")
+        unit = require_active_unit(state, action.unit_id)
+        if not is_on_battlefield(unit):
+            raise HTTPException(status_code=409, detail="Unit must be on the battlefield.")
+        if unit.get("has_moved"):
+            raise HTTPException(status_code=409, detail="This unit has already moved this turn.")
+        if unit.get("has_advanced"):
+            raise HTTPException(status_code=409, detail="This unit has already chosen to Advance this turn.")
+        unit["has_moved"] = True
+        unit["remained_stationary"] = True
+        return respond(session)
+
+
+@app.post("/api/engine/embark")
+def engine_embark(request: EngineActionRequest):
+    session = get_session(request.game_id)
+    with session.lock:
+        begin_action(session)
+        action = parse_model(EmbarkActionData, request.action_data)
+        state = session.state
+        require_phase(state, "Movement", "Units can only embark during the Movement phase.")
+        transport = require_active_unit(state, action.transport_id)
+        passenger = require_active_unit(state, action.passenger_id)
+        if transport.get("capacity", 0) <= 0 or not is_on_battlefield(transport):
+            raise HTTPException(status_code=422, detail="That unit cannot carry passengers.")
+        if passenger is transport or not is_on_battlefield(passenger):
+            raise HTTPException(status_code=422, detail="That unit cannot embark.")
+        if not has_keyword(passenger, "INFANTRY"):
+            raise HTTPException(status_code=422, detail="Only INFANTRY units can embark.")
+        if unit_distance(passenger, transport) > EMBARK_RANGE_INCHES:
+            raise HTTPException(status_code=422, detail='The unit must be within 3" of the transport.')
+        aboard = sum(
+            unit.get("model_count", 0)
+            for unit in all_units(state)
+            if unit.get("instance_id") in transport.get("embarked_units", []) and unit.get("is_embarked")
+        )
+        if aboard + passenger.get("model_count", 0) > transport.get("capacity", 0):
+            raise HTTPException(status_code=422, detail="The transport does not have enough capacity.")
+        transport["embarked_units"] = [*transport.get("embarked_units", []), passenger["instance_id"]]
+        passenger.update({
+            "is_embarked": True,
+            "is_deployed": False,
+            "x": transport.get("x", 0.0),
+            "y": transport.get("y", 0.0),
+        })
+        return respond(session)
+
+
+@app.post("/api/engine/disembark")
+def engine_disembark(request: EngineActionRequest):
+    session = get_session(request.game_id)
+    with session.lock:
+        begin_action(session)
+        action = parse_model(DisembarkActionData, request.action_data)
+        state = session.state
+        require_phase(state, "Movement", "Units can only disembark during the Movement phase.")
+        transport = require_active_unit(state, action.transport_id)
+        passenger = find_unit(state, action.passenger_id)
+        if action.passenger_id not in transport.get("embarked_units", []) or not passenger.get("is_embarked"):
+            raise HTTPException(status_code=422, detail="That unit is not embarked on this transport.")
+        if math.hypot(action.x - transport.get("x", 0), action.y - transport.get("y", 0)) > EMBARK_RANGE_INCHES:
+            raise HTTPException(status_code=422, detail='Disembark within 3" of the transport.')
+        if not (0 <= action.x <= BOARD_MAX_X and 0 <= action.y <= BOARD_MAX_Y):
+            raise HTTPException(status_code=422, detail="The disembarking unit must remain fully on the battlefield.")
+        for other in all_units(state):
+            if other is transport or other is passenger or not is_on_battlefield(other):
+                continue
+            separation = 1.5 if other.get("team") == passenger.get("team") else 1.0
+            if math.hypot(action.x - other.get("x", 0), action.y - other.get("y", 0)) < separation:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"There is not enough room to disembark near {other.get('name', 'another unit')}.",
+                )
+        transport_moved = transport.get("has_moved", False) and not transport.get("remained_stationary", False)
+        passenger.update({
+            "x": action.x,
+            "y": action.y,
+            "is_deployed": True,
+            "is_embarked": False,
+            "is_in_reserves": False,
+            "has_moved": passenger.get("has_moved", False) or transport_moved,
+            "cannot_charge_this_turn": transport_moved,
+        })
+        transport["embarked_units"] = [
+            unit_id for unit_id in transport.get("embarked_units", []) if unit_id != action.passenger_id
+        ]
+        return respond(session, None, {"transport_moved": transport_moved})
+
+
+@app.post("/api/engine/start-charge")
+def engine_start_charge(request: EngineActionRequest):
+    session = get_session(request.game_id)
+    with session.lock:
+        begin_action(session)
+        parse_model(EmptyActionData, request.action_data)
+        require_phase(session.state, "Shooting", "The Charge phase follows the Shooting phase.")
+        session.state["phase"] = "Charge"
+        return respond(session)
+
+
+@app.post("/api/engine/start-fight")
+def engine_start_fight(request: EngineActionRequest):
+    session = get_session(request.game_id)
+    with session.lock:
+        begin_action(session)
+        parse_model(EmptyActionData, request.action_data)
+        require_phase(session.state, "Charge", "The Fight phase follows the Charge phase.")
+        state, extras = run_state_action(session, EngineEndTurnRequest, start_engine_fight, {})
+        return respond(session, state, extras)
+
+
+@app.post("/api/engine/end-turn")
+def engine_end_turn(request: EngineActionRequest):
+    session = get_session(request.game_id)
+    with session.lock:
+        begin_action(session)
+        parse_model(EmptyActionData, request.action_data)
+        if session.state.get("phase") == "Deployment":
+            raise HTTPException(status_code=409, detail="Finish deployment before ending a turn.")
+        state, extras = run_state_action(session, EngineEndTurnRequest, end_engine_turn, {})
+        session.reset_turn_tracking()
+        return respond(session, state, extras)
+
+
+@app.post("/api/engine/draw-secondary-missions")
+def engine_draw_secondary_missions(request: EngineActionRequest):
+    session = get_session(request.game_id)
+    with session.lock:
+        begin_action(session)
+        parse_model(EmptyActionData, request.action_data)
+        state = session.state
+        require_phase(state, "Command", "Secondary missions can only be drawn during the Command phase.")
+        active_player = int(state["active_player"])
+        drawn_turn_key = f"player_{active_player}_secondary_drawn_turn"
+        if int(state[drawn_turn_key]) == int(state["turn"]):
+            raise HTTPException(
+                status_code=409,
+                detail="Secondary missions have already been drawn this Command phase.",
+            )
+        hand_key = f"player_{active_player}_secondary_hand"
+        hand = state[hand_key]
+        deck = state["secondary_deck"]
+        discard_pile = state["secondary_discard_pile"]
+        drawn: list[dict[str, Any]] = []
+
+        while len(hand) < 2:
+            if not deck:
+                if not discard_pile:
+                    break
+                deck.extend(discard_pile)
+                discard_pile.clear()
+                random.shuffle(deck)
+            card = deck.pop()
+            hand.append(card)
+            drawn.append(card)
+
+        state["secondary_hand"] = hand.copy()
+        state[drawn_turn_key] = int(state["turn"])
+        return respond(session, extras={"drawn_secondaries": drawn})
+
+
+@app.post("/api/engine/charge")
+def engine_charge(request: EngineActionRequest):
+    session = get_session(request.game_id)
+    with session.lock:
+        begin_action(session)
+        action = parse_model(ChargeActionData, request.action_data)
+        state = session.state
+        attacker = find_unit(state, action.attacker_id)
+        target = find_unit(state, action.target_id)
+        if action.attacker_id in session.charged_units:
+            raise HTTPException(status_code=409, detail="This unit has already made a charge roll this turn.")
+        if action.attacker_id not in session.charge_rolls:
+            raise HTTPException(
+                status_code=409,
+                detail="Roll 2D6 for the charge before selecting a target.",
+            )
+        if action.overwatch_decision == "yes" and action.attacker_id in session.overwatch_fired:
+            raise HTTPException(status_code=409, detail="Overwatch has already been fired at this charge.")
+        reserved_die = state.get("fate_die_value") if action.use_reserved_die else None
+        if action.use_reserved_die and reserved_die is None:
+            raise HTTPException(status_code=409, detail="No die is reserved for this charge.")
+        state_after, extras = run_state_action(
+            session,
+            EngineChargeRequest,
+            resolve_engine_charge,
+            {},
+            server_values={
+                "attacker_id": action.attacker_id,
+                "attacker_name": attacker.get("name", ""),
+                "target_id": action.target_id,
+                "target_name": target.get("name", ""),
+                "distance": get_closest_model_distance(BoardUnit(**attacker), BoardUnit(**target)),
+                "fate_die": reserved_die,
+                "charge_rolls": session.charge_rolls.get(action.attacker_id, []),
+                "overwatch_decision": action.overwatch_decision,
+            },
+        )
+        if extras.get("overwatch_result") and not extras.get("charge_result"):
+            session.overwatch_fired.add(action.attacker_id)
+        if extras.get("charge_result"):
+            session.charged_units.add(action.attacker_id)
+            session.charge_rolls.pop(action.attacker_id, None)
+        return respond(session, state_after, extras)
+
+
+@app.post("/api/engine/declare-charge")
+def engine_declare_charge(request: EngineActionRequest):
+    session = get_session(request.game_id)
+    with session.lock:
+        begin_action(session)
+        action = parse_model(DeclareChargeActionData, request.action_data)
+        require_phase(session.state, "Charge", "Charges can only be declared during the Charge phase.")
+        attacker = find_unit(session.state, action.attacker_id)
+        if attacker.get("team") != session.state.get("active_player"):
+            raise HTTPException(status_code=422, detail="Only the active player's units can charge.")
+        if not attacker.get("is_deployed") or attacker.get("current_wounds", 0) <= 0:
+            raise HTTPException(status_code=409, detail="Only deployed, living units can charge.")
+        if attacker.get("has_fallen_back"):
+            raise HTTPException(status_code=409, detail="This unit cannot charge after Falling Back.")
+        if attacker.get("cannot_charge_this_turn"):
+            raise HTTPException(
+                status_code=409,
+                detail="This unit cannot charge after disembarking from a transport that moved.",
+            )
+        if attacker.get("has_advanced") and not (
+            session.state.get("active_doctrine") == "Assault"
+            or (
+                session.state.get("waaagh_active")
+                and (
+                    re.search(r"\borks?\b", str(attacker.get("name", "")), re.IGNORECASE)
+                    or any(
+                        re.search(r"\borks?\b", str(keyword), re.IGNORECASE)
+                        for keyword in attacker.get("keywords", [])
+                    )
+                )
+            )
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="This unit cannot charge after Advancing without Assault Doctrine or WAAAGH!.",
+            )
+        if action.attacker_id in session.charged_units or action.attacker_id in session.charge_rolls:
+            raise HTTPException(status_code=409, detail="This unit has already rolled to charge.")
+        rolls = [random.randint(1, 6), random.randint(1, 6)]
+        session.charge_rolls[action.attacker_id] = rolls
+        return respond(session, extras={"charge_rolls": rolls, "charge_total": sum(rolls)})
+
+
+@app.post("/api/engine/heroic-intervention")
+def engine_heroic_intervention(request: EngineActionRequest):
+    session = get_session(request.game_id)
+    with session.lock:
+        begin_action(session)
+        charging_unit_id = request.action_data.get("charging_unit_id")
+        if charging_unit_id in session.heroic_interventions:
+            raise HTTPException(status_code=409, detail="A Heroic Intervention was already made against this charge.")
+        state, extras = run_state_action(
+            session,
+            EngineHeroicInterventionRequest,
+            resolve_engine_heroic_intervention,
+            request.action_data,
+        )
+        session.heroic_interventions.add(str(charging_unit_id))
+        return respond(session, state, extras)
+
+
+@app.post("/api/engine/shoot")
+def engine_shoot(request: EngineActionRequest):
+    """Roll an attack. Damage is applied by apply-damage once every die is revealed."""
+    session = get_session(request.game_id)
+    with session.lock:
+        begin_action(session)
+        action = parse_model(ShootActionData, request.action_data)
+        shoot_request, is_melee = build_shoot_request(session, action)
+        result = shoot_engine_attack(shoot_request)
+        attacker = find_unit(session.state, action.attacker_id)
+        target = find_unit(session.state, action.target_id)
+        if not is_melee:
+            attacker["has_shot"] = True
+        else:
+            session.melee_attackers.add(action.attacker_id)
+        if result.get("attacker_current_wounds") is not None:
+            wounds = max(0, int(result["attacker_current_wounds"]))
+            attacker["current_wounds"] = wounds
+            sync_unit_model_wounds(attacker)
+        auto_resolved = not result.get("hit_rolls") and result.get("mortal_wounds", 0) > 0
+        session.pending_combat = PendingCombat(
+            attacker_id=action.attacker_id,
+            target_id=action.target_id,
+            attacker_team=int(attacker.get("team", 1)),
+            target_team=int(target.get("team", 2)),
+            is_melee=is_melee,
+            result=copy.deepcopy(result),
+            revealed_stage="save" if auto_resolved else "hit",
+        )
+        return respond(session, None, {"combat_result": redact_combat_result(session.pending_combat)})
+
+
+@app.post("/api/engine/combat-step")
+def engine_combat_step(request: EngineActionRequest):
+    """Reveal the next stage of dice for the attack in progress."""
+    session = get_session(request.game_id)
+    with session.lock:
+        begin_action(session, commit_combat=False)
+        parse_model(EmptyActionData, request.action_data)
+        pending = session.pending_combat
+        if pending is None:
+            raise HTTPException(status_code=409, detail="There is no attack in progress.")
+        index = COMBAT_STAGES.index(pending.revealed_stage)
+        if index == len(COMBAT_STAGES) - 1:
+            raise HTTPException(status_code=409, detail="Every roll has already been revealed.")
+        pending.revealed_stage = COMBAT_STAGES[index + 1]
+        return respond(session, None, {"combat_result": redact_combat_result(pending)})
+
+
+@app.post("/api/engine/combat-reroll")
+def engine_combat_reroll(request: EngineActionRequest):
+    session = get_session(request.game_id)
+    with session.lock:
+        begin_action(session, commit_combat=False)
+        action = parse_model(CombatStageActionData, request.action_data)
+        pending = require_pending_stage(session, action.stage)
+        if action.stage in pending.rerolled_stages:
+            raise HTTPException(status_code=409, detail="Those dice have already been re-rolled.")
+        rerolling_player = pending.target_team if action.stage == "save" else pending.attacker_team
+        cp_field = f"player_{rerolling_player}_cp"
+        if int(session.state.get(cp_field, 0)) < 1:
+            raise HTTPException(status_code=409, detail="The player using Command Re-roll has no CP.")
+        results_field = f"{action.stage}_results"
+        if all(pending.result.get(results_field, [])):
+            raise HTTPException(
+                status_code=422,
+                detail=f"There are no failed {action.stage} rolls to re-roll.",
+            )
+        # One Command Re-roll covers every failed die at this stage, whichever weapon rolled it.
+        update_weapon_dice(
+            session,
+            pending,
+            action.stage,
+            lambda _, weapon_result: not all(weapon_result.get(results_field, [])),
+            lambda _, request: recalculate_combat(request, reroll_failures),
+        )
+        session.state[cp_field] = int(session.state[cp_field]) - 1
+        pending.rerolled_stages.add(action.stage)
+        return respond(session, None, {"combat_result": redact_combat_result(pending)})
+
+
+@app.post("/api/engine/miracle-combat-roll")
+def engine_miracle_combat_roll(request: EngineActionRequest):
+    session = get_session(request.game_id)
+    with session.lock:
+        begin_action(session, commit_combat=False)
+        action = parse_model(MiracleCombatActionData, request.action_data)
+        pending = require_pending_stage(session, action.stage)
+        # roll_index counts across every weapon's dice; find the weapon that rolled it.
+        rolls_field = f"{action.stage}_rolls"
+        owner: tuple[int, int] | None = None
+        offset = 0
+        for index, weapon_result in enumerate(pending_weapon_results(pending)):
+            count = len(weapon_result.get(rolls_field, []))
+            if action.roll_index < offset + count:
+                owner = (index, action.roll_index - offset)
+                break
+            offset += count
+        if owner is None:
+            raise HTTPException(status_code=422, detail=f"There is no {action.stage} roll at that position.")
+        legacy: dict[str, Any] = {}
+
+        def substitute(_: int, combat: EngineCombatRerollRequest) -> dict[str, Any]:
+            legacy.update(substitute_engine_miracle_combat_roll(parse_model(EngineMiracleCombatRequest, {
+                "game_state": session.state_copy(),
+                "combat": combat.model_dump(),
+                "die_index": action.die_index,
+                "roll_index": owner[1],
+                "unit_id": pending.target_id if action.stage == "save" else pending.attacker_id,
+            })))
+            return legacy["combat_result"]
+
+        update_weapon_dice(session, pending, action.stage, lambda index, _: index == owner[0], substitute)
+        store_state(session, legacy["game_state"])
+        return respond(session, legacy["game_state"], {
+            "combat_result": redact_combat_result(pending),
+            "value": legacy["value"],
+        })
+
+
+@app.post("/api/engine/apply-damage")
+def engine_apply_damage(request: EngineActionRequest):
+    session = get_session(request.game_id)
+    with session.lock:
+        begin_action(session, commit_combat=False)
+        parse_model(EmptyActionData, request.action_data)
+        pending = session.pending_combat
+        if pending is None:
+            raise HTTPException(status_code=409, detail="There is no attack in progress.")
+        if pending.revealed_stage != COMBAT_STAGES[-1]:
+            raise HTTPException(status_code=409, detail="Reveal every roll before applying damage.")
+        outcome = commit_pending_combat(session) or {}
+        state = outcome.pop("game_state", None)
+        return respond(session, state, outcome)
