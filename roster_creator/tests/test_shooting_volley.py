@@ -212,10 +212,10 @@ class TestMeleeWeaponsAreIgnored:
 
 
 class TestWhichWeaponsFire:
-    def test_pistols_are_held_back_when_the_unit_has_other_guns(self):
+    def test_pistols_fire_alongside_other_guns_out_of_combat(self):
         assert [
             weapon["name"] for weapon in select_shooting_weapons(squad(), [BOLT_RIFLE, BOLT_PISTOL])
-        ] == ["Bolt rifle"]
+        ] == ["Bolt rifle", "Bolt pistol"]
 
     def test_pistols_fire_when_they_are_the_only_guns(self):
         assert [

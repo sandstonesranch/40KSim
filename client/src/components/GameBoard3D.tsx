@@ -11,7 +11,7 @@ import {
   UNIT_CENTER_OFFSET_PIXELS,
   getProjectedAuraColor,
 } from '../constants/gameBoard';
-import { hasLineOfSight } from '../utils/lineOfSight';
+import { hasLineOfSight, isWithinEngagementRange } from '../utils/lineOfSight';
 import type { GameState } from '../pages/GameBoard';
 
 type GameBoard3DProps = {
@@ -44,6 +44,8 @@ type GameBoard3DProps = {
   fightMovePhase: 'pile-in' | 'consolidation' | null;
   movementAllowance: number | null;
   selectedWeapon: GameState['player_1_units'][number]['weapons'][number] | null;
+  // When set, only these units can be shot (a unit in Engagement Range).
+  allowedTargetIds?: string[] | null;
   targetingUnit: GameState['player_1_units'][number] | null;
   activePlayer: number;
   fightActivePlayer: number;
@@ -609,6 +611,7 @@ export default function GameBoard3D({
   fightMovePhase,
   movementAllowance,
   selectedWeapon,
+  allowedTargetIds = null,
   targetingUnit,
   activePlayer,
   fightActivePlayer,
@@ -944,7 +947,7 @@ export default function GameBoard3D({
           .filter(enemy => fightUnits.some(friendly =>
             friendly.team === fightActivePlayer
             && gameState.fight_available_unit_ids.includes(friendly.instance_id)
-            && Math.hypot(enemy.x - friendly.x, enemy.y - friendly.y) <= 2
+            && isWithinEngagementRange(enemy, friendly)
           ))
           .map(enemy => {
             const [x, , z] = to3D(
@@ -1286,7 +1289,7 @@ export default function GameBoard3D({
             && gameState.fight_available_unit_ids.includes(unit.instance_id)
             && fightUnits.some(enemy =>
               enemy.team !== fightActivePlayer
-              && Math.hypot(enemy.x - unit.x, enemy.y - unit.y) <= 2
+              && isWithinEngagementRange(enemy, unit)
             );
           const weaponRange = Number.parseFloat(String(selectedWeapon?.range ?? ''));
           const weaponDistance = targetingUnit
@@ -1301,6 +1304,7 @@ export default function GameBoard3D({
             && Number.isFinite(weaponRange)
             && weaponRange > 0
             && weaponDistance <= weaponRange
+            && (allowedTargetIds === null || allowedTargetIds.includes(unit.instance_id))
             && hasLineOfSight(targetingUnit, unit, gameState.terrain);
           const isEnemyTarget = isTargeting
             && phase === 'Shooting'

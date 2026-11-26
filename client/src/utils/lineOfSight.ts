@@ -43,6 +43,16 @@ export function getClosestModelDistance(unitA: PositionedUnit, unitB: Positioned
   return closest;
 }
 
+export const ENGAGEMENT_RANGE_INCHES = 2;
+
+/**
+ * The one Engagement Range test: the units' closest bases are within 2".
+ * Matches within_engagement_range on the server, for fighting, shooting and moving.
+ */
+export function isWithinEngagementRange(unitA: PositionedUnit, unitB: PositionedUnit) {
+  return getClosestModelDistance(unitA, unitB) <= ENGAGEMENT_RANGE_INCHES + 1e-9;
+}
+
 export function hasLineOfSight(
   attacker: PositionedUnit,
   target: PositionedUnit,

@@ -46,6 +46,7 @@ from .engine.state import (
     combine_weapon_results,
     is_ranged_weapon,
     select_shooting_weapons,
+    within_engagement_range,
     check_battle_shock,
     check_line_of_sight,
     advance_fight_pile_in,
@@ -2026,22 +2027,27 @@ def move_engine_unit(request: EngineMoveUnitRequest):
     ) ** 2) ** 0.5 > movement_allowance:
         raise HTTPException(status_code=422, detail="Cannot move there. Out of movement range.")
 
-    start_x = float(selected_unit.get("x", 0))
-    start_y = float(selected_unit.get("y", 0))
-    delta_x = request.x - start_x
-    delta_y = request.y - start_y
+    placed_unit = unit_moved_by(
+        selected_unit,
+        request.x - float(selected_unit.get("x", 0)),
+        request.y - float(selected_unit.get("y", 0)),
+    )
     enemy_units = request.player_2_units if request.active_player == 1 else request.player_1_units
-    for enemy in enemy_units:
-        if enemy.get("current_wounds", 0) <= 0 or not enemy.get("is_deployed", False):
-            continue
-        for enemy_x, enemy_y in living_model_positions(enemy):
-            for model_x, model_y in living_model_positions(selected_unit):
-                if math.hypot((model_x + delta_x) - enemy_x, (model_y + delta_y) - enemy_y) <= ENGAGEMENT_RANGE_INCHES:
-                    if request.fall_back:
-                        detail = f"A unit Falling Back must end more than {ENGAGEMENT_RANGE_INCHES:g} inches from every enemy unit."
-                    else:
-                        detail = "Cannot end a move within Engagement Range of an enemy model."
-                    raise HTTPException(status_code=422, detail=detail)
+    if any(
+        enemy.get("current_wounds", 0) > 0
+        and enemy.get("is_deployed", False)
+        and not enemy.get("is_embarked", False)
+        and units_engaged(placed_unit, enemy)
+        for enemy in enemy_units
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"A unit Falling Back must end more than {ENGAGEMENT_RANGE_INCHES:g} inches from every enemy unit."
+                if request.fall_back
+                else "Cannot end a move within Engagement Range of an enemy model."
+            ),
+        )
 
     state_data = request.model_dump(exclude={
         "unit_id",
@@ -2156,16 +2162,16 @@ def move_engine_fight_unit(request: EngineFightMoveRequest):
     if distance_moved > 3:
         raise HTTPException(status_code=422, detail="Pile-In and Consolidation moves are limited to 3 inches.")
 
-    def nearest_enemy_distance(x: float, y: float) -> float:
-        return min(
-            math.hypot(x - enemy.get("x", 0), y - enemy.get("y", 0))
-            for enemy in enemies
-        )
+    # Measured between the closest models, like Engagement Range.
+    def nearest_enemy_distance(unit: dict[str, Any]) -> float:
+        placed = BoardUnit(**unit)
+        return min(get_closest_model_distance(placed, BoardUnit(**enemy)) for enemy in enemies)
 
-    if nearest_enemy_distance(request.x, request.y) >= nearest_enemy_distance(
-        moving_data.get("x", 0),
-        moving_data.get("y", 0),
-    ) - 1e-6:
+    if nearest_enemy_distance(unit_moved_by(
+        moving_data,
+        request.x - float(moving_data.get("x", 0)),
+        request.y - float(moving_data.get("y", 0)),
+    )) >= nearest_enemy_distance(moving_data) - 1e-6:
         raise HTTPException(
             status_code=422,
             detail="The move must end closer to an enemy unit.",
@@ -2403,7 +2409,7 @@ def start_engine_fight(request: EngineEndTurnRequest):
             enemy.team != unit.team
             and enemy.is_deployed
             and enemy.current_wounds > 0
-            and math.hypot(unit.x - enemy.x, unit.y - enemy.y) <= 2
+            and within_engagement_range(unit, enemy)
             for enemy in units
         )
     ]
@@ -3556,7 +3562,6 @@ ROSTER_ENTRY_FIELDS = frozenset({
     "assigned_detachment",
 })
 
-MELEE_RANGE_INCHES = 2.0
 EMBARK_RANGE_INCHES = 3.0
 BODYGUARD_SCREEN_INCHES = 3.0
 BOARD_MAX_X = 82
@@ -3971,11 +3976,33 @@ def build_shoot_request(session: GameSession, action: ShootActionData) -> tuple[
     weapons = attacker.get("weapons", [])
     volley: list[dict[str, Any]] = []
     weapon: dict[str, Any] | None = None
+    if attacker.get("team") == target.get("team"):
+        raise HTTPException(status_code=422, detail="Attacks must target an enemy unit.")
+    if not is_on_battlefield(attacker) or not is_on_battlefield(target):
+        raise HTTPException(status_code=409, detail="Both units must be alive and on the battlefield.")
     if action.weapon_index is None:
         is_melee = False
-        volley = select_shooting_weapons(BoardUnit(**attacker), copy.deepcopy(weapons))
+        hydrated_attacker = BoardUnit(**attacker)
+        engaged_with = engaged_enemy_ids(state, attacker)
+        if engaged_with and target.get("instance_id") not in engaged_with:
+            raise HTTPException(
+                status_code=422,
+                detail="A unit in Engagement Range can only shoot at the enemy units it is engaged with.",
+            )
+        volley = select_shooting_weapons(
+            hydrated_attacker,
+            copy.deepcopy(weapons),
+            in_engagement_range=bool(engaged_with),
+        )
         if not volley:
-            raise HTTPException(status_code=422, detail="This unit has no ranged weapons.")
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "Only Pistols can fire in Engagement Range, and this unit has none."
+                    if engaged_with and any(is_ranged_weapon(item) for item in weapons)
+                    else "This unit has no ranged weapons."
+                ),
+            )
     else:
         if action.weapon_index >= len(weapons):
             raise HTTPException(status_code=422, detail="That weapon is not carried by the attacking unit.")
@@ -3986,10 +4013,6 @@ def build_shoot_request(session: GameSession, action: ShootActionData) -> tuple[
                 status_code=422,
                 detail="A unit fires all of its ranged weapons together. Leave out weapon_index.",
             )
-    if attacker.get("team") == target.get("team"):
-        raise HTTPException(status_code=422, detail="Attacks must target an enemy unit.")
-    if not is_on_battlefield(attacker) or not is_on_battlefield(target):
-        raise HTTPException(status_code=409, detail="Both units must be alive and on the battlefield.")
 
     if is_melee:
         require_phase(state, "Fight", "Melee attacks are made in the Fight phase.")
@@ -4000,7 +4023,7 @@ def build_shoot_request(session: GameSession, action: ShootActionData) -> tuple[
             raise HTTPException(status_code=409, detail="This unit is not eligible to fight right now.")
         if action.attacker_id in session.melee_attackers:
             raise HTTPException(status_code=409, detail="This unit has already made its melee attacks.")
-        if unit_distance(attacker, target) > MELEE_RANGE_INCHES + 1e-6:
+        if not units_engaged(attacker, target):
             raise HTTPException(status_code=422, detail="Target is not within Engagement Range.")
     else:
         require_phase(state, "Shooting", "Ranged attacks are made in the Shooting phase.")
@@ -4258,33 +4281,39 @@ def segment_passes_within(
     return math.hypot(closest[0] - center[0], closest[1] - center[1]) <= radius
 
 
-def living_model_positions(unit: dict[str, Any]) -> list[tuple[float, float]]:
-    models = unit.get("models")
-    if isinstance(models, list):
-        positions = [
-            (float(model["x"]), float(model["y"]))
-            for model in models
-            if isinstance(model, dict) and float(model.get("wounds", 0)) > 0
-            and "x" in model and "y" in model
-        ]
-        if positions:
-            return positions
-    return [(float(unit.get("x", 0)), float(unit.get("y", 0)))]
+def units_engaged(first: dict[str, Any], second: dict[str, Any]) -> bool:
+    """Engagement Range between two stored units: their closest bases within 2"."""
+    return within_engagement_range(BoardUnit(**first), BoardUnit(**second))
 
 
-def model_within_engagement_range_of_enemy(
-    state: dict[str, Any],
-    mover_team: int,
-    model_x: float,
-    model_y: float,
-) -> bool:
-    for other in all_units(state):
-        if other.get("team") == mover_team or not other.get("is_deployed") or other.get("current_wounds", 0) <= 0:
-            continue
-        for enemy_x, enemy_y in living_model_positions(other):
-            if math.hypot(model_x - enemy_x, model_y - enemy_y) <= ENGAGEMENT_RANGE_INCHES:
-                return True
-    return False
+def unit_moved_by(unit: dict[str, Any], delta_x: float, delta_y: float) -> dict[str, Any]:
+    """A copy of the unit with every model shifted, for checking where a move ends."""
+    moved = copy.deepcopy(unit)
+    moved["x"] = float(unit.get("x", 0)) + delta_x
+    moved["y"] = float(unit.get("y", 0)) + delta_y
+    for model in moved.get("models") or []:
+        if isinstance(model, dict) and "x" in model and "y" in model:
+            model["x"] = float(model["x"]) + delta_x
+            model["y"] = float(model["y"]) + delta_y
+    return moved
+
+
+def enemy_units_on_battlefield(state: dict[str, Any], team: Any) -> list[dict[str, Any]]:
+    return [other for other in all_units(state) if other.get("team") != team and is_on_battlefield(other)]
+
+
+def engaged_enemy_ids(state: dict[str, Any], unit: dict[str, Any]) -> list[str]:
+    """The enemy units this unit is in Engagement Range of."""
+    return [
+        str(other["instance_id"])
+        for other in enemy_units_on_battlefield(state, unit.get("team"))
+        if units_engaged(unit, other)
+    ]
+
+
+def ends_within_enemy_engagement_range(state: dict[str, Any], placed_unit: dict[str, Any]) -> bool:
+    """Whether the unit, as placed, would be in Engagement Range of any enemy."""
+    return bool(engaged_enemy_ids(state, placed_unit))
 
 
 def unit_ends_within_enemy_engagement_range(
@@ -4294,17 +4323,11 @@ def unit_ends_within_enemy_engagement_range(
     destination_y: float,
 ) -> bool:
     mover = find_unit(state, unit_id)
-    start_x, start_y = float(mover.get("x", 0)), float(mover.get("y", 0))
-    delta_x, delta_y = destination_x - start_x, destination_y - start_y
-    for model_x, model_y in living_model_positions(mover):
-        if model_within_engagement_range_of_enemy(
-            state,
-            int(mover.get("team", 0)),
-            model_x + delta_x,
-            model_y + delta_y,
-        ):
-            return True
-    return False
+    return ends_within_enemy_engagement_range(state, unit_moved_by(
+        mover,
+        destination_x - float(mover.get("x", 0)),
+        destination_y - float(mover.get("y", 0)),
+    ))
 
 
 def check_move_path(state: dict[str, Any], unit_id: str, x: float, y: float) -> None:
@@ -4416,7 +4439,11 @@ def engine_move_model(request: EngineActionRequest):
         vertical = abs(destination_z - origin[2])
         if horizontal + vertical > allowance + 1e-9:
             raise HTTPException(status_code=422, detail="Cannot move there. Out of movement range.")
-        if model_within_engagement_range_of_enemy(state, int(unit.get("team", 0)), action.x, action.y):
+        placed_unit = copy.deepcopy(unit)
+        for placed_model in placed_unit.get("models", []):
+            if placed_model.get("model_id") == action.model_id:
+                placed_model["x"], placed_model["y"] = action.x, action.y
+        if ends_within_enemy_engagement_range(state, placed_unit):
             raise HTTPException(
                 status_code=422,
                 detail="Cannot end a move within Engagement Range of an enemy model.",

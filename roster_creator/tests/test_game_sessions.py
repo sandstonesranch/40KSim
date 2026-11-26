@@ -739,57 +739,51 @@ class TestMovement:
         assert stored_unit(game_id, "squad")["has_advanced"] is True
         assert stored_unit(game_id, "squad")["advance_movement"] == 8.0
 
-    def test_can_move_through_enemy_engagement_range_if_ending_outside(self):
-        game_id = new_game(
-            [make_unit("squad", 1, x=10, max_models=1, model_count=1, current_wounds=1, max_wounds=1)],
-            [make_unit("enemy", 2, x=13, max_models=1, model_count=1, current_wounds=1, max_wounds=1)],
+    # Engagement Range is measured base edge to base edge. Every model here is on a 1" base.
+    def pass_by_game(self, enemy_y: float) -> str:
+        return new_game(
+            [make_unit("squad", 1, x=9, max_models=1, model_count=1, current_wounds=1, max_wounds=1, movement=8.0)],
+            [make_unit("enemy", 2, x=13, y=enemy_y, max_models=1, model_count=1, current_wounds=1, max_wounds=1)],
             phase="Movement",
         )
 
-        act(game_id, "move-unit", unit_id="squad", x=16, y=10)
+    def test_can_move_through_enemy_engagement_range_if_ending_outside(self):
+        # The path along y=10 passes 0.5" from the enemy's base; it ends 3.3" clear.
+        game_id = self.pass_by_game(enemy_y=11.5)
+
+        act(game_id, "move-unit", unit_id="squad", x=17, y=10)
 
         moved = stored_unit(game_id, "squad")
-        assert moved["x"] == 16
-        assert moved["models"][0]["x"] == 16
+        assert moved["x"] == 17
+        assert moved["models"][0]["x"] == 17
 
     def test_cannot_end_move_within_engagement_range_of_enemy_model(self):
-        game_id = new_game(
-            [make_unit("squad", 1, x=10, max_models=1, model_count=1, current_wounds=1, max_wounds=1)],
-            [make_unit("enemy", 2, x=13, max_models=1, model_count=1, current_wounds=1, max_wounds=1)],
-            phase="Movement",
-        )
+        game_id = self.pass_by_game(enemy_y=10)
 
-        error = rejected(game_id, "move-unit", unit_id="squad", x=14, y=10)
+        # Ending at x=11 leaves 1" between the bases.
+        error = rejected(game_id, "move-unit", unit_id="squad", x=11, y=10)
 
         assert error.status_code == 422
         assert "Engagement Range" in error.detail
-        assert stored_unit(game_id, "squad")["x"] == 10
+        assert stored_unit(game_id, "squad")["x"] == 9
 
     def test_model_can_move_past_enemy_if_ending_outside_engagement_range(self):
-        game_id = new_game(
-            [make_unit("squad", 1, x=10, max_models=1, model_count=1, current_wounds=1, max_wounds=1, movement=6.0)],
-            [make_unit("enemy", 2, x=13, max_models=1, model_count=1, current_wounds=1, max_wounds=1)],
-            phase="Movement",
-        )
+        game_id = self.pass_by_game(enemy_y=11.5)
         model_id = stored_unit(game_id, "squad")["models"][0]["model_id"]
 
-        act(game_id, "move-model", unit_id="squad", model_id=model_id, x=16, y=10)
+        act(game_id, "move-model", unit_id="squad", model_id=model_id, x=17, y=10)
 
         moved = stored_unit(game_id, "squad")
-        assert moved["models"][0]["x"] == 16
+        assert moved["models"][0]["x"] == 17
 
     def test_model_cannot_end_move_within_engagement_range_of_enemy_model(self):
-        game_id = new_game(
-            [make_unit("squad", 1, x=10, max_models=1, model_count=1, current_wounds=1, max_wounds=1, movement=6.0)],
-            [make_unit("enemy", 2, x=13, max_models=1, model_count=1, current_wounds=1, max_wounds=1)],
-            phase="Movement",
-        )
+        game_id = self.pass_by_game(enemy_y=10)
         model_id = stored_unit(game_id, "squad")["models"][0]["model_id"]
 
-        error = rejected(game_id, "move-model", unit_id="squad", model_id=model_id, x=14, y=10)
+        error = rejected(game_id, "move-model", unit_id="squad", model_id=model_id, x=11, y=10)
 
         assert error.status_code == 422
-        assert stored_unit(game_id, "squad")["models"][0]["x"] == 10
+        assert stored_unit(game_id, "squad")["models"][0]["x"] == 9
 
     def test_cannot_move_through_a_friendly_unit(self):
         game_id = new_game(

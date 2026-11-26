@@ -1968,7 +1968,9 @@ def test_fall_back_requires_more_than_one_inch_from_every_enemy_and_sets_flag():
     with pytest.raises(HTTPException, match="more than 2 inches"):
         move_engine_unit(request)
 
-    request.x = 10
+    # Engagement Range runs base edge to base edge: at x=10 the 1" bases are exactly
+    # 2" apart and still engaged, so the unit falls back to x=9 (3" between bases).
+    request.x = 9
     moved_state = move_engine_unit(request)
 
     assert moved_state["player_1_units"][0]["has_fallen_back"] is True
@@ -3022,7 +3024,8 @@ def test_heroic_intervention_distance_is_measured_from_the_charging_unit():
         2,
         5,
         5,
-        x=9,
+        # Bases are measured edge to edge: 6" from the charged unit, 7" from the charger.
+        x=8,
         y=10,
         is_deployed=True,
         keywords=["CHARACTER"],

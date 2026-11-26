@@ -1044,6 +1044,15 @@ def get_closest_model_distance(unit_a: BoardUnit, unit_b: BoardUnit) -> float:
     )
 
 
+ENGAGEMENT_RANGE_INCHES = 2.0
+
+
+def within_engagement_range(unit_a: BoardUnit, unit_b: BoardUnit) -> bool:
+    """The one Engagement Range test used everywhere: fighting, charging, shooting and
+    moving. Two units are engaged when their closest models' bases are within 2"."""
+    return get_closest_model_distance(unit_a, unit_b) <= ENGAGEMENT_RANGE_INCHES + 1e-9
+
+
 def get_units_in_range(
     source_unit: BoardUnit,
     all_units: list[BoardUnit],
@@ -1773,14 +1782,8 @@ def get_heroic_intervention_candidates(
         and unit.is_deployed
         and not unit.is_embarked
         and any("CHARACTER" in keyword.upper() for keyword in unit.keywords)
-        and math.hypot(
-            unit.x - (charging_unit or charged_unit).x,
-            unit.y - (charging_unit or charged_unit).y,
-        ) <= 6
-        and (
-            charging_unit is None
-            or math.hypot(unit.x - charging_unit.x, unit.y - charging_unit.y) > 2
-        )
+        and get_closest_model_distance(unit, charging_unit or charged_unit) <= 6
+        and (charging_unit is None or not within_engagement_range(unit, charging_unit))
     ]
 
 
@@ -1792,10 +1795,7 @@ def apply_heroic_intervention(
 ) -> None:
     if character.team != charged_unit.team or character.team == charging_unit.team:
         raise ValueError("Heroic Intervention must be made by the defending player.")
-    if math.hypot(
-        charged_unit.x - charging_unit.x,
-        charged_unit.y - charging_unit.y,
-    ) > 2:
+    if not within_engagement_range(charged_unit, charging_unit):
         raise ValueError("The charged unit is not within Engagement Range.")
     if character not in get_heroic_intervention_candidates(
         game_state,
@@ -1843,7 +1843,7 @@ def refresh_fight_activations(
             enemy.team != unit.team
             and enemy.current_wounds > 0
             and enemy.is_deployed
-            and ((unit.x - enemy.x) ** 2 + (unit.y - enemy.y) ** 2) ** 0.5 <= 2
+            and within_engagement_range(unit, enemy)
             for enemy in units
         )
         unit.is_in_melee = engaged
@@ -2759,26 +2759,34 @@ def is_ranged_weapon(weapon: dict[str, Any]) -> bool:
     return str(weapon.get("range", "")).strip().casefold() != "melee"
 
 
-def select_shooting_weapons(attacker: BoardUnit, weapons: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def is_big_shooter(unit: BoardUnit) -> bool:
+    """MONSTERS and VEHICLES fire every weapon even while in Engagement Range."""
+    return any(str(keyword).casefold() in {"monster", "vehicle"} for keyword in unit.keywords)
+
+
+def is_pistol(weapon: dict[str, Any]) -> bool:
+    return weapon_keyword_value(weapon, "pistol") is not None
+
+
+def select_shooting_weapons(
+    attacker: BoardUnit,
+    weapons: list[dict[str, Any]],
+    in_engagement_range: bool = False,
+) -> list[dict[str, Any]]:
     """The ranged weapons a unit fires when it is selected to shoot.
 
-    Every ranged weapon fires, with these exceptions:
+    Every ranged weapon fires, Pistols included, with these exceptions:
     - A weapon with several profiles (standard / supercharge) fires its first profile only.
-    - Pistols fire only when the unit has no other ranged weapon, unless it is a
-      MONSTER or VEHICLE, which fire both.
+    - A unit in Engagement Range fires only its Pistols, unless it is a MONSTER or
+      VEHICLE, which fires everything.
     Identical copies of a weapon are merged so their models roll together.
     """
     ranged = [
         weapon for weapon in weapons
         if is_ranged_weapon(weapon) and int(weapon.get("profile_index", 0) or 0) == 0
     ]
-    fires_pistols_alongside = any(
-        str(keyword).casefold() in {"monster", "vehicle"} for keyword in attacker.keywords
-    )
-    if not fires_pistols_alongside:
-        non_pistols = [weapon for weapon in ranged if weapon_keyword_value(weapon, "pistol") is None]
-        if non_pistols:
-            ranged = non_pistols
+    if in_engagement_range and not is_big_shooter(attacker):
+        ranged = [weapon for weapon in ranged if is_pistol(weapon)]
 
     merged: dict[str, dict[str, Any]] = {}
     for weapon in ranged:

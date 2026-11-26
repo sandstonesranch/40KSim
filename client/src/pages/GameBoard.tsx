@@ -17,7 +17,7 @@ import {
   BOARD_WIDTH,
   UNIT_CENTER_OFFSET_PIXELS,
 } from '../constants/gameBoard';
-import { getClosestModelDistance, hasLineOfSight } from '../utils/lineOfSight';
+import { getClosestModelDistance, hasLineOfSight, isWithinEngagementRange } from '../utils/lineOfSight';
 
 const API_URL = import.meta.env.VITE_API_URL;
 const GameBoard3D = lazy(() => import('../components/GameBoard3D'));
@@ -634,14 +634,56 @@ function getWeaponRangeInches(weapon: BoardWeapon | null) {
  * its longest-ranged gun. The server decides which weapons fire and skips any that are
  * out of range of the chosen target.
  */
-function getVolleyTargetingProfile(unit: { weapons: BoardWeapon[] }): BoardWeapon | null {
+function getVolleyTargetingProfile(
+  unit: { weapons: BoardWeapon[]; keywords: string[] },
+  inEngagementRange = false,
+): BoardWeapon | null {
+  const pistolsOnly = inEngagementRange && !isBigShooter(unit);
   const longestRange = Math.max(
     0,
     ...unit.weapons
       .filter(weapon => String(weapon.range).toLowerCase() !== 'melee')
+      .filter(weapon => !pistolsOnly || isPistol(weapon))
       .map(weapon => getWeaponRangeInches(weapon) ?? 0),
   );
-  return longestRange > 0 ? { name: 'All ranged weapons', range: longestRange } : null;
+  return longestRange > 0
+    ? { name: pistolsOnly ? 'Pistols' : 'All ranged weapons', range: longestRange }
+    : null;
+}
+
+function isPistol(weapon: BoardWeapon) {
+  return (weapon.keywords ?? []).some(keyword => /^pistol\b/i.test(String(keyword).trim()));
+}
+
+/** MONSTERS and VEHICLES fire every weapon even while in Engagement Range. */
+function isBigShooter(unit: { keywords: string[] }) {
+  return unit.keywords.some(keyword => ['monster', 'vehicle'].includes(keyword.toLowerCase()));
+}
+
+type EngagementUnit = {
+  instance_id: string;
+  team: number;
+  x: number;
+  y: number;
+  current_wounds: number;
+  is_deployed: boolean;
+  is_embarked: boolean;
+  is_in_reserves: boolean;
+  base_size?: number;
+  models?: { x: number; y: number; wounds: number; base_size: number }[];
+};
+
+/** The enemy units within Engagement Range of this unit. Matches engaged_enemy_ids on the server. */
+function getEngagedEnemyIds(unit: EngagementUnit, allUnits: EngagementUnit[]) {
+  return allUnits
+    .filter(other =>
+      other.team !== unit.team
+      && other.is_deployed
+      && !other.is_embarked
+      && !other.is_in_reserves
+      && other.current_wounds > 0
+      && isWithinEngagementRange(unit, other))
+    .map(other => other.instance_id);
 }
 
 function pluralize(count: number, singular: string) {
@@ -1257,6 +1299,10 @@ export default function GameBoard() {
     || isGrenadeTargeting
     || isFightTargeting;
   const targetingUnit = chargeUnit ?? grenadeTargetingUnit ?? fightUnit ?? attackingUnit;
+  // A shooting unit in Engagement Range may only target the enemies it is engaged with.
+  const engagedShootingTargetIds = selectedWeapon !== null && attackingUnit !== null
+    ? getEngagedEnemyIds(attackingUnit, units)
+    : [];
   const targetingRangeInches = isChargeTargeting
     ? chargeRangeInches
     : isGrenadeTargeting
@@ -2065,14 +2111,18 @@ export default function GameBoard() {
         setTargetingWarning('Cannot target an attached Character while their Bodyguard unit is alive');
         return;
       }
+      if (
+        isRangedTargeting
+        && engagedShootingTargetIds.length > 0
+        && !engagedShootingTargetIds.includes(unit.instance_id)
+      ) {
+        setTargetingWarning('A unit in Engagement Range can only shoot at the enemy units it is engaged with.');
+        return;
+      }
 
-      // Shooting, charges and Grenades measure between the closest models, as the server does.
-      // Melee targeting keeps the unit-centre Engagement Range check the server uses.
-      const isMeleeTargeting = isFightTargeting
-        || (selectedWeapon !== null && String(selectedWeapon.range).toLowerCase() === 'melee');
-      const distanceInches = isMeleeTargeting
-        ? Math.hypot(unit.x - targetingUnit.x, unit.y - targetingUnit.y)
-        : getClosestModelDistance(targetingUnit, unit);
+      // Every range here (shooting, charges, Grenades and melee) is measured between the
+      // closest models' bases, as the server does.
+      const distanceInches = getClosestModelDistance(targetingUnit, unit);
       const isInRange = targetingRangeInches !== null
         && distanceInches <= targetingRangeInches;
       if (!isInRange) {
@@ -2275,9 +2325,12 @@ export default function GameBoard() {
 
   // The unit fires every ranged weapon, so the player only picks a target.
   function beginShooting(unit: BoardUnit) {
-    const targetingProfile = getVolleyTargetingProfile(unit);
+    const isEngaged = getEngagedEnemyIds(unit, units).length > 0;
+    const targetingProfile = getVolleyTargetingProfile(unit, isEngaged);
     if (!targetingProfile) {
-      setTargetingWarning(`${unit.name} has no ranged weapons.`);
+      setTargetingWarning(isEngaged
+        ? `${unit.name} is in Engagement Range and has no Pistols to fire.`
+        : `${unit.name} has no ranged weapons.`);
       return;
     }
     setSelectedWeapon(targetingProfile);
@@ -3515,6 +3568,7 @@ export default function GameBoard() {
                         ? getMovementAllowance(selectedUnit)
                         : null}
                     selectedWeapon={selectedWeapon}
+                    allowedTargetIds={engagedShootingTargetIds.length > 0 ? engagedShootingTargetIds : null}
                     targetingUnit={targetingUnit}
                     activePlayer={gameState.active_player}
                     fightActivePlayer={gameState.fight_active_player}
@@ -4202,7 +4256,10 @@ export default function GameBoard() {
       {selectedWeapon && (
         <div className="game-targeting-banner" role="status">
           <strong>
-            SHOOTING: {attackingUnit?.name ?? 'Unit'} · ALL RANGED WEAPONS · UP TO {selectedWeapon.range ?? '—'}"
+            SHOOTING: {attackingUnit?.name ?? 'Unit'}
+            {engagedShootingTargetIds.length > 0
+              ? ` · IN ENGAGEMENT RANGE · ${selectedWeapon.name === 'Pistols' ? 'PISTOLS ONLY' : 'ALL WEAPONS'} · ENGAGED TARGETS ONLY`
+              : ` · ALL RANGED WEAPONS · UP TO ${selectedWeapon.range ?? '—'}"`}
           </strong>
           <button
             type="button"
