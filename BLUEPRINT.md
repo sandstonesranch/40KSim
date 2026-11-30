@@ -61,11 +61,14 @@ The backend and frontend are separate processes. The client calls `VITE_API_URL`
 Each active game has:
 
 - A random `game_id`.
+- A six-character alphanumeric `join_code` used by Player 2.
 - A server-owned `state` dictionary containing the authoritative `GameState`.
 - A player-faction map.
+- A Player 2 joined flag and WebSocket room keyed by `game_id`.
 - A lock for thread-safe action processing.
 - Pending combat state.
-- Turn-local advance rolls, model movement origins, melee/charge tracking, overwatch state, and heroic interventions.
+- Turn-local advance rolls, model movement origins, melee/charge tracking, and heroic interventions.
+- At the end of Movement, the server offers Overwatch before entering Shooting when an opposing unit moved and a legal firing option exists.
 - A last-used timestamp and automatic idle eviction.
 
 The server uses this `GameStore` as an in-memory session store. `MAX_ACTIVE_GAMES` is 500 and idle games expire after six hours. Restarting the backend loses all active sessions.
@@ -73,15 +76,17 @@ The server uses this `GameStore` as an in-memory session store. `MAX_ACTIVE_GAME
 The client follows this flow:
 
 1. It sends a roster and starts a game with `/api/engine/start-game`.
-2. The server creates a `GameSession`, builds the authoritative state, and returns `{ game_id, game_state }`.
-3. Subsequent requests send only `game_id` plus action-specific fields.
-4. FastAPI validates those fields against Pydantic models and rejects unexpected state fields.
-5. The server hydrates a rules object, executes the action, filters the result into allowed state fields, and stores a deep copy.
-6. The response contains the updated server state.
+2. The server creates a `GameSession`, builds the authoritative state, and returns `{ game_id, game_state, join_code }`.
+3. Player 2 submits the code to `/api/engine/join-game/{join_code}` and receives the same game and current state.
+4. Both clients connect to `/ws/game/{game_id}/{player_id}` for a state snapshot and broadcasts after successful actions.
+5. Subsequent action requests send only `game_id` plus action-specific fields.
+6. FastAPI validates those fields against Pydantic models and rejects unexpected state fields.
+7. The server hydrates a rules object, executes the action, filters the result into allowed state fields, and stores a deep copy.
+8. The HTTP response and connected clients receive the updated server state.
 
 The frontend never uses its local copy as permission to mutate. Examples include movement, Advance rolls, charge rolls, damage, combat rerolls, Army Rule activation, and secondary mission drawing.
 
-The combat pipeline also uses staged server state: pending hit/wound/save results are only revealed stage by stage, and a pending combat is committed if a later action is started. In a live multiplayer implementation, this structure must remain authoritative and session ownership/visibility must be enforced by player identity.
+The combat pipeline also uses staged server state: pending hit/wound/save results are only revealed stage by stage, and a pending combat is committed if a later action is started. Session ownership and action authorization still need to be enforced by player identity.
 
 ## 3. The Rules Engine (Current State)
 
@@ -107,7 +112,11 @@ Normal damage is applied by model, with each model's remaining wounds considered
 
 Battle-shock is based on half-strength and model-count, plus Leadership. Units below half strength are tested and may become battle-shocked. The Chaos Daemons Shadow of Chaos aura adds a Battle-shock-test bonus. Battle-shocked units do not contribute to objective control.
 
-Primary mission control is implemented as a server-side objective check at the end of the Command phase. The primary mission and mission-mode data include a disposition matrix and deployment-map-specific objectives, although some mission descriptions are explicitly placeholders.
+Battle-shock tests are triggered when fewer than half of a unit's starting models remain. A failed test sets the unit's Objective Control to 0 and prevents it from using Stratagems. At the unit's next Command phase it recovers if it passes the test or is no longer below half-strength.
+
+Both players gain 1 Command Point at the start of each Command phase, up to the existing 6 CP storage cap.
+
+Primary mission control is implemented as a server-side objective check at the end of the Command phase. Primary scoring is limited to 15 VP per player per battle round and 45 VP per player for the battle; Secondary VP is tracked separately from the Primary cap. The primary mission and mission-mode data include a disposition matrix and deployment-map-specific objectives, although some mission descriptions are explicitly placeholders.
 
 ### Cover and saves
 
@@ -378,11 +387,11 @@ The CSS is responsive and has reduced-height rows for normal and mobile layouts.
 
 ### Multiplayer
 
-- There is no multiplayer networking implementation.
-- Gameplay is hot-seat on one browser session.
-- `GameStore` is process memory only and is not shared across servers or workers.
-- There are no WebSockets, rooms, player authentication, authorization, reconnect, persistence, or server-side per-player state visibility.
-- The client can manipulate all hot-seat units according to the active player flags.
+- The backend creates six-character join codes, lets Player 2 join a game, and maintains WebSocket connections in process-local rooms keyed by `game_id`.
+- Connected clients receive a state snapshot; successful action responses are broadcast to both players.
+- Actions still use HTTP. Player identity is not authenticated or enforced against actions, so the join code and `player_id` path are not secure authorization.
+- `GameStore` and WebSocket rooms are process-local and are not shared across servers or workers.
+- There is no automatic client reconnect, persistent session storage, or server-side per-player state visibility.
 
 ### Rules completeness
 
@@ -408,19 +417,15 @@ The CSS is responsive and has reduced-height rows for normal and mobile layouts.
 
 ## 7. Immediate Next Steps
 
-### Move to Phase 3: Multiplayer / WebSockets
+### Phase 4: Multiplayer Follow-up
 
-1. Add explicit player identities and session membership.
-2. Add rooms/lobbies and game invitations.
-3. Replace raw `game_id` possession with authenticated ownership or access checks.
-4. Add WebSocket/SSE connections for server-pushed state and combat updates.
-5. Add reconnect and snapshot recovery.
-6. Persist `GameSession` state in Redis or PostgreSQL rather than process memory.
-7. Store pending combat, roll-off, turn tracking, and model movement origins in the shared session store.
-8. Add authoritative turn/active-player enforcement.
-9. Prevent player 2 from viewing or mutating hidden player 1 combat choices if UI secrecy is required.
-10. Add multi-worker-safe locks or database transaction/lease strategies.
-11. Add multiplayer test coverage for simultaneous actions and stale state.
+1. Authenticate player identities and authorize every game action against the connected role.
+2. Add automatic client reconnect and snapshot recovery.
+3. Persist `GameSession` state and join-code mappings in Redis or PostgreSQL.
+4. Store pending combat, roll-off, turn tracking, and model movement origins in shared session storage.
+5. Add authoritative turn/active-player enforcement and hidden-state visibility rules.
+6. Add multi-worker-safe locks or database transaction/lease strategies.
+7. Expand multiplayer tests to cover concurrent actions, reconnects, and stale state.
 
 ### Prepare for OVH deployment
 

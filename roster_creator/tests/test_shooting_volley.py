@@ -8,12 +8,12 @@ from fastapi import HTTPException
 from roster_creator.api import (
     ACTIVE_GAMES,
     EngineActionRequest,
-    EngineChargeRequest,
     EngineEndTurnRequest,
+    EngineMovementOverwatchRequest,
     app,
-    resolve_engine_charge,
+    resolve_engine_movement_overwatch,
 )
-from roster_creator.engine.state import BoardUnit, select_shooting_weapons
+from roster_creator.engine.state import BoardUnit, calculate_shooting, select_shooting_weapons
 
 BOLT_RIFLE = {"name": "Bolt rifle", "range": 24, "A": 2, "BS": 3, "S": 4, "AP": -1, "D": 1, "keywords": []}
 # A different BS from the rifle, so each weapon's own Hit target can be checked.
@@ -255,31 +255,67 @@ class TestWhichWeaponsFire:
 
 class TestOverwatch:
     def test_overwatch_fires_every_ranged_weapon(self):
-        charger = make_unit("charger", 1, x=10, current_wounds=20, max_wounds=20)
+        charger = make_unit(
+            "charger", 1, x=10, current_wounds=20, max_wounds=20, has_moved=True,
+        )
         defender = make_unit(
             "defender", 2, x=16,
             current_wounds=2, max_wounds=2, max_models=2, model_count=2,
             weapons=[dict(BOLT_RIFLE), dict(PLASMA_GUN), dict(CHAINSWORD)],
         )
-        request = EngineChargeRequest(
+        request = EngineMovementOverwatchRequest(
             turn=2,
-            phase="Charge",
+            phase="Overwatch",
             active_player=1,
             player_2_cp=1,
             player_1_units=[asdict(charger)],
             player_2_units=[asdict(defender)],
-            attacker_id="charger",
-            attacker_name="charger",
-            target_id="defender",
-            target_name="defender",
-            distance=0,
-            overwatch_decision="yes",
+            decision="yes",
+            shooter_id="defender",
+            target_id="charger",
         )
 
         with patch("roster_creator.engine.state.random.randint", return_value=6):
-            result = resolve_engine_charge(request)
+            result = resolve_engine_movement_overwatch(request)
 
         overwatch = result["overwatch_result"]
         assert overwatch["weapon_names"] == ["Bolt rifle", "Plasma gun"]
         # Overwatch hits only on 6s; every die is a 6, so all 6 attacks hit.
         assert overwatch["hits"] == 6
+
+    def test_torrent_still_needs_an_unmodified_six_for_overwatch(self):
+        charger = make_unit("charger", 1, x=10)
+        defender = make_unit(
+            "defender", 2, x=16,
+            current_wounds=1, max_wounds=1, max_models=1, model_count=1,
+        )
+
+        with patch("roster_creator.engine.state.random.randint", return_value=1):
+            result = calculate_shooting(
+                defender,
+                charger,
+                {**BOLT_RIFLE, "keywords": ["Torrent"]},
+                overwatch=True,
+            )
+
+        assert result["hit_rolls"] == [1, 1]
+        assert result["hits"] == 0
+
+    def test_overwatch_ignores_hit_modifiers(self):
+        charger = make_unit("charger", 1, x=10)
+        defender = make_unit(
+            "defender", 2, x=16,
+            current_wounds=1, max_wounds=1, max_models=1, model_count=1,
+        )
+
+        with patch("roster_creator.engine.state.random.randint", return_value=5):
+            result = calculate_shooting(
+                defender,
+                charger,
+                BOLT_RIFLE,
+                overwatch=True,
+                doctrina_imperative="Protector",
+            )
+
+        assert result["hit_results"] == [False, False]
+        assert "Protector Imperative: +1 to ranged Hit rolls" not in result["modifiers"]

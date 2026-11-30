@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
   type ErrorInfo,
+  type FormEvent,
   type ReactNode,
 } from 'react';
 import '../App.css';
@@ -71,6 +72,7 @@ type BoardUnit = {
   z?: number;
   current_wounds: number;
   max_wounds: number;
+  objective_control: number;
   movement: number;
   toughness: number;
   save: number;
@@ -234,16 +236,20 @@ type HeroicInterventionCandidate = {
 };
 
 type OverwatchPrompt = {
-  target: BoardUnit;
-  distance: number;
+  options: MovementOverwatchOption[];
+};
+
+type MovementOverwatchOption = {
+  shooter_id: string;
+  shooter_name: string;
+  target_id: string;
+  target_name: string;
 };
 
 type OverwatchReport = {
   shooter_name: string;
-  charging_name: string;
+  target_name: string;
   result: CombatResult;
-  target: BoardUnit;
-  chargingUnitDestroyed: boolean;
 };
 
 type GrenadeResult = {
@@ -256,7 +262,7 @@ type GrenadeResult = {
   target_current_wounds: number;
 };
 
-type GamePhase = 'Deployment' | 'Command' | 'Movement' | 'Shooting' | 'Charge' | 'Fight';
+type GamePhase = 'Deployment' | 'Command' | 'Movement' | 'Overwatch' | 'Shooting' | 'Charge' | 'Fight';
 type MissionMode = 'Matched Play' | 'Open Play';
 
 type SecondaryMissionCard = {
@@ -312,10 +318,13 @@ export type GameState = {
   player_2_units: BoardUnit[];
   player_1_vp: number;
   player_2_vp: number;
+  player_1_primary_vp: number;
+  player_2_primary_vp: number;
   player_1_cp: number;
   player_2_cp: number;
   deployment_map: DeploymentMap;
   primary_mission: string;
+  player_2_primary_mission: string;
   mission_mode: MissionMode;
   player_1_force_disposition: string;
   player_2_force_disposition: string;
@@ -397,7 +406,13 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
 // The server owns the game. Every engine response carries its authoritative state.
-type EngineResponse = { game_id: string; game_state: GameState };
+type EngineResponse = {
+  game_id: string;
+  game_state: GameState;
+  join_code?: string;
+  player_id?: number;
+  player_2_joined?: boolean;
+};
 
 function isEngineResponse(value: unknown): value is EngineResponse {
   return typeof value === 'object'
@@ -478,7 +493,6 @@ const demoRoster1: EngineRosterPayload = {
 const PRESET_ORK_ROSTER: EngineRosterPayload = {
   faction_id: 'orks',
   detachment_id: 'none',
-  force_disposition: 'Purge the Foe',
   points_limit: 500,
   points_adjustment: 30,
   entries: [
@@ -703,14 +717,25 @@ function describeWeaponBreakdown(result: CombatResult) {
 export default function GameBoard() {
   const [gameState, setGameState] = useState<GameState | null>(null);
   const [gameId, setGameId] = useState<string | null>(null);
+  const [playerId, setPlayerId] = useState<1 | 2>(1);
+  const [joinCode, setJoinCode] = useState('');
+  const [joinCodeInput, setJoinCodeInput] = useState('');
+  const [player2Joined, setPlayer2Joined] = useState(false);
+  const [isJoiningGame, setIsJoiningGame] = useState(false);
+  const [joinError, setJoinError] = useState<string | null>(null);
+  const [webSocketStatus, setWebSocketStatus] = useState<'disconnected' | 'connecting' | 'connected'>('disconnected');
   // Async handlers read the id from here so they never send an outdated one.
   const gameIdRef = useRef<string | null>(null);
+  const gameSocketRef = useRef<WebSocket | null>(null);
 
   function startSession(body: unknown, fallback: string) {
     if (!isEngineResponse(body)) throw new Error(getErrorDetail(body, fallback));
     gameIdRef.current = body.game_id;
     setGameId(body.game_id);
     setGameState(body.game_state);
+    if (typeof body.join_code === 'string') setJoinCode(body.join_code);
+    if (typeof body.player_id === 'number') setPlayerId(body.player_id === 2 ? 2 : 1);
+    if (typeof body.player_2_joined === 'boolean') setPlayer2Joined(body.player_2_joined);
     return body.game_state;
   }
 
@@ -737,7 +762,8 @@ export default function GameBoard() {
   const [missionData, setMissionData] = useState<MissionData | null>(null);
   const [playerRoster, setPlayerRoster] = useState<EngineRosterPayload | null>(null);
   const [factionRules, setFactionRules] = useState<Record<string, FactionRule>>({});
-  const [selectedMission, setSelectedMission] = useState('Take and Hold');
+  const [selectedMission, setSelectedMission] = useState('');
+  const [selectedPlayer2Mission, setSelectedPlayer2Mission] = useState('');
   const [missionMode, setMissionMode] = useState<MissionMode>('Matched Play');
   const [isDrawingPrimaryMission, setIsDrawingPrimaryMission] = useState(false);
   const [selectedDeploymentMap, setSelectedDeploymentMap] = useState<DeploymentMap>('Dawn of War');
@@ -745,7 +771,7 @@ export default function GameBoard() {
   const [isFinishingDeployment, setIsFinishingDeployment] = useState(false);
   const [viewedBriefingItem, setViewedBriefingItem] = useState<BriefingItem>({
     type: 'mission',
-    id: 'take-and-hold',
+    id: '',
   });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -764,6 +790,8 @@ export default function GameBoard() {
   const [isResolvingHeroicIntervention, setIsResolvingHeroicIntervention] = useState(false);
   const [overwatchPrompt, setOverwatchPrompt] = useState<OverwatchPrompt | null>(null);
   const [overwatchReport, setOverwatchReport] = useState<OverwatchReport | null>(null);
+  const [selectedOverwatchOption, setSelectedOverwatchOption] = useState('');
+  const [isResolvingOverwatch, setIsResolvingOverwatch] = useState(false);
   const [isResolvingCharge, setIsResolvingCharge] = useState(false);
   const [fateDieForCharge, setFateDieForCharge] = useState<number | null>(null);
   const [isSpendingResource, setIsSpendingResource] = useState(false);
@@ -969,6 +997,7 @@ export default function GameBoard() {
   const viewedItem = viewedMission
     ?? missions[0]
     ?? { name: 'Mission details unavailable', desc: '' };
+  const player2Mission = missions.find(mission => mission.name === selectedPlayer2Mission);
 
   useEffect(() => {
     const logContainer = combatLogContainerRef.current;
@@ -1083,20 +1112,32 @@ export default function GameBoard() {
     setIsDrawingPrimaryMission(true);
     setError(null);
     try {
+      const player1Disposition = playerRoster.force_disposition
+        ?? gameState?.player_1_force_disposition;
+      const player2Disposition = gameState?.player_2_force_disposition;
+      if (!player1Disposition || !player2Disposition) {
+        throw new Error('Force disposition data is unavailable.');
+      }
       const response = await fetch(`${API_URL}/api/engine/primary-mission`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           mission_mode: mode,
-          player_1_force_disposition: playerRoster.force_disposition ?? 'Take and Hold',
-          player_2_force_disposition: PRESET_ORK_ROSTER.force_disposition ?? 'Purge the Foe',
+          player_1_force_disposition: player1Disposition,
+          player_2_force_disposition: player2Disposition,
         }),
       });
       const body: unknown = await response.json().catch(() => null);
-      if (!response.ok || !isRecord(body) || typeof body.primary_mission !== 'string') {
+      if (
+        !response.ok
+        || !isRecord(body)
+        || typeof body.primary_mission !== 'string'
+        || typeof body.player_2_primary_mission !== 'string'
+      ) {
         throw new Error(getErrorDetail(body, `Mission generation failed with status ${response.status}.`));
       }
       setSelectedMission(body.primary_mission);
+      setSelectedPlayer2Mission(body.player_2_primary_mission);
       const missionId = Object.entries(missionData?.primary ?? {})
         .find(([, mission]) => mission.name === body.primary_mission)?.[0];
       if (missionId) setViewedBriefingItem({ type: 'mission', id: missionId });
@@ -1114,28 +1155,30 @@ export default function GameBoard() {
   }
 
   async function beginDeployment() {
-    if (!playerRoster || isStartingDeployment) return;
+    if (!playerRoster || !gameIdRef.current || isStartingDeployment) return;
 
     setIsStartingDeployment(true);
     setError(null);
     try {
-      const response = await fetch(`${API_URL}/api/engine/start-game`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          roster_1: playerRoster,
-          roster_2: PRESET_ORK_ROSTER,
-          deployment_map: selectedDeploymentMap,
-          mission_mode: missionMode,
-          primary_mission: missionMode === 'Open Play' ? selectedMission : null,
-        }),
-      });
+      const currentGameId = gameIdRef.current;
+      const response = await fetch(
+        `${API_URL}/api/engine/configure-game/${encodeURIComponent(currentGameId)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            deployment_map: selectedDeploymentMap,
+            mission_mode: missionMode,
+            primary_mission: missionMode === 'Open Play' ? selectedMission : null,
+          }),
+        },
+      );
       const body: unknown = await response.json().catch(() => null);
-      if (!response.ok) {
+      if (!response.ok || !isEngineResponse(body)) {
         throw new Error(getErrorDetail(body, `Game setup failed with status ${response.status}.`));
       }
 
-      startSession(body, 'Game setup returned no game.');
+      setGameState(body.game_state);
       setRollOffState(null);
       setShowSetup(false);
       setShowRollOffModal(true);
@@ -1147,6 +1190,43 @@ export default function GameBoard() {
       setError(requestError instanceof Error ? requestError.message : 'Could not begin deployment.');
     } finally {
       setIsStartingDeployment(false);
+    }
+  }
+
+  async function joinExistingGame(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (isJoiningGame) return;
+    const code = joinCodeInput.trim().toUpperCase();
+    setJoinError(null);
+    setIsJoiningGame(true);
+    try {
+      const response = await fetch(
+        `${API_URL}/api/engine/join-game/${encodeURIComponent(code)}`,
+        { method: 'POST' },
+      );
+      const body: unknown = await response.json().catch(() => null);
+      if (!response.ok || !isEngineResponse(body) || body.player_id !== 2) {
+        throw new Error(getErrorDetail(body, `Could not join the game (status ${response.status}).`));
+      }
+
+      const joinedState = startSession(body, 'Join game returned no game.');
+      setPlayerId(2);
+      setPlayer2Joined(true);
+      setSelectedMission(joinedState.primary_mission);
+      setSelectedPlayer2Mission(joinedState.player_2_primary_mission);
+      setMissionMode(joinedState.mission_mode);
+      setSelectedDeploymentMap(joinedState.deployment_map);
+      const missionId = Object.entries(missionData?.primary ?? {})
+        .find(([, mission]) => mission.name === joinedState.primary_mission)?.[0];
+      if (missionId) setViewedBriefingItem({ type: 'mission', id: missionId });
+      setRollOffState(null);
+      setShowRollOffModal(false);
+      setShowSetup(false);
+    } catch (requestError) {
+      console.error('Failed to join game', requestError);
+      setJoinError(requestError instanceof Error ? requestError.message : 'Could not join the game.');
+    } finally {
+      setIsJoiningGame(false);
     }
   }
 
@@ -1238,9 +1318,13 @@ export default function GameBoard() {
         gameIdRef.current = gameBody.game_id;
         setGameId(gameBody.game_id);
         setGameState(initialState);
+        setJoinCode(gameBody.join_code ?? '');
+        setPlayerId(1);
+        setPlayer2Joined(gameBody.player_2_joined === true);
         setMissionData(loadedMissionData);
         setFactionRules(loadedFactionRules);
         setSelectedMission(initialState.primary_mission);
+        setSelectedPlayer2Mission(initialState.player_2_primary_mission);
         setMissionMode(initialState.mission_mode);
         setSelectedDeploymentMap(initialState.deployment_map);
         const selectedMissionId = Object.entries(loadedMissionData.primary)
@@ -1260,6 +1344,57 @@ export default function GameBoard() {
 
     return () => controller.abort();
   }, []);
+
+  useEffect(() => {
+    if (!gameId) return;
+
+    let socket: WebSocket;
+    try {
+      const base = new URL(API_URL || 'http://localhost:8000', window.location.href);
+      base.protocol = base.protocol === 'https:' ? 'wss:' : 'ws:';
+      socket = new WebSocket(
+        new URL(
+          `/ws/game/${encodeURIComponent(gameId)}/${playerId}`,
+          base,
+        ),
+      );
+    } catch (socketError) {
+      console.error('Could not create the game WebSocket connection.', socketError);
+      setWebSocketStatus('disconnected');
+      return;
+    }
+
+    gameSocketRef.current = socket;
+    setWebSocketStatus('connecting');
+    socket.onopen = () => {
+      if (gameSocketRef.current === socket) setWebSocketStatus('connected');
+    };
+    socket.onmessage = event => {
+      let message: unknown;
+      try {
+        message = JSON.parse(String(event.data));
+      } catch (parseError) {
+        console.error('Received an invalid WebSocket game update.', parseError);
+        return;
+      }
+      if (!isRecord(message)) return;
+      if (typeof message.player_2_joined === 'boolean') {
+        setPlayer2Joined(message.player_2_joined);
+      }
+      if (isEngineResponse(message)) setGameState(message.game_state);
+    };
+    socket.onerror = event => {
+      console.error('The game WebSocket connection failed.', event);
+    };
+    socket.onclose = () => {
+      if (gameSocketRef.current === socket) setWebSocketStatus('disconnected');
+    };
+
+    return () => {
+      if (gameSocketRef.current === socket) gameSocketRef.current = null;
+      socket.close();
+    };
+  }, [gameId, playerId]);
 
   const units = gameState ? [...gameState.player_1_units, ...gameState.player_2_units] : [];
   const selectedTransportPassengers = selectedUnit
@@ -1336,7 +1471,18 @@ export default function GameBoard() {
     const action = phaseActions[nextPhase];
     if (!action) return;
     try {
-      await engineAction(action);
+      const result = await engineAction<{
+        overwatch_prompt?: boolean;
+        overwatch_options?: MovementOverwatchOption[];
+      }>(action);
+      if (action === 'start-shooting' && result.overwatch_prompt) {
+        const options = result.overwatch_options ?? [];
+        setOverwatchPrompt({ options });
+        setSelectedOverwatchOption(
+          options[0] ? `${options[0].shooter_id}:${options[0].target_id}` : '',
+        );
+        return;
+      }
     } catch (requestError) {
       console.error(`Failed to start the ${nextPhase} phase`, requestError);
       setError(requestError instanceof Error ? requestError.message : `Could not start the ${nextPhase} phase.`);
@@ -2184,10 +2330,7 @@ export default function GameBoard() {
     setTargetingWarning(null);
   }
 
-  async function resolveChargeAgainst(
-    target: BoardUnit,
-    overwatchDecision: 'pending' | 'yes' | 'no' = 'pending',
-  ) {
+  async function resolveChargeAgainst(target: BoardUnit) {
     if (!chargeUnit || !gameState || isResolvingCharge) return;
 
     // Shown in the charge log; the server measures the same closest-model gap.
@@ -2196,74 +2339,19 @@ export default function GameBoard() {
     setTargetingWarning(null);
     setError(null);
     try {
-      // The server measures the distance and uses the die it reserved.
       const result = await engineAction<{
-        overwatch_prompt: boolean;
-        overwatch_result?: CombatResult | null;
         charge_result?: ChargeResult | null;
         heroic_intervention_candidates?: HeroicInterventionCandidate[];
         secondary_objectives_completed?: SecondaryObjectiveCompletion[];
       }>('charge', {
         attacker_id: chargeUnit.instance_id,
         target_id: target.instance_id,
-        overwatch_decision: overwatchDecision,
         use_reserved_die: fateDieForCharge !== null,
       });
-      if (result.overwatch_prompt) {
-        setOverwatchPrompt({ target, distance });
-        return;
-      }
-      // An Overwatch reaction comes first, so keep the reserved die for the charge roll.
       if (result.charge_result) setFateDieForCharge(null);
 
       logCultAmbushes(result.game_state);
       reportSecondaryObjectiveCompletions(result.secondary_objectives_completed);
-      setOverwatchPrompt(null);
-      if (result.overwatch_result && !result.charge_result) {
-        showCombatVisuals(result.overwatch_result, target, chargeUnit);
-        const damageApplied = Math.min(
-          chargeUnit.current_wounds,
-          result.overwatch_result.damage,
-        );
-        if (damageApplied > 0) {
-          setDamageEffect({
-            id: ++combatVisualIdRef.current,
-            x: chargeUnit.x,
-            y: chargeUnit.y,
-            amount: damageApplied,
-            unitName: chargeUnit.name,
-            team: chargeUnit.team,
-            died: result.game_state.player_1_units
-              .concat(result.game_state.player_2_units)
-              .every(unit => unit.instance_id !== chargeUnit.instance_id),
-          });
-        }
-        appendCombatLog(
-          'Shooting',
-          `${target.name} fired Overwatch at ${chargeUnit.name}. `
-            + `${result.overwatch_result.hits} Hits, ${result.overwatch_result.wounds} Wounds, `
-            + `${result.overwatch_result.failed_saves} Failed Saves. `
-            + `${result.overwatch_result.damage} damage dealt.`,
-        );
-        if (result.overwatch_result.damage > 0) {
-          appendCombatLog(
-            'Damage',
-            `${chargeUnit.name} took ${result.overwatch_result.damage} damage from Overwatch.`,
-          );
-        }
-        setOverwatchReport({
-          shooter_name: target.name,
-          charging_name: chargeUnit.name,
-          result: result.overwatch_result,
-          target,
-          chargingUnitDestroyed: !result.game_state.player_1_units
-            .concat(result.game_state.player_2_units)
-            .some(unit => unit.instance_id === chargeUnit.instance_id
-              && unit.current_wounds > 0
-              && !unit.is_in_reserves),
-        });
-        return;
-      }
       if (!result.charge_result) {
         throw new Error('Charge response did not include a charge result.');
       }
@@ -2284,7 +2372,7 @@ export default function GameBoard() {
           ? `${chargeUnit.name} charged ${target.name}: ${resolvedCharge.success ? 'successful' : 'failed'} `
             + `(${resolvedCharge.rolls[0]} + ${resolvedCharge.rolls[1]} = ${resolvedCharge.total}; `
             + `${Math.max(0, distance - 2).toFixed(1)}" to reach Engagement Range).`
-          : `${chargeUnit.name} could not complete its charge against ${target.name} after Overwatch destroyed it.`,
+          : `${chargeUnit.name} could not complete its charge against ${target.name}.`,
       );
       setChargeUnit(null);
     } catch (requestError) {
@@ -2292,6 +2380,77 @@ export default function GameBoard() {
       setError(requestError instanceof Error ? requestError.message : 'Could not resolve the charge.');
     } finally {
       setIsResolvingCharge(false);
+    }
+  }
+
+  async function resolveMovementOverwatch(decision: 'yes' | 'no') {
+    if (!overwatchPrompt || !gameState || isResolvingOverwatch) return;
+    const option = overwatchPrompt.options.find(
+      candidate => `${candidate.shooter_id}:${candidate.target_id}` === selectedOverwatchOption,
+    );
+    if (decision === 'yes' && !option) return;
+
+    setIsResolvingOverwatch(true);
+    setError(null);
+    try {
+      const result = await engineAction<{
+        overwatch_result?: CombatResult | null;
+        secondary_objectives_completed?: SecondaryObjectiveCompletion[];
+      }>('resolve-overwatch', {
+        decision,
+        ...(decision === 'yes' && option
+          ? { shooter_id: option.shooter_id, target_id: option.target_id }
+          : {}),
+      });
+      setOverwatchPrompt(null);
+      setSelectedOverwatchOption('');
+      setSelectedUnit(null);
+      setSelectedWeapon(null);
+      setTargetingWarning(null);
+      setChargeUnit(null);
+      setFightUnit(null);
+      setChargeResolution(null);
+      setMovingUnit(null);
+      setDeploymentUnit(null);
+      setAttackingUnit(null);
+      setAttackWeapon(null);
+      setTargetUnit(null);
+      setCombatResult(null);
+      setCombatError(null);
+      reportSecondaryObjectiveCompletions(result.secondary_objectives_completed);
+      if (!option || !result.overwatch_result) return;
+
+      const shooter = gameState.player_1_units
+        .concat(gameState.player_2_units)
+        .find(unit => unit.instance_id === option.shooter_id);
+      const target = gameState.player_1_units
+        .concat(gameState.player_2_units)
+        .find(unit => unit.instance_id === option.target_id);
+      if (!shooter || !target) return;
+      showCombatVisuals(result.overwatch_result, shooter, target);
+      appendCombatLog(
+        'Shooting',
+        `${shooter.name} fired Overwatch at ${target.name}. `
+          + `${result.overwatch_result.hits} Hits, ${result.overwatch_result.wounds} Wounds, `
+          + `${result.overwatch_result.failed_saves} Failed Saves. `
+          + `${result.overwatch_result.damage} damage dealt.`,
+      );
+      if (result.overwatch_result.damage > 0) {
+        appendCombatLog(
+          'Damage',
+          `${target.name} took ${result.overwatch_result.damage} damage from Overwatch.`,
+        );
+      }
+      setOverwatchReport({
+        shooter_name: shooter.name,
+        target_name: target.name,
+        result: result.overwatch_result,
+      });
+    } catch (requestError) {
+      console.error('Failed to resolve Movement-phase Overwatch', requestError);
+      setError(requestError instanceof Error ? requestError.message : 'Could not resolve Overwatch.');
+    } finally {
+      setIsResolvingOverwatch(false);
     }
   }
 
@@ -2744,12 +2903,13 @@ export default function GameBoard() {
       appendCombatLog(
         'Shooting',
         `${attacker.name} used Grenades on ${target.name}: `
-          + `${result.grenade_result.rolls.length} rolls (${result.grenade_result.rolls.join(', ') || 'none'}), `
+          + `${result.grenade_result.rolls.length} dice rolled (${result.grenade_result.rolls.join(', ')}), `
           + `${result.grenade_result.mortal_wounds} Mortal Wounds, `
           + `${result.grenade_result.damage} damage after Feel No Pain.`,
       );
       setStratagemToast(
-        `Grenades inflicted ${result.grenade_result.mortal_wounds} Mortal Wounds `
+        `Grenades: ${result.grenade_result.rolls.length} dice (${result.grenade_result.rolls.join(', ')}); `
+          + `${result.grenade_result.mortal_wounds} Mortal Wounds `
           + `(${result.grenade_result.damage} damage after Feel No Pain).`,
       );
     } catch (requestError) {
@@ -2976,7 +3136,22 @@ export default function GameBoard() {
       <div className="game-board-status" aria-live="polite">
         {loading && <p>INITIALIZING BATTLEFIELD DATA...</p>}
         {error && <p role="alert">COGITATOR ERROR: {error}</p>}
+        {gameId && !showSetup && joinCode && (
+          <p className="game-room-status">
+            ROOM <strong>{joinCode}</strong> · PLAYER {playerId} · {webSocketStatus.toUpperCase()}
+          </p>
+        )}
       </div>
+
+      {gameState && playerId === 1 && !player2Joined && !showSetup && !showRollOffModal && (
+        <div className="game-room-wait-overlay" role="status" aria-live="polite">
+          <section className="game-room-wait-card">
+            <h2>Waiting for Player 2 to join...</h2>
+            <p>Share this game code with your opponent:</p>
+            <strong>{joinCode}</strong>
+          </section>
+        </div>
+      )}
 
       {showSetup && gameState && (
         <div className="game-setup-overlay">
@@ -2989,8 +3164,9 @@ export default function GameBoard() {
             <span className="game-inspector-kicker">MISSION CONTROL // PRE-BATTLE TRANSMISSION</span>
             <h2 id="game-setup-title">PRE-GAME BRIEFING</h2>
             <p className="game-setup-intro">
-              Confirm the generated primary mission and deployment map. Matched Play uses the current placeholder
-              disposition matrix; Open Play rolls on the five-mission table. Secondary missions are drawn during each Command phase.
+              Confirm the primary missions and deployment map. Matched Play missions are resolved from both players'
+              Force Dispositions in the mission dataset. Open Play draws from the primary mission cards.
+              Secondary missions are drawn during each Command phase.
             </p>
 
             <label className="game-deployment-map-select">
@@ -3026,9 +3202,15 @@ export default function GameBoard() {
                     </select>
                   </label>
                   <p className="game-briefing-selected-note">
-                    Player 1: {playerRoster?.force_disposition ?? 'Take and Hold'}
-                    {' · '}Player 2: {PRESET_ORK_ROSTER.force_disposition ?? 'Purge the Foe'}
+                    Player 1: {playerRoster?.force_disposition ?? gameState?.player_1_force_disposition}
+                    {' · '}Player 2: {gameState?.player_2_force_disposition}
                   </p>
+                  {joinCode && (
+                    <p className="game-room-share-code">
+                      {player2Joined ? 'Player 2 has joined.' : 'Share room code with Player 2:'}
+                      {!player2Joined && <> <strong>{joinCode}</strong></>}
+                    </p>
+                  )}
                   {missionMode === 'Open Play' && (
                     <button
                       type="button"
@@ -3047,23 +3229,50 @@ export default function GameBoard() {
                     You will be prompted to draw two cards at the start of your Command phase.
                   </p>
                 </section>
+
+                <section className="game-briefing-file-section" aria-labelledby="join-game-heading">
+                  <h3 id="join-game-heading">JOIN AN EXISTING GAME</h3>
+                  <form className="game-room-join-form" onSubmit={event => void joinExistingGame(event)}>
+                    <label className="game-deployment-map-select">
+                      <span>6-CHARACTER JOIN CODE</span>
+                      <input
+                        autoComplete="off"
+                        maxLength={6}
+                        pattern="[A-Za-z0-9]{6}"
+                        required
+                        value={joinCodeInput}
+                        onChange={event => setJoinCodeInput(event.currentTarget.value)}
+                      />
+                    </label>
+                    <button className="game-draw-mission" type="submit" disabled={isJoiningGame}>
+                      {isJoiningGame ? 'JOINING GAME...' : 'JOIN GAME'}
+                    </button>
+                  </form>
+                  {joinError && <p role="alert">{joinError}</p>}
+                </section>
               </div>
 
               <aside className="game-briefing-details" aria-live="polite" aria-label="Mission and objective details">
                 <span className="game-inspector-kicker">
                   {missionMode === 'Matched Play' ? 'MATCHED PLAY MISSION' : 'OPEN PLAY MISSION'}
                 </span>
-                <h3>{viewedItem.name}</h3>
+                <h3>PLAYER 1: {viewedItem.name}</h3>
                 {missionMode === 'Matched Play' && (
                   <p className="game-briefing-disposition-note">
                     Matched Play missions are determined by the combination of both players' Force Dispositions.
                   </p>
                 )}
                 <p>{viewedItem.desc}</p>
+                {selectedPlayer2Mission && selectedPlayer2Mission !== viewedItem.name && (
+                  <>
+                    <h3>PLAYER 2: {player2Mission?.name ?? selectedPlayer2Mission}</h3>
+                    <p>{player2Mission?.desc ?? 'Mission description unavailable.'}</p>
+                  </>
+                )}
                 <span className="game-briefing-selected-note">
                   {missionMode === 'Matched Play'
-                    ? 'GENERATED FROM BOTH FORCE DISPOSITIONS'
-                    : 'DRAWN FROM THE OPEN PLAY MISSION TABLE'}
+                    ? 'LOADED FROM THE WH40KDC MISSION MATCHUPS'
+                    : 'DRAWN FROM THE WH40KDC PRIMARY MISSION CARDS'}
                 </span>
               </aside>
             </div>
@@ -3200,6 +3409,9 @@ export default function GameBoard() {
             <div className={`game-metric game-metric-player-one${gameState.active_player === 1 ? ' active' : ''}`}>
               <span>PLAYER 1: {getFactionDisplayName(playerRoster?.faction_id ?? demoRoster1.faction_id)} · VP</span>
               <strong>{gameState.player_1_vp}</strong>
+              <span className="game-metric-adjustment">
+                PRIMARY {gameState.player_1_primary_vp}/45 · {gameState.player_1_cp} CP
+              </span>
             </div>
             <div className={`game-metric game-metric-player-two${gameState.active_player === 2 ? ' active' : ''}`}>
               <span>
@@ -3210,6 +3422,9 @@ export default function GameBoard() {
                 {PRESET_ORK_DATASET_POINTS} DATA + {PRESET_ORK_ROSTER.points_adjustment} CUSTOM HOUSE RULE
               </span>
               <strong>{gameState.player_2_vp}</strong>
+              <span className="game-metric-adjustment">
+                PRIMARY {gameState.player_2_primary_vp}/45 · {gameState.player_2_cp} CP
+              </span>
             </div>
             <div className={`game-active-player ${actionPlayer === 1 ? 'player-one-active' : 'player-two-active'}`}>
               {gameState.phase === 'Fight'
@@ -4111,7 +4326,7 @@ export default function GameBoard() {
                 )}
                 {combatResult.devastating_wounds > 0 && (
                   <p className="game-combat-keyword-note">
-                    {combatResult.devastating_wounds} Critical Wound(s) trigger Devastating Wounds.
+                    Devastating Wounds: Mortal Wounds inflicted, skipping saves.
                   </p>
                 )}
                 {renderCombatDice('wound')}
@@ -4309,23 +4524,40 @@ export default function GameBoard() {
               Use Fire Overwatch? (1 CP)
             </h2>
             <p>
-              Player {overwatchPrompt.target.team}: {overwatchPrompt.target.name} can fire at the charging {chargeUnit?.name}.
-              Overwatch hits only on unmodified 6s. The charge roll will happen after the attack resolves.
+              Player {gameState ? 3 - gameState.active_player : ''} may fire at a unit that just moved.
+              Overwatch hits only on unmodified 6s.
             </p>
+            <label>
+              Firing unit and target
+              <select
+                value={selectedOverwatchOption}
+                onChange={event => setSelectedOverwatchOption(event.target.value)}
+                disabled={isResolvingOverwatch}
+              >
+                {overwatchPrompt.options.map(option => (
+                  <option
+                    key={`${option.shooter_id}:${option.target_id}`}
+                    value={`${option.shooter_id}:${option.target_id}`}
+                  >
+                    {option.shooter_name} → {option.target_name}
+                  </option>
+                ))}
+              </select>
+            </label>
             <div className="game-overwatch-actions">
               <button
                 type="button"
-                disabled={isResolvingCharge}
-                onClick={() => void resolveChargeAgainst(overwatchPrompt.target, 'yes')}
+                disabled={isResolvingOverwatch}
+                onClick={() => void resolveMovementOverwatch('yes')}
               >
-                {isResolvingCharge ? 'RESOLVING...' : 'YES · SPEND 1 CP'}
+                {isResolvingOverwatch ? 'RESOLVING...' : 'YES · SPEND 1 CP'}
               </button>
               <button
                 type="button"
-                disabled={isResolvingCharge}
-                onClick={() => void resolveChargeAgainst(overwatchPrompt.target, 'no')}
+                disabled={isResolvingOverwatch}
+                onClick={() => void resolveMovementOverwatch('no')}
               >
-                NO · ROLL CHARGE
+                NO · BEGIN SHOOTING
               </button>
             </div>
           </section>
@@ -4341,7 +4573,7 @@ export default function GameBoard() {
           >
             <span className="game-inspector-kicker">COGITATOR // OVERWATCH RESOLUTION</span>
             <h2 id="game-overwatch-result-title">FIRE OVERWATCH</h2>
-            <p>{overwatchReport.shooter_name} fired at the charging {overwatchReport.charging_name}.</p>
+            <p>{overwatchReport.shooter_name} fired at {overwatchReport.target_name}.</p>
             <h3>HIT ROLLS · {overwatchReport.result.hits} HITS</h3>
             <div className="game-dice-row game-charge-dice">
               {overwatchReport.result.hit_rolls.map((roll, index) => (
@@ -4356,14 +4588,9 @@ export default function GameBoard() {
             <p>{overwatchReport.result.log} DAMAGE: {overwatchReport.result.damage}</p>
             <button
               type="button"
-              onClick={() => {
-                setOverwatchReport(null);
-                void resolveChargeAgainst(overwatchReport.target, 'no');
-              }}
+              onClick={() => setOverwatchReport(null)}
             >
-              {overwatchReport.chargingUnitDestroyed
-                ? 'CONTINUE'
-                : 'CONTINUE TO CHARGE ROLL'}
+              CONTINUE TO SHOOTING
             </button>
           </section>
         </div>

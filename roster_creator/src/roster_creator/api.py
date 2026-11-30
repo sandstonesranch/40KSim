@@ -1,18 +1,19 @@
+import asyncio
 import copy
 import json
 import logging
 import math
 import random
 import re
+import threading
 from dataclasses import asdict as dataclass_asdict
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, List, Literal, Optional
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from wh40kdc import Dataset
 from .mathhammer import Context, Target, expected_damage, profile_from_dataset
 from .validator import (
     Roster,
@@ -31,7 +32,11 @@ from .engine.state import (
     ChoiceArmyRule,
     FACTION_RULES,
     FORCE_DISPOSITIONS,
+    DEFAULT_PLAYER_1_DISPOSITION,
+    DEFAULT_PLAYER_2_DISPOSITION,
+    DEFAULT_PRIMARY_MISSION,
     GameState,
+    MISSION_DATASET,
     MISSION_MATRIX,
     MISSION_DATA,
     PRIMARY_MISSION_NAMES,
@@ -190,8 +195,87 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-ds = Dataset.embedded()
+ds = MISSION_DATASET
 logger = logging.getLogger(__name__)
+
+
+class ConnectionManager:
+    def __init__(self) -> None:
+        self.active_connections: dict[
+            str, dict[int, tuple[WebSocket, asyncio.AbstractEventLoop]]
+        ] = {}
+        self._lock = threading.Lock()
+
+    async def connect(self, websocket: WebSocket, game_id: str, player_id: int) -> None:
+        await websocket.accept()
+        loop = asyncio.get_running_loop()
+        with self._lock:
+            players = self.active_connections.setdefault(game_id, {})
+            previous = players.get(player_id)
+            players[player_id] = (websocket, loop)
+        if previous is not None:
+            try:
+                await previous[0].close(code=4001, reason="Player reconnected.")
+            except (OSError, RuntimeError, WebSocketDisconnect):
+                logger.debug("Previous WebSocket for game %s player %s was already closed", game_id, player_id)
+
+    def disconnect(self, game_id: str, player_id: int, websocket: WebSocket) -> bool:
+        with self._lock:
+            players = self.active_connections.get(game_id)
+            connection = players.get(player_id) if players is not None else None
+            if connection is None or connection[0] is not websocket:
+                return False
+            del players[player_id]
+            if not players:
+                del self.active_connections[game_id]
+            return True
+
+    def is_connected(self, game_id: str, player_id: int) -> bool:
+        with self._lock:
+            return player_id in self.active_connections.get(game_id, {})
+
+    def broadcast_to_game(self, game_id: str, message: dict[str, Any]) -> None:
+        with self._lock:
+            connections = list(self.active_connections.get(game_id, {}).items())
+        for player_id, (websocket, loop) in connections:
+            if not loop.is_running():
+                continue
+            try:
+                future = asyncio.run_coroutine_threadsafe(
+                    websocket.send_json(message),
+                    loop,
+                )
+            except RuntimeError:
+                logger.warning(
+                    "Could not schedule WebSocket broadcast for game %s player %s",
+                    game_id,
+                    player_id,
+                    exc_info=True,
+                )
+                continue
+            future.add_done_callback(
+                lambda result, room_id=game_id, room_player_id=player_id:
+                    self._log_broadcast_failure(room_id, room_player_id, result)
+            )
+
+    @staticmethod
+    def _log_broadcast_failure(
+        game_id: str,
+        player_id: int,
+        result: Any,
+    ) -> None:
+        try:
+            result.result()
+        except (OSError, RuntimeError, WebSocketDisconnect):
+            logger.warning(
+                "WebSocket broadcast failed for game %s player %s",
+                game_id,
+                player_id,
+                exc_info=True,
+            )
+
+
+manager = ConnectionManager()
 
 
 def asdict(instance: Any) -> dict[str, Any]:
@@ -579,7 +663,7 @@ class RosterData(BaseModel):
     entries: List[EntryData]
     detachments: List[str] = Field(default_factory=list)
     subfaction: Optional[str] = None
-    force_disposition: str = "Take and Hold"
+    force_disposition: str = DEFAULT_PLAYER_1_DISPOSITION
 
 
 def roster_from_data(roster_data: RosterData) -> Roster:
@@ -649,6 +733,16 @@ class EngineStartGameRequest(BaseModel):
     player_1_secondaries: list[str] = Field(default_factory=list)
 
 
+class EngineGameSetupRequest(BaseModel):
+    deployment_map: Literal[
+        "Dawn of War",
+        "Hammer and Anvil",
+        "Search and Destroy",
+    ]
+    mission_mode: Literal["Matched Play", "Open Play"]
+    primary_mission: str | None = None
+
+
 class PrimaryMissionRequest(BaseModel):
     mission_mode: Literal["Matched Play", "Open Play"]
     player_1_force_disposition: str
@@ -691,6 +785,8 @@ class EngineEndTurnRequest(BaseModel):
     player_2_units: list[dict[str, Any]]
     player_1_vp: int = Field(default=0, ge=0, le=100)
     player_2_vp: int = Field(default=0, ge=0, le=100)
+    player_1_primary_vp: int = Field(default=0, ge=0, le=45)
+    player_2_primary_vp: int = Field(default=0, ge=0, le=45)
     player_1_cp: int = Field(default=0, ge=0, le=6)
     player_2_cp: int = Field(default=0, ge=0, le=6)
     deployment_map: Literal[
@@ -698,10 +794,11 @@ class EngineEndTurnRequest(BaseModel):
         "Hammer and Anvil",
         "Search and Destroy",
     ] = "Dawn of War"
-    primary_mission: str = "Take and Hold"
+    primary_mission: str = DEFAULT_PRIMARY_MISSION
+    player_2_primary_mission: str = DEFAULT_PRIMARY_MISSION
     mission_mode: Literal["Matched Play", "Open Play"] = "Matched Play"
-    player_1_force_disposition: str = "Take and Hold"
-    player_2_force_disposition: str = "Purge the Foe"
+    player_1_force_disposition: str = DEFAULT_PLAYER_1_DISPOSITION
+    player_2_force_disposition: str = DEFAULT_PLAYER_2_DISPOSITION
     player_1_zone: dict[str, int] = Field(
         default_factory=lambda: get_deployment_zones("Dawn of War")[0]
     )
@@ -895,7 +992,12 @@ class EngineChargeRequest(EngineEndTurnRequest):
     distance: float = Field(ge=0)
     fate_die: int | None = Field(default=None, ge=1, le=6)
     charge_rolls: list[int] = Field(default_factory=list)
-    overwatch_decision: Literal["pending", "yes", "no"] = "pending"
+
+
+class EngineMovementOverwatchRequest(EngineEndTurnRequest):
+    decision: Literal["yes", "no"]
+    shooter_id: str | None = None
+    target_id: str | None = None
 
 
 class EngineFightPileInRequest(EngineEndTurnRequest):
@@ -1721,9 +1823,13 @@ def validate_roster(roster_data: RosterData):
 
 
 def start_engine_game(request: EngineStartGameRequest):
-    player_1_disposition = request.roster_1.get("force_disposition", FORCE_DISPOSITIONS[0])
-    player_2_disposition = request.roster_2.get("force_disposition", FORCE_DISPOSITIONS[1])
-    primary_mission = resolve_primary_mission(
+    player_1_disposition = (
+        request.roster_1.get("force_disposition") or DEFAULT_PLAYER_1_DISPOSITION
+    )
+    player_2_disposition = (
+        request.roster_2.get("force_disposition") or DEFAULT_PLAYER_2_DISPOSITION
+    )
+    primary_missions = resolve_primary_missions(
         request.mission_mode,
         player_1_disposition,
         player_2_disposition,
@@ -1744,7 +1850,7 @@ def start_engine_game(request: EngineStartGameRequest):
         )
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
-    game_state.primary_mission = primary_mission
+    game_state.primary_mission, game_state.player_2_primary_mission = primary_missions
     game_state.mission_mode = request.mission_mode
     game_state.player_1_force_disposition = player_1_disposition
     game_state.player_2_force_disposition = player_2_disposition
@@ -1766,19 +1872,43 @@ def resolve_primary_mission(
     player_2_disposition: str,
     open_play_mission: str | None = None,
 ) -> str:
+    return resolve_primary_missions(
+        mission_mode,
+        player_1_disposition,
+        player_2_disposition,
+        open_play_mission,
+    )[0]
+
+
+def resolve_primary_missions(
+    mission_mode: str,
+    player_1_disposition: str,
+    player_2_disposition: str,
+    open_play_mission: str | None = None,
+) -> tuple[str, str]:
     if player_1_disposition not in FORCE_DISPOSITIONS:
         raise HTTPException(status_code=422, detail="Unknown Player 1 force disposition.")
     if player_2_disposition not in FORCE_DISPOSITIONS:
         raise HTTPException(status_code=422, detail="Unknown Player 2 force disposition.")
     if mission_mode == "Matched Play":
-        return MISSION_MATRIX[(player_1_disposition, player_2_disposition)]
+        try:
+            return (
+                MISSION_MATRIX[(player_1_disposition, player_2_disposition)],
+                MISSION_MATRIX[(player_2_disposition, player_1_disposition)],
+            )
+        except KeyError as error:
+            raise HTTPException(
+                status_code=500,
+                detail="The mission dataset is missing a matched-play disposition pairing.",
+            ) from error
     if mission_mode != "Open Play":
         raise HTTPException(status_code=422, detail="Unknown mission mode.")
     if open_play_mission is not None:
         if open_play_mission not in PRIMARY_MISSION_NAMES:
             raise HTTPException(status_code=422, detail="Unknown primary mission.")
-        return open_play_mission
-    return random.choice(PRIMARY_MISSION_NAMES)
+        return open_play_mission, open_play_mission
+    mission = random.choice(PRIMARY_MISSION_NAMES)
+    return mission, mission
 
 
 def prepare_roster_enhancements(roster_data: dict[str, Any]) -> dict[str, Any]:
@@ -1848,7 +1978,7 @@ def get_force_dispositions():
 
 @app.post("/api/engine/primary-mission")
 def draw_primary_mission(request: PrimaryMissionRequest):
-    mission_name = resolve_primary_mission(
+    player_1_mission, player_2_mission = resolve_primary_missions(
         request.mission_mode,
         request.player_1_force_disposition,
         request.player_2_force_disposition,
@@ -1856,9 +1986,19 @@ def draw_primary_mission(request: PrimaryMissionRequest):
     mission = next(
         mission
         for mission in MISSION_DATA["primary"].values()
-        if mission["name"] == mission_name
+        if mission["name"] == player_1_mission
     )
-    return {"primary_mission": mission_name, "mission": mission}
+    player_2_mission_data = next(
+        mission
+        for mission in MISSION_DATA["primary"].values()
+        if mission["name"] == player_2_mission
+    )
+    return {
+        "primary_mission": player_1_mission,
+        "player_2_primary_mission": player_2_mission,
+        "mission": mission,
+        "player_2_mission": player_2_mission_data,
+    }
 
 
 @app.get("/api/engine/faction-rules")
@@ -2284,7 +2424,8 @@ def finish_engine_deployment(request: EngineEndTurnRequest):
         # The roll-off only sets the deployment order: Player 1 always takes Turn 1.
         game_state.phase = "Command"
         game_state.active_player = FIRST_PLAYER
-        game_state.gain_cp(FIRST_PLAYER)
+        game_state.gain_cp(1)
+        game_state.gain_cp(2)
         game_state.aura_log = get_active_auras(game_state, game_state.active_player, "Command")
         grant_miracle_die(game_state)
         game_state.trigger_army_rules(game_state.active_player)
@@ -2380,6 +2521,59 @@ def activate_engine_army_rule(request: EngineActivateArmyRuleRequest):
     return asdict(game_state)
 
 
+def movement_overwatch_options(game_state: GameState) -> list[dict[str, str]]:
+    moved_units = [
+        unit
+        for unit in (*game_state.player_1_units, *game_state.player_2_units)
+        if unit.team == game_state.active_player
+        and unit.has_moved
+        and not unit.remained_stationary
+        and unit.is_deployed
+        and not unit.is_in_reserves
+        and unit.current_wounds > 0
+    ]
+    defending_player = 3 - game_state.active_player
+    defending_units = (
+        game_state.player_1_units if defending_player == 1 else game_state.player_2_units
+    )
+    options: list[dict[str, str]] = []
+    for shooter in defending_units:
+        if (
+            shooter.current_wounds <= 0
+            or not shooter.is_deployed
+            or shooter.is_in_reserves
+            or shooter.is_battle_shocked
+        ):
+            continue
+        weapons = select_shooting_weapons(
+            shooter,
+            shooter.weapons,
+            in_engagement_range=shooter.is_in_melee,
+        )
+        for target in moved_units:
+            if not check_line_of_sight(shooter, target, game_state.terrain):
+                continue
+            distance = get_closest_model_distance(shooter, target)
+            if any(
+                (weapon_range := get_weapon_range(weapon)) is None
+                or distance <= weapon_range
+                for weapon in weapons
+            ):
+                options.append({
+                    "shooter_id": shooter.instance_id,
+                    "shooter_name": shooter.name,
+                    "target_id": target.instance_id,
+                    "target_name": target.name,
+                })
+    return options
+
+
+def enter_engine_shooting_phase(game_state: GameState) -> dict[str, Any]:
+    game_state.phase = "Shooting"
+    get_active_auras(game_state, game_state.active_player, "Shooting")
+    return asdict(game_state)
+
+
 def start_engine_shooting(request: EngineEndTurnRequest):
     if request.phase != "Movement":
         raise HTTPException(
@@ -2387,9 +2581,134 @@ def start_engine_shooting(request: EngineEndTurnRequest):
             detail="The Shooting phase can only begin after the Movement phase.",
         )
     game_state = build_engine_game_state(request.model_dump())
-    game_state.phase = "Shooting"
-    get_active_auras(game_state, game_state.active_player, "Shooting")
-    return asdict(game_state)
+    defending_cp = (
+        game_state.player_1_cp if game_state.active_player == 2 else game_state.player_2_cp
+    )
+    options = movement_overwatch_options(game_state)
+    if defending_cp >= 1 and options:
+        game_state.phase = "Overwatch"
+        return {
+            "game_state": asdict(game_state),
+            "overwatch_prompt": True,
+            "overwatch_options": options,
+        }
+    return enter_engine_shooting_phase(game_state)
+
+
+def resolve_engine_movement_overwatch(request: EngineMovementOverwatchRequest):
+    if request.phase != "Overwatch":
+        raise HTTPException(
+            status_code=409,
+            detail="Movement Overwatch can only be resolved at the end of the Movement phase.",
+        )
+    game_state = build_engine_game_state(request.model_dump(
+        exclude={"decision", "shooter_id", "target_id"}
+    ))
+    if request.decision == "no":
+        return {
+            "overwatch_prompt": False,
+            "overwatch_result": None,
+            "game_state": enter_engine_shooting_phase(game_state),
+            "secondary_objectives_completed": [],
+        }
+
+    units = [*game_state.player_1_units, *game_state.player_2_units]
+    shooter = next(
+        (unit for unit in units if unit.instance_id == request.shooter_id),
+        None,
+    )
+    target = next(
+        (unit for unit in units if unit.instance_id == request.target_id),
+        None,
+    )
+    defending_player = 3 - game_state.active_player
+    if (
+        shooter is None
+        or target is None
+        or shooter.team != defending_player
+        or target.team != game_state.active_player
+        or not target.has_moved
+        or target.remained_stationary
+        or not target.is_deployed
+        or target.is_in_reserves
+        or target.current_wounds <= 0
+        or shooter.current_wounds <= 0
+        or not shooter.is_deployed
+        or shooter.is_in_reserves
+    ):
+        raise HTTPException(status_code=422, detail="Choose a living defending unit and a living enemy unit that moved this phase.")
+    if shooter.is_battle_shocked:
+        raise HTTPException(
+            status_code=409,
+            detail="Battle-shocked units cannot use Stratagems.",
+        )
+    defending_cp = (
+        game_state.player_1_cp if defending_player == 1 else game_state.player_2_cp
+    )
+    if defending_cp < 1:
+        raise HTTPException(status_code=409, detail="The defending player has no CP for Overwatch.")
+
+    distance = get_closest_model_distance(shooter, target)
+    if not check_line_of_sight(shooter, target, game_state.terrain):
+        raise HTTPException(status_code=422, detail="Line of Sight blocked by terrain.")
+    weapons = [
+        weapon
+        for weapon in select_shooting_weapons(
+            shooter,
+            shooter.weapons,
+            in_engagement_range=shooter.is_in_melee,
+        )
+        if (weapon_range := get_weapon_range(weapon)) is None
+        or distance <= weapon_range
+    ]
+    if not weapons:
+        raise HTTPException(status_code=422, detail="The selected unit has no ranged weapon in range for Overwatch.")
+
+    if defending_player == 1:
+        game_state.player_1_cp -= 1
+    else:
+        game_state.player_2_cp -= 1
+    try:
+        overwatch_result = calculate_shooting_volley(
+            shooter,
+            target,
+            weapons,
+            distance=distance,
+            overwatch=True,
+            waaagh_active=game_state.waaagh_active,
+            terrain_list=game_state.terrain,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+    target.current_wounds = max(0, target.current_wounds - int(overwatch_result["damage"]))
+    set_model_count(
+        target,
+        min(
+            get_model_count(target),
+            math.ceil(target.current_wounds / max(1, target.wounds_per_model)),
+        ),
+    )
+    secondary_objectives_completed: list[dict[str, Any]] = []
+    if target.current_wounds <= 0:
+        register_unit_destruction(
+            game_state,
+            shooter.team,
+            target.faction_id,
+            target.instance_id,
+            destroyer_id=shooter.instance_id,
+        )
+        secondary_objectives_completed = score_secondary_missions(
+            game_state,
+            shooter.team,
+            target,
+        )
+    return {
+        "overwatch_prompt": False,
+        "overwatch_result": overwatch_result,
+        "game_state": enter_engine_shooting_phase(game_state),
+        "secondary_objectives_completed": secondary_objectives_completed,
+    }
 
 
 def start_engine_fight(request: EngineEndTurnRequest):
@@ -2552,7 +2871,8 @@ def end_engine_turn(request: EngineEndTurnRequest):
         player_1_cp=game_state.player_1_cp,
         player_2_cp=game_state.player_2_cp,
     )
-    command_state.gain_cp(next_active_player)
+    command_state.gain_cp(1)
+    command_state.gain_cp(2)
     updated_state["player_1_cp"] = command_state.player_1_cp
     updated_state["player_2_cp"] = command_state.player_2_cp
     if request.active_player == 2:
@@ -3225,7 +3545,7 @@ def resolve_engine_charge(request: EngineChargeRequest):
             detail="Charges can only be resolved during the Charge phase.",
         )
     game_state = build_engine_game_state(request.model_dump(
-        exclude={"attacker_id", "attacker_name", "target_id", "target_name", "distance", "fate_die", "charge_rolls", "overwatch_decision"}
+        exclude={"attacker_id", "attacker_name", "target_id", "target_name", "distance", "fate_die", "charge_rolls"}
     ))
     units = [*game_state.player_1_units, *game_state.player_2_units]
     attacker = next(
@@ -3267,84 +3587,8 @@ def resolve_engine_charge(request: EngineChargeRequest):
             status_code=409,
             detail="This unit cannot charge after Advancing without Assault Doctrine or WAAAGH!.",
         )
-    if target.current_wounds <= 0 or (
-        attacker.current_wounds <= 0 and request.overwatch_decision != "no"
-    ):
+    if target.current_wounds <= 0 or attacker.current_wounds <= 0:
         raise HTTPException(status_code=409, detail="Destroyed units cannot declare or receive a charge.")
-
-    defender_cp = (
-        game_state.player_1_cp if target.team == 1 else game_state.player_2_cp
-    )
-    # Overwatch fires every ranged weapon that can reach the charging unit.
-    overwatch_distance = get_closest_model_distance(target, attacker)
-    overwatch_weapons = [
-        weapon for weapon in select_shooting_weapons(target, target.weapons)
-        if (weapon_range := get_weapon_range(weapon)) is None or overwatch_distance <= weapon_range
-    ]
-    overwatch_weapon = overwatch_weapons[0] if overwatch_weapons else None
-    if (
-        request.overwatch_decision == "pending"
-        and defender_cp >= 1
-        and overwatch_weapon is not None
-    ):
-        return {"overwatch_prompt": True}
-
-    overwatch_result = None
-    if request.overwatch_decision == "yes":
-        if defender_cp < 1:
-            raise HTTPException(status_code=409, detail="The defending player has no CP for Overwatch.")
-        if overwatch_weapon is None:
-            raise HTTPException(status_code=422, detail="The target has no ranged weapon for Overwatch.")
-        if target.team == 1:
-            game_state.player_1_cp -= 1
-        else:
-            game_state.player_2_cp -= 1
-        try:
-            overwatch_result = calculate_shooting_volley(
-                target,
-                attacker,
-                overwatch_weapons,
-                distance=overwatch_distance,
-                overwatch=True,
-                waaagh_active=game_state.waaagh_active,
-                terrain_list=game_state.terrain,
-            )
-        except ValueError as error:
-            raise HTTPException(status_code=422, detail=str(error)) from error
-        # The volley works on a copy, so all of its damage is still to be applied.
-        attacker.current_wounds = max(
-            0,
-            attacker.current_wounds - int(overwatch_result["damage"]),
-        )
-        set_model_count(
-            attacker,
-            min(
-            get_model_count(attacker),
-            math.ceil(attacker.current_wounds / max(1, attacker.wounds_per_model)),
-            ),
-        )
-        if attacker.current_wounds <= 0:
-            register_unit_destruction(
-                game_state,
-                target.team,
-                attacker.faction_id,
-                attacker.instance_id,
-                destroyer_id=target.instance_id,
-            )
-            secondary_objectives_completed = score_secondary_missions(
-                game_state,
-                target.team,
-                attacker,
-            )
-        else:
-            secondary_objectives_completed = []
-        return {
-            "overwatch_prompt": False,
-            "overwatch_result": overwatch_result,
-            "charge_result": None,
-            "game_state": asdict(game_state),
-            "secondary_objectives_completed": secondary_objectives_completed,
-        }
 
     if attacker.current_wounds <= 0 or attacker.is_in_reserves:
         charge_result = {"success": False, "rolls": [], "total": 0}
@@ -3390,7 +3634,7 @@ def resolve_engine_charge(request: EngineChargeRequest):
 
     return {
         "overwatch_prompt": False,
-        "overwatch_result": overwatch_result,
+        "overwatch_result": None,
         "charge_result": charge_result,
         "heroic_intervention_candidates": [
             {
@@ -3497,6 +3741,16 @@ def resolve_engine_grenade(request: EngineGrenadeRequest):
         or target.is_embarked
     ):
         raise HTTPException(status_code=422, detail="Invalid Grenade attacker or target.")
+    if within_engagement_range(attacker, target):
+        raise HTTPException(
+            status_code=422,
+            detail="Grenades cannot target a unit within Engagement Range of the throwing unit.",
+        )
+    if get_closest_model_distance(attacker, target) > 8:
+        raise HTTPException(
+            status_code=422,
+            detail="The target unit is outside Grenade range (8 inches).",
+        )
     if attacker.team == 1:
         if game_state.player_1_cp < 1:
             raise HTTPException(status_code=409, detail="The attacking player has no CP for Grenades.")
@@ -3621,7 +3875,6 @@ class MiracleCombatActionData(CombatStageActionData):
 class ChargeActionData(EngineActionData):
     attacker_id: str
     target_id: str
-    overwatch_decision: Literal["pending", "yes", "no"] = "pending"
     use_reserved_die: bool = False
 
 
@@ -3654,13 +3907,23 @@ def respond(
     session: GameSession,
     state: dict[str, Any] | None = None,
     extras: dict[str, Any] | None = None,
+    broadcast: bool = True,
 ) -> dict[str, Any]:
     body: dict[str, Any] = {
         "game_id": session.game_id,
         "game_state": copy.deepcopy(state) if state is not None else session.state_copy(),
+        "join_code": session.join_code,
+        "player_2_joined": session.player_2_joined,
     }
     if extras:
         body.update(extras)
+    if broadcast:
+        manager.broadcast_to_game(session.game_id, {
+            "type": "state_update",
+            "game_id": session.game_id,
+            "game_state": body["game_state"],
+            "player_2_joined": session.player_2_joined,
+        })
     return body
 
 
@@ -3851,8 +4114,9 @@ def score_secondary_missions(
     keywords = {keyword.casefold() for keyword in destroyed_unit.keywords}
     matching_conditions = {
         "destroy_character": "character" in keywords,
-        "destroy_vehicle_or_monster": bool({"vehicle", "monster"} & keywords),
-        "destroy_infantry": "infantry" in keywords,
+        "destroy_wounds_10": destroyed_unit.wounds_per_model >= 10,
+        "destroy_strength_13": destroyed_unit.max_models >= 13,
+        "destroy_unit": True,
     }
     completed: list[dict[str, Any]] = []
     for card in hand.copy():
@@ -4133,6 +4397,102 @@ def start_engine_session(request: EngineStartGameRequest):
     return respond(session, state)
 
 
+@app.post("/api/engine/join-game/{join_code}")
+def join_engine_game(join_code: str):
+    try:
+        session = ACTIVE_GAMES.get_by_join_code(join_code)
+    except GameNotFound as error:
+        raise HTTPException(status_code=404, detail="Game not found for that join code.") from error
+
+    with session.lock:
+        if session.player_2_joined and manager.is_connected(session.game_id, 2):
+            raise HTTPException(status_code=409, detail="Player 2 has already joined this game.")
+        session.player_2_joined = True
+        response = respond(session, broadcast=False)
+    manager.broadcast_to_game(session.game_id, {
+        "type": "player_joined",
+        "player_id": 2,
+        "game_id": session.game_id,
+        "game_state": response["game_state"],
+        "player_2_joined": True,
+    })
+    return {**response, "player_id": 2}
+
+
+@app.post("/api/engine/configure-game/{game_id}")
+def configure_engine_game(game_id: str, request: EngineGameSetupRequest):
+    session = get_session(game_id)
+    with session.lock:
+        state = session.state
+        missions = resolve_primary_missions(
+            request.mission_mode,
+            state["player_1_force_disposition"],
+            state["player_2_force_disposition"],
+            request.primary_mission if request.mission_mode == "Open Play" else None,
+        )
+        player_1_zone, player_2_zone = get_deployment_zones(request.deployment_map)
+        state.update({
+            "deployment_map": request.deployment_map,
+            "mission_mode": request.mission_mode,
+            "primary_mission": missions[0],
+            "player_2_primary_mission": missions[1],
+            "player_1_zone": player_1_zone,
+            "player_2_zone": player_2_zone,
+            "objectives": get_objectives_for_map(request.deployment_map),
+        })
+        store_state(session, state)
+        return respond(session)
+
+
+@app.websocket("/ws/game/{game_id}/{player_id}")
+async def game_room_socket(websocket: WebSocket, game_id: str, player_id: int):
+    if player_id not in (1, 2):
+        await websocket.close(code=4400, reason="Invalid player id.")
+        return
+    try:
+        session = ACTIVE_GAMES.get(game_id)
+    except GameNotFound:
+        await websocket.close(code=4404, reason="Game not found.")
+        return
+
+    with session.lock:
+        if player_id == 2 and not session.player_2_joined:
+            await websocket.close(code=4403, reason="Join the game before connecting.")
+            return
+
+    await manager.connect(websocket, game_id, player_id)
+    try:
+        with session.lock:
+            snapshot = respond(session, broadcast=False)
+        await websocket.send_json({
+            "type": "snapshot",
+            **snapshot,
+            "player_id": player_id,
+        })
+        while True:
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        pass
+    finally:
+        disconnected = manager.disconnect(game_id, player_id, websocket)
+        if disconnected and player_id == 2:
+            try:
+                session = ACTIVE_GAMES.get(game_id)
+            except GameNotFound:
+                session = None
+            if session is not None:
+                with session.lock:
+                    session.player_2_joined = False
+                    snapshot = respond(session, broadcast=False)
+                manager.broadcast_to_game(game_id, {
+                    "type": "player_left",
+                    "player_id": 2,
+                    "game_id": game_id,
+                    "game_state": snapshot["game_state"],
+                    "player_2_joined": False,
+                })
+
+
 @app.get("/api/engine/games/{game_id}")
 def get_engine_game(game_id: str):
     session = get_session(game_id)
@@ -4142,7 +4502,7 @@ def get_engine_game(game_id: str):
             if session.pending_combat is not None
             else {}
         )
-        return respond(session, None, extras)
+        return respond(session, None, extras, broadcast=False)
 
 
 SIMPLE_STATE_ACTIONS: dict[str, tuple[type[BaseModel], Callable[[Any], Any]]] = {
@@ -4152,6 +4512,7 @@ SIMPLE_STATE_ACTIONS: dict[str, tuple[type[BaseModel], Callable[[Any], Any]]] = 
     "finish-deployment": (EngineEndTurnRequest, finish_engine_deployment),
     "activate-army-rule": (EngineActivateArmyRuleRequest, activate_engine_army_rule),
     "start-shooting": (EngineEndTurnRequest, start_engine_shooting),
+    "resolve-overwatch": (EngineMovementOverwatchRequest, resolve_engine_movement_overwatch),
     "score-primary": (EngineEndTurnRequest, score_engine_primary),
     "fight-activation": (EngineFightActivationRequest, activate_engine_fight_unit),
     "teleport-assault": (EngineTeleportAssaultRequest, use_engine_teleport_assault),
@@ -4694,8 +5055,6 @@ def engine_charge(request: EngineActionRequest):
                 status_code=409,
                 detail="Roll 2D6 for the charge before selecting a target.",
             )
-        if action.overwatch_decision == "yes" and action.attacker_id in session.overwatch_fired:
-            raise HTTPException(status_code=409, detail="Overwatch has already been fired at this charge.")
         reserved_die = state.get("fate_die_value") if action.use_reserved_die else None
         if action.use_reserved_die and reserved_die is None:
             raise HTTPException(status_code=409, detail="No die is reserved for this charge.")
@@ -4712,11 +5071,8 @@ def engine_charge(request: EngineActionRequest):
                 "distance": get_closest_model_distance(BoardUnit(**attacker), BoardUnit(**target)),
                 "fate_die": reserved_die,
                 "charge_rolls": session.charge_rolls.get(action.attacker_id, []),
-                "overwatch_decision": action.overwatch_decision,
             },
         )
-        if extras.get("overwatch_result") and not extras.get("charge_result"):
-            session.overwatch_fired.add(action.attacker_id)
         if extras.get("charge_result"):
             session.charged_units.add(action.attacker_id)
             session.charge_rolls.pop(action.attacker_id, None)
@@ -4842,6 +5198,14 @@ def engine_combat_reroll(request: EngineActionRequest):
         pending = require_pending_stage(session, action.stage)
         if action.stage in pending.rerolled_stages:
             raise HTTPException(status_code=409, detail="Those dice have already been re-rolled.")
+        stratagem_unit_id = (
+            pending.target_id if action.stage == "save" else pending.attacker_id
+        )
+        if find_unit(session.state, stratagem_unit_id).get("is_battle_shocked"):
+            raise HTTPException(
+                status_code=409,
+                detail="Battle-shocked units cannot use Stratagems.",
+            )
         rerolling_player = pending.target_team if action.stage == "save" else pending.attacker_team
         cp_field = f"player_{rerolling_player}_cp"
         if int(session.state.get(cp_field, 0)) < 1:

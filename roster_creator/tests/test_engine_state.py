@@ -7,10 +7,15 @@ import pytest
 from roster_creator.engine import state as engine_state
 from roster_creator.engine.state import (
     BoardUnit,
+    DEFAULT_PRIMARY_MISSION,
     FACTION_RULES,
     FORCE_DISPOSITIONS,
     GameState,
+    MISSION_DATA,
+    MISSION_DATASET,
     MISSION_MATRIX,
+    PRIMARY_MISSION_NAMES,
+    SECONDARY_MISSION_DECK,
     Terrain,
     apply_damage_by_model,
     calculate_primary_score,
@@ -32,6 +37,7 @@ from roster_creator.engine.state import (
     refresh_fight_activations,
     resolve_melee,
     roll_damage,
+    set_model_count,
     terrain_blocks_movement,
     unit_is_coherent,
 )
@@ -53,6 +59,7 @@ from roster_creator.api import (
     EngineSpendFateDieRequest,
     EngineSpendBloodTitheRequest,
     EngineUnitDestroyedRequest,
+    EngineMovementOverwatchRequest,
     EngineShootRequest,
     EngineStartGameRequest,
     deploy_engine_unit,
@@ -61,6 +68,7 @@ from roster_creator.api import (
     move_engine_fight_unit,
     skip_engine_fight_pile_in,
     resolve_engine_charge,
+    resolve_engine_movement_overwatch,
     resolve_engine_grenade,
     activate_engine_army_rule,
     resolve_engine_heroic_intervention,
@@ -95,7 +103,7 @@ def test_game_state_has_independent_default_objectives_and_no_winner():
     ]
     assert first_state.objectives is not second_state.objectives
     assert first_state.deployment_map == "Dawn of War"
-    assert first_state.primary_mission == "Take and Hold"
+    assert first_state.primary_mission == DEFAULT_PRIMARY_MISSION
     assert first_state.mission_mode == "Matched Play"
     assert first_state.player_1_secondaries == []
     assert first_state.player_1_secondaries is not second_state.player_1_secondaries
@@ -191,7 +199,6 @@ def test_charge_endpoint_accepts_only_the_reserved_fate_die():
         target_id="target",
         target_name="Target",
         distance=7,
-        overwatch_decision="no",
         fate_dice_pool=[1, 2],
         fate_dice_player=1,
         fate_die_value=6,
@@ -511,6 +518,9 @@ def test_gain_cp_only_increments_the_player_entering_command():
 
     assert game_state.player_1_cp == 1
     assert game_state.player_2_cp == 1
+    game_state.player_1_cp = 6
+    game_state.gain_cp(1)
+    assert game_state.player_1_cp == 6
 
 
 def test_faction_rules_include_combat_doctrines_orks_and_necrons():
@@ -1169,20 +1179,34 @@ def test_roster_attachment_marks_leader_and_bodyguard():
     assert overlord.attached_to == warriors.instance_id
 
 
-def test_check_battle_shock_rolls_only_below_half_wounds_and_compares_to_leadership():
+def test_check_battle_shock_uses_model_count_and_sets_objective_control_to_zero():
     wounded_unit = BoardUnit(
         "wounded",
         "Wounded unit",
         1,
-        4,
-        10,
+        8,
+        20,
+        model_count=4,
+        max_models=10,
+        wounds_per_model=2,
+        objective_control=4,
         leadership=7,
     )
-    half_strength_unit = BoardUnit("half", "Half strength", 1, 5, 10)
+    half_strength_unit = BoardUnit(
+        "half",
+        "Half strength",
+        1,
+        9,
+        20,
+        model_count=5,
+        max_models=10,
+        wounds_per_model=2,
+    )
 
     with patch("roster_creator.engine.state.random.randint", side_effect=[2, 3]) as roll:
         assert check_battle_shock(wounded_unit) is True
         assert wounded_unit.is_battle_shocked is True
+        assert wounded_unit.objective_control == 0
         roll.assert_has_calls([((1, 6),), ((1, 6),)])
         roll.reset_mock()
         assert check_battle_shock(half_strength_unit) is False
@@ -1191,6 +1215,70 @@ def test_check_battle_shock_rolls_only_below_half_wounds_and_compares_to_leaders
     with patch("roster_creator.engine.state.random.randint", side_effect=[4, 3]):
         assert check_battle_shock(wounded_unit) is False
         assert wounded_unit.is_battle_shocked is False
+        assert wounded_unit.objective_control == 4
+
+
+def test_battle_shock_recovers_when_unit_is_no_longer_below_half_strength():
+    unit = BoardUnit(
+        "wounded",
+        "Wounded unit",
+        1,
+        8,
+        20,
+        model_count=4,
+        max_models=10,
+        wounds_per_model=2,
+        objective_control=3,
+    )
+    with patch("roster_creator.engine.state.random.randint", side_effect=[1, 1]):
+        assert check_battle_shock(unit) is True
+
+    unit.current_wounds = 12
+    set_model_count(unit, 6)
+    with patch("roster_creator.engine.state.random.randint") as roll:
+        assert check_battle_shock(unit) is False
+
+    assert unit.is_battle_shocked is False
+    assert unit.objective_control == 3
+    roll.assert_not_called()
+
+
+def test_battle_shocked_unit_cannot_use_the_grenade_stratagem():
+    request = EngineGrenadeRequest(
+        turn=1,
+        phase="Shooting",
+        active_player=1,
+        player_1_cp=1,
+        player_1_units=[{
+            "instance_id": "grenadier",
+            "name": "Grenadier",
+            "team": 1,
+            "current_wounds": 1,
+            "max_wounds": 1,
+            "x": 10,
+            "y": 10,
+            "is_deployed": True,
+            "is_battle_shocked": True,
+        }],
+        player_2_units=[{
+            "instance_id": "target",
+            "name": "Target Unit",
+            "team": 2,
+            "current_wounds": 1,
+            "max_wounds": 1,
+            "x": 18,
+            "y": 10,
+            "is_deployed": True,
+        }],
+        attacker_id="grenadier",
+        target_id="target",
+    )
+
+    with patch("roster_creator.engine.state.random.randint") as roll:
+        with pytest.raises(HTTPException, match="cannot use Stratagems"):
+            resolve_engine_grenade(request)
+
+    roll.assert_not_called()
 
 
 def test_deployment_zones_match_each_supported_map_and_are_independent():
@@ -1361,6 +1449,36 @@ def test_primary_scoring_measures_unit_center_within_30_pixels_and_is_idempotent
     assert "1:1" in game_state.primary_scored
 
 
+def test_primary_scoring_is_capped_at_15_per_round_and_45_per_game():
+    objectives = GameState().objectives
+    game_state = GameState(player_1_units=[
+        BoardUnit(
+            f"p1-{objective['id']}",
+            "Player 1 unit",
+            1,
+            1,
+            1,
+            x=objective["x"] - 4,
+            y=objective["y"] - 4,
+            is_deployed=True,
+        )
+        for objective in objectives[:4]
+    ])
+
+    assert calculate_primary_score(game_state, 1) == 15
+    assert game_state.player_1_vp == 15
+    assert game_state.player_1_primary_vp == 15
+
+    for turn in (2, 3):
+        game_state.turn = turn
+        assert calculate_primary_score(game_state, 1) == 15
+    game_state.turn = 4
+
+    assert calculate_primary_score(game_state, 1) == 0
+    assert game_state.player_1_vp == 45
+    assert game_state.player_1_primary_vp == 45
+
+
 def test_score_primary_endpoint_scores_command_phase_and_advances_to_movement():
     result = score_engine_primary(EngineEndTurnRequest(
         turn=1,
@@ -1432,6 +1550,8 @@ def test_failed_battle_shock_removes_objective_control():
         10,
         x=41,
         y=29,
+        model_count=4,
+        max_models=10,
         objective_control=5,
         is_deployed=True,
     )])
@@ -1444,11 +1564,15 @@ def test_failed_battle_shock_removes_objective_control():
 
 
 def test_start_game_uses_selected_deployment_map_and_missions():
+    player_1_disposition, player_2_disposition = FORCE_DISPOSITIONS[:2]
+    secondary_names = {
+        card["id"]: card["name"] for card in SECONDARY_MISSION_DECK
+    }
     game_state = start_engine_game(EngineStartGameRequest(
         roster_1={
             "faction_id": "necrons",
             "detachment_id": "awakened-dynasty",
-            "force_disposition": "Take and Hold",
+            "force_disposition": player_1_disposition,
             "entries": [
                 {"instance_id": "overlord-1", "datasheet_id": "overlord", "size": 1}
             ]
@@ -1456,21 +1580,32 @@ def test_start_game_uses_selected_deployment_map_and_missions():
         roster_2={
             "faction_id": "adeptus-astartes",
             "detachment_id": "gladius-task-force",
-            "force_disposition": "Purge the Foe",
+            "force_disposition": player_2_disposition,
             "entries": [
                 {"instance_id": "intercessors-1", "datasheet_id": "intercessor-squad", "size": 5}
             ]
         },
         deployment_map="Hammer and Anvil",
-        player_1_secondaries=["Assassination", "Bring it Down"],
+        player_1_secondaries=[
+            secondary_names["assassination"],
+            secondary_names["bring-it-down"],
+        ],
     ))
 
     assert game_state["deployment_map"] == "Hammer and Anvil"
-    assert game_state["primary_mission"] == MISSION_MATRIX[("Take and Hold", "Purge the Foe")]
+    assert game_state["primary_mission"] == MISSION_MATRIX[
+        (player_1_disposition, player_2_disposition)
+    ]
+    assert game_state["player_2_primary_mission"] == MISSION_MATRIX[
+        (player_2_disposition, player_1_disposition)
+    ]
     assert game_state["mission_mode"] == "Matched Play"
-    assert game_state["player_1_force_disposition"] == "Take and Hold"
-    assert game_state["player_2_force_disposition"] == "Purge the Foe"
-    assert game_state["player_1_secondaries"] == ["Assassination", "Bring it Down"]
+    assert game_state["player_1_force_disposition"] == player_1_disposition
+    assert game_state["player_2_force_disposition"] == player_2_disposition
+    assert game_state["player_1_secondaries"] == [
+        secondary_names["assassination"],
+        secondary_names["bring-it-down"],
+    ]
     assert game_state["player_1_detachment_id"] == "awakened-dynasty"
     assert game_state["player_2_detachment_id"] == "gladius-task-force"
     assert game_state["player_1_zone"] == {
@@ -1482,12 +1617,73 @@ def test_start_game_uses_selected_deployment_map_and_missions():
     assert game_state["objectives"] == get_objectives_for_map("Hammer and Anvil")
 
 
-def test_mission_matrix_covers_every_force_disposition_pair_and_cycles_five_missions():
+def test_mission_matrix_uses_every_dataset_force_disposition_pair():
     assert len(MISSION_MATRIX) == len(FORCE_DISPOSITIONS) ** 2
-    assert len(set(MISSION_MATRIX.values())) == 5
+    assert set(MISSION_MATRIX) == {
+        (player_disposition, opponent_disposition)
+        for player_disposition in FORCE_DISPOSITIONS
+        for opponent_disposition in FORCE_DISPOSITIONS
+    }
+    assert set(MISSION_MATRIX.values()) <= set(PRIMARY_MISSION_NAMES)
+
+
+def test_mission_catalog_is_loaded_from_embedded_11th_edition_data():
+    dispositions_by_id = {
+        disposition["id"]: disposition["name"]
+        for disposition in MISSION_DATASET.force_dispositions.all
+        if disposition["game_version"]["edition"] == "11th"
+    }
+    primary_cards = [
+        card
+        for card in MISSION_DATASET.mission_cards.all
+        if card["card_type"] == "primary"
+        and card["game_version"]["edition"] == "11th"
+    ]
+    secondary_cards = [
+        card
+        for card in MISSION_DATASET.mission_cards.all
+        if card["card_type"] == "secondary"
+        and card["game_version"]["edition"] == "11th"
+    ]
+
+    assert set(MISSION_DATA["primary"]) == {card["id"] for card in primary_cards}
+    assert set(MISSION_DATA["secondary"]) == {card["id"] for card in secondary_cards}
+    assert all(
+        MISSION_DATA["primary"][card["id"]]["desc"] == card["text"]
+        for card in primary_cards
+    )
+    assert all(
+        MISSION_DATA["secondary"][card["id"]]["desc"] == card["text"]
+        for card in secondary_cards
+    )
+    assert FORCE_DISPOSITIONS == tuple(dispositions_by_id.values())
+    assert MISSION_MATRIX == {
+        (
+            dispositions_by_id[matchup["disposition"]],
+            dispositions_by_id[matchup["opponent_disposition"]],
+        ): MISSION_DATA["primary"][matchup["mission_id"]]["name"]
+        for matchup in MISSION_DATASET.mission_matchups.all
+        if matchup["game_version"]["edition"] == "11th"
+    }
+
+
+def test_missing_mission_card_text_uses_scoring_dsl_description():
+    card = {
+        "text": "",
+        "awards": [{
+            "trigger": {"timing": "end-of-turn"},
+            "vp": 5,
+        }],
+    }
+
+    assert engine_state._mission_card_description(card)
+    assert engine_state._mission_card_description(card) == "\n".join(
+        engine_state.describe_scoring_card(card)
+    )
 
 
 def test_open_play_start_accepts_a_drawn_mission():
+    drawn_mission = PRIMARY_MISSION_NAMES[0]
     game_state = start_engine_game(EngineStartGameRequest(
         roster_1={
             "faction_id": "necrons",
@@ -1500,22 +1696,23 @@ def test_open_play_start_accepts_a_drawn_mission():
             "entries": [],
         },
         mission_mode="Open Play",
-        primary_mission="Scorched Earth",
+        primary_mission=drawn_mission,
     ))
 
     assert game_state["mission_mode"] == "Open Play"
-    assert game_state["primary_mission"] == "Scorched Earth"
+    assert game_state["primary_mission"] == drawn_mission
+    assert game_state["player_2_primary_mission"] == drawn_mission
 
 
 def test_open_play_start_draws_a_mission_when_no_preview_was_provided():
-    with patch("roster_creator.api.random.choice", return_value="Supply Drop"):
+    with patch("roster_creator.api.random.choice", return_value=PRIMARY_MISSION_NAMES[0]):
         game_state = start_engine_game(EngineStartGameRequest(
             roster_1={"faction_id": "necrons", "entries": []},
             roster_2={"faction_id": "orks", "entries": []},
             mission_mode="Open Play",
         ))
 
-    assert game_state["primary_mission"] == "Supply Drop"
+    assert game_state["primary_mission"] == PRIMARY_MISSION_NAMES[0]
 
 
 def test_deploy_endpoint_enforces_zone_for_active_player():
@@ -1717,6 +1914,7 @@ def test_finishing_deployment_marks_unplaced_units_as_reserves_and_hands_off():
     assert command_state["player_1_units"][1]["is_in_reserves"] is True
     assert command_state["player_2_units"][1]["is_in_reserves"] is True
     assert command_state["player_1_cp"] == 1
+    assert command_state["player_2_cp"] == 1
 
 
 def test_reserve_arrival_is_not_available_on_turn_one():
@@ -2005,7 +2203,6 @@ def test_charge_endpoint_uses_server_distance_and_rejects_targets_over_twelve_in
         target_id="target",
         target_name="Target",
         distance=1,
-        overwatch_decision="no",
     )
 
     with pytest.raises(HTTPException, match="more than 12 inches"):
@@ -2430,6 +2627,8 @@ def test_end_turn_runs_battle_shock_checks_and_returns_updated_unit_flags():
             "team": 2,
             "current_wounds": 4,
             "max_wounds": 10,
+            "model_count": 4,
+            "max_models": 10,
         }],
     )
 
@@ -2477,7 +2676,7 @@ def test_end_turn_scores_objectives_for_the_player_whose_turn_is_ending():
     assert [objective["controlled_by"] for objective in updated_state["objectives"]] == [2, 0, 1, 0, 0]
 
 
-def test_end_turn_grants_cp_to_next_active_player_and_advances_round_after_player_two():
+def test_end_turn_grants_cp_to_both_players_and_advances_round_after_player_two():
     player_two_turn = end_engine_turn(EngineEndTurnRequest(
         turn=1,
         phase="Fight",
@@ -2491,7 +2690,7 @@ def test_end_turn_grants_cp_to_next_active_player_and_advances_round_after_playe
     assert player_two_turn["active_player"] == 2
     assert player_two_turn["phase"] == "Command"
     assert player_two_turn["turn"] == 1
-    assert player_two_turn["player_1_cp"] == 1
+    assert player_two_turn["player_1_cp"] == 2
     assert player_two_turn["player_2_cp"] == 1
 
     player_one_turn = end_engine_turn(EngineEndTurnRequest(
@@ -2507,8 +2706,8 @@ def test_end_turn_grants_cp_to_next_active_player_and_advances_round_after_playe
     assert player_one_turn["active_player"] == 1
     assert player_one_turn["phase"] == "Command"
     assert player_one_turn["turn"] == 2
-    assert player_one_turn["player_1_cp"] == 2
-    assert player_one_turn["player_2_cp"] == 1
+    assert player_one_turn["player_1_cp"] == 3
+    assert player_one_turn["player_2_cp"] == 2
 
 
 def test_end_of_player_two_turn_resets_move_flags_for_both_players():
@@ -2595,9 +2794,9 @@ def test_end_turn_gives_each_player_five_turns_and_resets_incoming_flags():
 
 
 def test_overwatch_mortal_wounds_apply_aggregate_damage_once():
-    request = EngineChargeRequest(
+    request = EngineMovementOverwatchRequest(
         turn=1,
-        phase="Charge",
+        phase="Overwatch",
         active_player=1,
         player_2_cp=1,
         player_1_units=[{
@@ -2609,6 +2808,7 @@ def test_overwatch_mortal_wounds_apply_aggregate_damage_once():
             "x": 10,
             "y": 10,
             "is_deployed": True,
+            "has_moved": True,
         }],
         player_2_units=[{
             "instance_id": "defender",
@@ -2625,18 +2825,17 @@ def test_overwatch_mortal_wounds_apply_aggregate_damage_once():
                 "mortal_wounds": 2,
             }],
         }],
-        attacker_id="charger",
-        attacker_name="Charger",
-        target_id="defender",
-        target_name="Defender",
-        distance=8,
-        overwatch_decision="yes",
+        decision="yes",
+        shooter_id="defender",
+        target_id="charger",
     )
 
-    result = resolve_engine_charge(request)
+    with patch("roster_creator.api.calculate_shooting_volley", return_value={"damage": 2}):
+        result = resolve_engine_movement_overwatch(request)
 
     assert result["overwatch_result"]["damage"] == 2
     assert result["game_state"]["player_1_units"][0]["current_wounds"] == 3
+    assert result["game_state"]["phase"] == "Shooting"
 
 
 def test_trigger_reanimation_heals_damaged_necrons_on_both_teams_and_caps_at_max():
@@ -2769,7 +2968,7 @@ def test_overwatch_rolls_hits_only_on_unmodified_sixes():
     assert result["damage"] == 1
 
 
-def test_charge_prompts_for_overwatch_then_spends_cp_and_resolves_shooting_and_charge():
+def test_charge_does_not_offer_overwatch():
     request = EngineChargeRequest(
         turn=1,
         phase="Charge",
@@ -2824,76 +3023,16 @@ def test_charge_prompts_for_overwatch_then_spends_cp_and_resolves_shooting_and_c
         resolve_engine_charge(request)
     request.player_1_units[0]["cannot_charge_this_turn"] = False
 
-    assert resolve_engine_charge(request) == {"overwatch_prompt": True}
-
-    request.overwatch_decision = "no"
     with patch(
         "roster_creator.engine.state.random.randint",
         side_effect=[6, 6],
     ):
-        declined_result = resolve_engine_charge(request)
-
-    assert declined_result["overwatch_prompt"] is False
-    assert declined_result["overwatch_result"] is None
-    assert declined_result["game_state"]["player_2_cp"] == 1
-    assert declined_result["charge_result"]["success"] is True
-
-    request.overwatch_decision = "pending"
-    assert resolve_engine_charge(request) == {"overwatch_prompt": True}
-    request.overwatch_decision = "yes"
-    with patch(
-        "roster_creator.engine.state.random.randint",
-        side_effect=[6, 6, 1],
-    ) as roll_die:
         result = resolve_engine_charge(request)
 
     assert result["overwatch_prompt"] is False
-    assert result["overwatch_result"]["hit_results"] == [True]
-    assert result["game_state"]["player_2_cp"] == 0
-    assert result["game_state"]["player_1_units"][0]["current_wounds"] == 4
-    assert result["charge_result"] is None
-    assert roll_die.call_count == 3
-
-    request.player_1_units = result["game_state"]["player_1_units"]
-    request.player_2_units = result["game_state"]["player_2_units"]
-    request.player_2_cp = result["game_state"]["player_2_cp"]
-    request.overwatch_decision = "no"
-    with patch(
-        "roster_creator.engine.state.random.randint",
-        side_effect=[6, 6],
-    ):
-        charge_result = resolve_engine_charge(request)
-
-    assert charge_result["charge_result"]["success"] is True
-    assert charge_result["game_state"]["player_1_units"][0]["has_charged"] is True
-
-    request.player_1_units[0]["current_wounds"] = 1
-    request.player_1_units[0]["max_wounds"] = 1
-    request.player_2_cp = 1
-    request.overwatch_decision = "yes"
-    with patch(
-        "roster_creator.engine.state.random.randint",
-        side_effect=[6, 6, 1],
-    ) as roll_die:
-        destroyed_result = resolve_engine_charge(request)
-
-    assert destroyed_result["game_state"]["player_1_units"][0]["current_wounds"] == 0
-    assert destroyed_result["charge_result"] is None
-    assert roll_die.call_count == 3
-
-    request.player_1_units = destroyed_result["game_state"]["player_1_units"]
-    request.player_2_units = destroyed_result["game_state"]["player_2_units"]
-    request.player_2_cp = destroyed_result["game_state"]["player_2_cp"]
-    request.overwatch_decision = "no"
-    with patch("roster_creator.engine.state.random.randint") as roll_die:
-        charge_after_destroyed = resolve_engine_charge(request)
-
-    assert charge_after_destroyed["charge_result"] == {
-        "success": False,
-        "rolls": [],
-        "total": 0,
-    }
-    roll_die.assert_not_called()
+    assert result["overwatch_result"] is None
+    assert result["game_state"]["player_2_cp"] == 1
+    assert result["charge_result"]["success"] is True
 
 
 def test_charge_endpoint_rejects_requests_outside_charge_phase():
@@ -2908,7 +3047,6 @@ def test_charge_endpoint_rejects_requests_outside_charge_phase():
         target_id="defender",
         target_name="Defender",
         distance=6,
-        overwatch_decision="no",
     )
 
     with pytest.raises(HTTPException, match="only be resolved during the Charge phase"):
@@ -2956,7 +3094,6 @@ def test_successful_charge_prompts_and_resolves_heroic_intervention():
         target_id="charged",
         target_name="Charged Unit",
         distance=5,
-        overwatch_decision="no",
     )
     with patch(
         "roster_creator.engine.state.random.randint",
@@ -3043,7 +3180,7 @@ def test_heroic_intervention_distance_is_measured_from_the_charging_unit():
     ) == []
 
 
-def test_grenade_stratagem_rolls_once_per_target_model_applies_fnp_and_spends_cp():
+def test_grenade_stratagem_rolls_six_dice_and_each_four_plus_causes_one_mortal_wound():
     request = EngineGrenadeRequest(
         turn=1,
         phase="Shooting",
@@ -3078,17 +3215,55 @@ def test_grenade_stratagem_rolls_once_per_target_model_applies_fnp_and_spends_cp
 
     with patch(
         "roster_creator.engine.state.random.randint",
-        side_effect=[6, 2, 6, 5, 2],
+        side_effect=[4, 3, 5, 2, 6, 1, 5, 2, 6],
     ) as roll_die:
         result = resolve_engine_grenade(request)
 
-    assert result["grenade_result"]["rolls"] == [6, 2, 6]
-    assert result["grenade_result"]["mortal_wounds"] == 2
-    assert result["grenade_result"]["fnp_rolls"] == [5, 2]
+    assert result["grenade_result"]["rolls"] == [4, 3, 5, 2, 6, 1]
+    assert result["grenade_result"]["mortal_wounds"] == 3
+    assert result["grenade_result"]["fnp_rolls"] == [5, 2, 6]
+    assert result["grenade_result"]["fnp_results"] == [True, False, True]
     assert result["grenade_result"]["damage"] == 1
     assert result["game_state"]["player_1_cp"] == 0
     assert result["game_state"]["player_2_units"][0]["current_wounds"] == 2
-    assert roll_die.call_count == 5
+    assert roll_die.call_count == 9
+
+
+def test_grenade_stratagem_cannot_target_a_unit_in_engagement_range():
+    request = EngineGrenadeRequest(
+        turn=1,
+        phase="Shooting",
+        active_player=1,
+        player_1_cp=1,
+        player_1_units=[{
+            "instance_id": "grenadier",
+            "name": "Grenadier",
+            "team": 1,
+            "current_wounds": 1,
+            "max_wounds": 1,
+            "x": 10,
+            "y": 10,
+            "is_deployed": True,
+        }],
+        player_2_units=[{
+            "instance_id": "target",
+            "name": "Target Unit",
+            "team": 2,
+            "current_wounds": 1,
+            "max_wounds": 1,
+            "x": 12,
+            "y": 10,
+            "is_deployed": True,
+        }],
+        attacker_id="grenadier",
+        target_id="target",
+    )
+
+    with patch("roster_creator.engine.state.random.randint") as roll_die:
+        with pytest.raises(HTTPException, match="within Engagement Range"):
+            resolve_engine_grenade(request)
+
+    roll_die.assert_not_called()
 
 
 def test_grenade_stratagem_rejects_targets_outside_eight_inches_without_rolling():
@@ -3512,12 +3687,13 @@ def test_devastating_wounds_bypass_saves_and_apply_damage_as_mortal_wounds():
         5,
         toughness=4,
         save=2,
-        invulnerable_save=2,
+        invulnerable_save=4,
+        feel_no_pain=5,
     )
 
     with patch(
         "roster_creator.engine.state.random.randint",
-        side_effect=[4, 6],
+        side_effect=[4, 6, 5, 3],
     ) as roll_die:
         result = calculate_shooting(
             attacker,
@@ -3539,10 +3715,12 @@ def test_devastating_wounds_bypass_saves_and_apply_damage_as_mortal_wounds():
     assert result["save_rolls"] == []
     assert result["failed_saves"] == 0
     assert result["mortal_wounds"] == 2
-    assert result["mortal_damage"] == 2
-    assert result["damage"] == 2
-    assert result["target_current_wounds"] == 3
-    assert roll_die.call_count == 2
+    assert result["mortal_damage"] == 1
+    assert result["fnp_rolls"] == [5, 3]
+    assert result["fnp_results"] == [True, False]
+    assert result["damage"] == 1
+    assert result["target_current_wounds"] == 4
+    assert roll_die.call_count == 4
 
 
 def test_twin_linked_and_devastating_wounds_are_applied_in_melee():
@@ -3842,7 +4020,6 @@ def test_waaagh_allows_orks_to_charge_after_advancing():
         target_id="defender",
         target_name="Defender",
         distance=6,
-        overwatch_decision="no",
     )
 
     with pytest.raises(HTTPException, match="cannot charge after Advancing"):

@@ -503,7 +503,6 @@ class TestActsOfFaith:
                 target_name="Enemy",
                 distance=5.0,
                 fate_die=die,
-                overwatch_decision="no",
             ))
 
     def test_miracle_die_substitutes_for_a_charge_roll(self):
@@ -618,13 +617,13 @@ class TestTurnOrder:
         assert result["winner"] is None
         assert (result["turn"], result["active_player"]) == (5, 2)
 
-    def test_command_point_goes_to_player_one_for_the_first_turn(self):
+    def test_both_players_gain_command_points_for_the_first_turn(self):
         state = finish_engine_deployment(EngineEndTurnRequest(**request_state(
             [], [], turn=1, phase="Deployment", active_player=2,
         )))
 
         assert state["player_1_cp"] == 1
-        assert state["player_2_cp"] == 0
+        assert state["player_2_cp"] == 1
 
     def test_a_full_game_grants_one_miracle_die_per_round(self):
         with patch.object(engine_state.random, "randint", return_value=4):
@@ -765,7 +764,6 @@ class TestPowerFromPain:
                 target_id="enemy",
                 target_name="Enemy",
                 distance=8.0,
-                overwatch_decision="no",
             ))
 
         assert result["charge_result"]["rolls"] == [4, 4]

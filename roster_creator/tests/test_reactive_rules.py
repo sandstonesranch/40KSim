@@ -9,6 +9,7 @@ from roster_creator.api import (
     EngineDeployUnitRequest,
     EngineEndTurnRequest,
     EngineGrenadeRequest,
+    EngineMovementOverwatchRequest,
     EngineTeleportAssaultRequest,
     EngineUnitDestroyedRequest,
     deploy_engine_unit,
@@ -16,6 +17,7 @@ from roster_creator.api import (
     register_engine_unit_destruction,
     resolve_engine_charge,
     resolve_engine_grenade,
+    resolve_engine_movement_overwatch,
     score_engine_primary,
     start_engine_fight,
     use_engine_teleport_assault,
@@ -429,7 +431,7 @@ class TestCultAmbush:
 
 
 class TestCultAmbushDuringACharge:
-    def charge(self, charger: BoardUnit, shooter: BoardUnit, decision: str, roll: int = 4) -> dict:
+    def charge(self, charger: BoardUnit, shooter: BoardUnit, roll: int = 4) -> dict:
         outcome = {"damage": charger.current_wounds, "mortal_damage": 0}
         with (
             patch("roster_creator.api.calculate_shooting_volley", return_value=outcome),
@@ -447,13 +449,29 @@ class TestCultAmbushDuringACharge:
                 target_id=shooter.instance_id,
                 target_name=shooter.name,
                 distance=5.0,
-                overwatch_decision=decision,
             ))
 
     def test_overwatch_kill_can_return_the_charger_to_reserves(self):
         shooter = make_unit("shooter", team=2, x=5.0, weapons=[dict(GUN)])
+        charger = cultist()
+        charger.has_moved = True
+        outcome = {"damage": charger.current_wounds, "mortal_damage": 0}
 
-        result = self.charge(cultist(), shooter, "yes")
+        with (
+            patch("roster_creator.api.calculate_shooting_volley", return_value=outcome),
+            patch.object(engine_state.random, "randint", return_value=4),
+        ):
+            result = resolve_engine_movement_overwatch(EngineMovementOverwatchRequest(
+                **request_state(
+                    [charger],
+                    [shooter],
+                    phase="Overwatch",
+                    player_2_cp=1,
+                ),
+                decision="yes",
+                shooter_id=shooter.instance_id,
+                target_id=charger.instance_id,
+            ))
 
         unit = result["game_state"]["player_1_units"][0]
         assert unit["is_in_reserves"] is True
@@ -464,7 +482,7 @@ class TestCultAmbushDuringACharge:
         shooter = make_unit("shooter", team=2, x=5.0, weapons=[dict(GUN)])
         returned = cultist(is_in_reserves=True, is_deployed=False)
 
-        result = self.charge(returned, shooter, "no")
+        result = self.charge(returned, shooter)
 
         assert result["charge_result"]["success"] is False
         assert result["charge_result"]["rolls"] == []

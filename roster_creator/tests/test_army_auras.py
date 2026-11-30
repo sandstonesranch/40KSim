@@ -6,15 +6,15 @@ from fastapi import HTTPException
 
 from roster_creator.api import (
     EngineActivateArmyRuleRequest,
-    EngineChargeRequest,
     EngineEndTurnRequest,
     EngineGrenadeRequest,
+    EngineMovementOverwatchRequest,
     EngineShootRequest,
     EngineUnitDestroyedRequest,
     activate_engine_army_rule,
     end_engine_turn,
     register_engine_unit_destruction,
-    resolve_engine_charge,
+    resolve_engine_movement_overwatch,
     resolve_engine_grenade,
     shoot_engine_attack,
     start_engine_shooting,
@@ -490,24 +490,22 @@ class TestJudgementTokens:
 
 
 def overwatch(charger: BoardUnit, shooter: BoardUnit, damage: int) -> dict:
-    """Resolve an Overwatch shot from shooter (Player 2) at charger (Player 1)."""
+    """Resolve Movement-phase Overwatch from Player 2 at a moved Player 1 unit."""
     shooter.weapons = [dict(GUN)]
+    charger.has_moved = True
     bystander = make_unit("bystander", team=2, x=7.0)
     outcome = {"damage": damage, "mortal_damage": 0}
     with patch("roster_creator.api.calculate_shooting_volley", return_value=outcome):
-        result = resolve_engine_charge(EngineChargeRequest(
+        result = resolve_engine_movement_overwatch(EngineMovementOverwatchRequest(
             **request_state(
                 [charger],
                 [shooter, bystander],
-                phase="Charge",
+                phase="Overwatch",
                 player_2_cp=1,
             ),
-            attacker_id=charger.instance_id,
-            attacker_name=charger.name,
-            target_id=shooter.instance_id,
-            target_name=shooter.name,
-            distance=5.0,
-            overwatch_decision="yes",
+            decision="yes",
+            shooter_id=shooter.instance_id,
+            target_id=charger.instance_id,
         ))
     return {unit["instance_id"]: unit for unit in result["game_state"]["player_2_units"]}
 

@@ -5,207 +5,104 @@ import random
 import re
 from typing import Any
 
-from wh40kdc import Dataset
+from wh40kdc import Dataset, describe_scoring_card
 
+
+MISSION_DATASET = Dataset.embedded()
+
+
+def _is_11th_edition(record: dict[str, Any]) -> bool:
+    game_version = record.get("game_version")
+    return isinstance(game_version, dict) and game_version.get("edition") == "11th"
+
+
+def _mission_card_description(card: dict[str, Any]) -> str:
+    text = card.get("text")
+    if isinstance(text, str) and text.strip():
+        return text.strip()
+    return "\n".join(describe_scoring_card(card))
+
+
+_mission_cards = [
+    card for card in MISSION_DATASET.mission_cards.all if _is_11th_edition(card)
+]
+_primary_cards = [card for card in _mission_cards if card.get("card_type") == "primary"]
+_secondary_cards = [card for card in _mission_cards if card.get("card_type") == "secondary"]
 
 MISSION_DATA = {
     "primary": {
-        "take-and-hold": {
-            "name": "Take and Hold",
-            "desc": (
-                "At the end of your Command phase, score 5 VP if you control at "
-                "least one objective, and 5 VP more if you control more objectives "
-                "than your opponent."
-            ),
-        },
-        "priority-targets": {
-            "name": "Priority Targets",
-            "desc": (
-                "Select two objective markers in No Man's Land as Priority Targets. "
-                "Score primary VP for holding objectives during your Command phase, "
-                "then score bonus VP at battle end for each Priority Target you control."
-            ),
-        },
-        "purge-the-foe": {
-            "name": "Purge the Foe",
-            "desc": (
-                "Score VP for destroying enemy units during your turn and for "
-                "destroying more enemy units than your opponent during a battle round."
-            ),
-        },
-        "scorched-earth": {
-            "name": "Scorched Earth",
-            "desc": (
-                "Placeholder matched-play mission: score by controlling objectives "
-                "and completing actions at objectives."
-            ),
-        },
-        "supply-drop": {
-            "name": "Supply Drop",
-            "desc": (
-                "Placeholder matched-play mission: score by controlling the active "
-                "supply objective as it changes during the battle."
-            ),
-        },
+        card["id"]: {"name": card["name"], "desc": _mission_card_description(card)}
+        for card in _primary_cards
     },
     "secondary": {
-        "assassination": {
-            "name": "Assassination",
-            "desc": (
-                "Score 4 VP each time an enemy Character model is destroyed, and "
-                "an additional 4 VP at battle end if the enemy Warlord was destroyed."
-            ),
-        },
-        "bring-it-down": {
-            "name": "Bring it Down",
-            "desc": (
-                "Score 2 VP for each enemy Monster or Vehicle model destroyed, or "
-                "4 VP if it had a Wounds characteristic of 10 or more."
-            ),
-        },
-        "cull-the-horde": {
-            "name": "Cull the Horde",
-            "desc": (
-                "Score 5 VP each time you destroy an enemy unit that started the "
-                "battle with 20 or more models."
-            ),
-        },
+        card["id"]: {"name": card["name"], "desc": _mission_card_description(card)}
+        for card in _secondary_cards
     },
 }
 
-FORCE_DISPOSITIONS = (
-    "Take and Hold",
-    "Purge the Foe",
-    "Priority Targets",
-    "Reconnaissance",
-    "Disruption",
+FORCE_DISPOSITIONS = tuple(
+    disposition["name"]
+    for disposition in MISSION_DATASET.force_dispositions.all
+    if _is_11th_edition(disposition)
 )
-
-PRIMARY_MISSION_NAMES = tuple(
-    mission["name"] for mission in MISSION_DATA["primary"].values()
-)
+_force_disposition_name_by_id = {
+    disposition["id"]: disposition["name"]
+    for disposition in MISSION_DATASET.force_dispositions.all
+    if _is_11th_edition(disposition)
+}
+PRIMARY_MISSION_NAMES = tuple(mission["name"] for mission in MISSION_DATA["primary"].values())
+DEFAULT_PLAYER_1_DISPOSITION = FORCE_DISPOSITIONS[0]
+DEFAULT_PLAYER_2_DISPOSITION = FORCE_DISPOSITIONS[1]
+DEFAULT_PRIMARY_MISSION = PRIMARY_MISSION_NAMES[0]
 
 MISSION_MATRIX = {
-    (player_1_disposition, player_2_disposition): PRIMARY_MISSION_NAMES[
-        (player_1_index + player_2_index) % len(PRIMARY_MISSION_NAMES)
-    ]
-    for player_1_index, player_1_disposition in enumerate(FORCE_DISPOSITIONS)
-    for player_2_index, player_2_disposition in enumerate(FORCE_DISPOSITIONS)
+    (
+        _force_disposition_name_by_id[matchup["disposition"]],
+        _force_disposition_name_by_id[matchup["opponent_disposition"]],
+    ): MISSION_DATA["primary"][matchup["mission_id"]]["name"]
+    for matchup in MISSION_DATASET.mission_matchups.all
+    if _is_11th_edition(matchup)
+    and matchup["disposition"] in _force_disposition_name_by_id
+    and matchup["opponent_disposition"] in _force_disposition_name_by_id
+    and matchup["mission_id"] in MISSION_DATA["primary"]
 }
+
+
+def _secondary_condition_type(card: dict[str, Any]) -> str | None:
+    per_values = {
+        award.get("per")
+        for award in card.get("awards", [])
+        if isinstance(award.get("per"), str)
+    }
+    if any(value.startswith("enemy-character-model") for value in per_values):
+        return "destroy_character"
+    if any(value.startswith("enemy-model-with-wounds-10-or-more") for value in per_values):
+        return "destroy_wounds_10"
+    if any(value.startswith("enemy-unit-of-13-or-more-starting-strength") for value in per_values):
+        return "destroy_strength_13"
+    if "enemy-unit-destroyed-this-turn" in per_values:
+        return "destroy_unit"
+    return None
+
+
+def _secondary_vp_value(card: dict[str, Any]) -> int:
+    values = [
+        award.get(field_name, 0)
+        for award in card.get("awards", [])
+        for field_name in ("vp", "vp_max", "vp_per")
+        if isinstance(award.get(field_name), int)
+    ]
+    return max(values, default=0)
+
 
 SECONDARY_MISSION_DECK = [
     {
-        "id": "assassination",
-        "name": "Assassination",
-        "description": "Destroy an enemy Character unit to complete this objective.",
-        "vp_value": 5,
-        "condition_type": "destroy_character",
-    },
-    {
-        "id": "bring-it-down",
-        "name": "Bring It Down",
-        "description": "Destroy an enemy Vehicle or Monster unit to complete this objective.",
-        "vp_value": 5,
-        "condition_type": "destroy_vehicle_or_monster",
-    },
-    {
-        "id": "cull-the-horde",
-        "name": "Cull the Horde",
-        "description": "Destroy an enemy Infantry unit to complete this objective.",
-        "vp_value": 5,
-        "condition_type": "destroy_infantry",
-    },
-    {
-        "id": "cleanse",
-        "name": "Cleanse",
-        "description": "Hold an objective with a unit that Remained Stationary. Objective-control scoring is not yet implemented.",
-        "vp_value": 5,
-        "condition_type": "hold_objective",
-    },
-    {
-        "id": "deploy-teleport-homer",
-        "name": "Deploy Teleport Homer",
-        "description": "Complete an action in the specified battlefield area. Action scoring is not yet implemented.",
-        "vp_value": 5,
-        "condition_type": "future",
-    },
-    {
-        "id": "engage-on-all-fronts",
-        "name": "Engage on All Fronts",
-        "description": "Control battlefield quarters with units. Quarter-control scoring is not yet implemented.",
-        "vp_value": 5,
-        "condition_type": "future",
-    },
-    {
-        "id": "behind-enemy-lines",
-        "name": "Behind Enemy Lines",
-        "description": "Have units in the enemy deployment zone. Zone scoring is not yet implemented.",
-        "vp_value": 5,
-        "condition_type": "future",
-    },
-    {
-        "id": "area-denial",
-        "name": "Area Denial",
-        "description": "Control the center of the battlefield. Area-control scoring is not yet implemented.",
-        "vp_value": 5,
-        "condition_type": "future",
-    },
-    {
-        "id": "no-prisoners",
-        "name": "No Prisoners",
-        "description": "Destroy enemy models. Model-count scoring is not yet implemented.",
-        "vp_value": 5,
-        "condition_type": "future",
-    },
-    {
-        "id": "storm-hostile-objective",
-        "name": "Storm Hostile Objective",
-        "description": "Capture an objective controlled by your opponent. Objective scoring is not yet implemented.",
-        "vp_value": 5,
-        "condition_type": "future",
-    },
-    {
-        "id": "recover-assets",
-        "name": "Recover Assets",
-        "description": "Complete the mission's recovery action. Action scoring is not yet implemented.",
-        "vp_value": 5,
-        "condition_type": "future",
-    },
-    {
-        "id": "secure-no-mans-land",
-        "name": "Secure No Man's Land",
-        "description": "Control objectives in No Man's Land. Objective scoring is not yet implemented.",
-        "vp_value": 5,
-        "condition_type": "future",
-    },
-    {
-        "id": "extend-battle-lines",
-        "name": "Extend Battle Lines",
-        "description": "Control objectives in your deployment zone and No Man's Land. Objective scoring is not yet implemented.",
-        "vp_value": 5,
-        "condition_type": "future",
-    },
-    {
-        "id": "overwhelming-force",
-        "name": "Overwhelming Force",
-        "description": "Destroy enemy units that were controlling objectives. Objective scoring is not yet implemented.",
-        "vp_value": 5,
-        "condition_type": "future",
-    },
-    {
-        "id": "take-the-flanks",
-        "name": "Take the Flanks",
-        "description": "Control objectives on the battlefield flanks. Objective scoring is not yet implemented.",
-        "vp_value": 5,
-        "condition_type": "future",
-    },
-    {
-        "id": "tempting-target",
-        "name": "Tempting Target",
-        "description": "Control the selected target objective. Objective scoring is not yet implemented.",
-        "vp_value": 5,
-        "condition_type": "future",
-    },
+        **card,
+        "description": _mission_card_description(card),
+        "vp_value": _secondary_vp_value(card),
+        "condition_type": _secondary_condition_type(card),
+    }
+    for card in _secondary_cards
 ]
 
 TRANSPORT_CAPACITIES_BY_NAME = {
@@ -555,6 +452,7 @@ class BoardUnit:
     model_count: InitVar[int | None] = None
     max_models: int = 1
     objective_control: int = 1
+    objective_control_before_battle_shock: int | None = None
     save: int = 3
     invulnerable_save: int | None = None
     is_in_melee: bool = False
@@ -640,6 +538,22 @@ class BoardUnit:
             self.x, self.y = unit_model_center(self)
             self.z = unit_model_height(self)
         self.max_models = max(self.max_models, len(self.models))
+        if self.is_battle_shocked:
+            if self.objective_control_before_battle_shock is None:
+                self.objective_control_before_battle_shock = self.objective_control
+            self.objective_control = 0
+
+
+def set_battle_shocked(unit: BoardUnit, shocked: bool) -> None:
+    if shocked:
+        if not unit.is_battle_shocked and unit.objective_control_before_battle_shock is None:
+            unit.objective_control_before_battle_shock = unit.objective_control
+        unit.objective_control = 0
+    else:
+        if unit.objective_control_before_battle_shock is not None:
+            unit.objective_control = unit.objective_control_before_battle_shock
+        unit.objective_control_before_battle_shock = None
+    unit.is_battle_shocked = shocked
 
 
 def unit_model_center(unit: BoardUnit) -> tuple[float, float]:
@@ -905,13 +819,16 @@ class GameState:
     player_2_units: list[BoardUnit] = field(default_factory=list)
     player_1_vp: int = 0
     player_2_vp: int = 0
+    player_1_primary_vp: int = 0
+    player_2_primary_vp: int = 0
     player_1_cp: int = 0
     player_2_cp: int = 0
     deployment_map: str = "Dawn of War"
-    primary_mission: str = "Take and Hold"
+    primary_mission: str = DEFAULT_PRIMARY_MISSION
+    player_2_primary_mission: str = DEFAULT_PRIMARY_MISSION
     mission_mode: str = "Matched Play"
-    player_1_force_disposition: str = "Take and Hold"
-    player_2_force_disposition: str = "Purge the Foe"
+    player_1_force_disposition: str = DEFAULT_PLAYER_1_DISPOSITION
+    player_2_force_disposition: str = DEFAULT_PLAYER_2_DISPOSITION
     player_1_zone: dict[str, int] = field(
         default_factory=lambda: get_deployment_zones("Dawn of War")[0]
     )
@@ -955,9 +872,9 @@ class GameState:
 
     def gain_cp(self, player: int) -> None:
         if player == 1:
-            self.player_1_cp += 1
+            self.player_1_cp = min(6, self.player_1_cp + 1)
         elif player == 2:
-            self.player_2_cp += 1
+            self.player_2_cp = min(6, self.player_2_cp + 1)
         else:
             raise ValueError("Command Points can only be granted to player 1 or 2.")
 
@@ -1215,7 +1132,7 @@ def attempt_cult_ambush(game_state: GameState, unit: BoardUnit) -> bool:
     unit.current_wounds = unit.max_wounds
     set_model_count(unit, max(1, unit.max_models))
     unit.judgement_tokens = 0
-    unit.is_battle_shocked = False
+    set_battle_shocked(unit, False)
     unit.has_charged = False
     unit.has_shot = False
     unit.has_fought = False
@@ -1781,6 +1698,7 @@ def get_heroic_intervention_candidates(
         if unit.current_wounds > 0
         and unit.is_deployed
         and not unit.is_embarked
+        and not unit.is_battle_shocked
         and any("CHARACTER" in keyword.upper() for keyword in unit.keywords)
         and get_closest_model_distance(unit, charging_unit or charged_unit) <= 6
         and (charging_unit is None or not within_engagement_range(unit, charging_unit))
@@ -1922,18 +1840,15 @@ def advance_fight_pile_in(game_state: GameState, finish_player: bool = False) ->
 def check_battle_shock(unit: BoardUnit) -> bool:
     if unit.max_wounds <= 0:
         raise ValueError("A unit must have positive maximum wounds to test Battle-shock.")
-    below_half_strength = (
-        unit.current_wounds * 2 < unit.max_wounds
-        or get_model_count(unit) * 2 < max(1, unit.max_models)
-    )
+    below_half_strength = get_model_count(unit) * 2 < max(1, unit.max_models)
     if unit.current_wounds <= 0 or not below_half_strength:
-        unit.is_battle_shocked = False
+        set_battle_shocked(unit, False)
         return False
 
     leadership = max(2, unit.leadership)
     shadow_bonus = 1 if SHADOW_OF_CHAOS_AURA in unit.active_auras else 0
     test_result = random.randint(1, 6) + random.randint(1, 6) + shadow_bonus
-    unit.is_battle_shocked = test_result < leadership
+    set_battle_shocked(unit, test_result < leadership)
     return unit.is_battle_shocked
 
 
@@ -1974,11 +1889,14 @@ def calculate_primary_score(game_state: GameState, active_player: int) -> int:
         updated_objectives.append({**objective, "controlled_by": controller})
 
     game_state.objectives = updated_objectives
-    score = controlled_objectives * 5
+    primary_vp_key = f"player_{active_player}_primary_vp"
+    primary_vp = getattr(game_state, primary_vp_key)
+    score = min(controlled_objectives * 5, 15, max(0, 45 - primary_vp))
     if active_player == 1:
         game_state.player_1_vp += score
     else:
         game_state.player_2_vp += score
+    setattr(game_state, primary_vp_key, primary_vp + score)
     game_state.primary_scored.append(scoring_key)
     return score
 
@@ -2214,11 +2132,13 @@ def resolve_grenade_stratagem(
         raise ValueError("Grenades must target an enemy unit.")
     if attacker.current_wounds <= 0 or target.current_wounds <= 0:
         raise ValueError("Destroyed units cannot use or be targeted by Grenades.")
+    if within_engagement_range(attacker, target):
+        raise ValueError("Grenades cannot target a unit within Engagement Range of the throwing unit.")
     if get_closest_model_distance(attacker, target) > range_inches:
         raise ValueError("The target unit is outside Grenade range (8 inches).")
 
-    rolls = [random.randint(1, 6) for _ in range(get_model_count(target))]
-    mortal_wounds = sum(roll == 6 for roll in rolls)
+    rolls = [random.randint(1, 6) for _ in range(6)]
+    mortal_wounds = sum(roll >= 4 for roll in rolls)
     mortal_result = calculate_mortal_wounds(target, mortal_wounds)
     return {
         "rolls": rolls,
@@ -2527,10 +2447,10 @@ def calculate_shooting(
     if not overwatch:
         hit_bonus += detachment_buffs["hit_bonus"]
         modifiers.extend(detachment_buffs["modifiers"])
-    if doctrina_imperative == "Protector" and not is_melee:
+    if not overwatch and doctrina_imperative == "Protector" and not is_melee:
         hit_bonus += 1
         modifiers.append("Protector Imperative: +1 to ranged Hit rolls")
-    elif doctrina_imperative == "Conqueror" and is_melee:
+    elif not overwatch and doctrina_imperative == "Conqueror" and is_melee:
         hit_bonus += 1
         modifiers.append("Conqueror Imperative: +1 to melee Hit rolls")
     judgement_tokens = (
@@ -2574,7 +2494,7 @@ def calculate_shooting(
         wound_target = 5
     wound_target = max(2, wound_target - min(1, wound_bonus))
 
-    torrent = weapon_keyword_value(weapon, "torrent") is not None
+    torrent = not overwatch and weapon_keyword_value(weapon, "torrent") is not None
     hit_rolls = [] if torrent else [random.randint(1, 6) for _ in range(total_attacks)]
     hit_results = (
         [True] * total_attacks

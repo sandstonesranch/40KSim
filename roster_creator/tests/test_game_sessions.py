@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 import pytest
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from roster_creator import api
@@ -128,10 +129,85 @@ class TestStartGame:
         body = self.start()
 
         assert body["game_id"] in ACTIVE_GAMES
+        assert len(body["join_code"]) == 6
+        assert body["join_code"].isalnum()
+        assert body["player_2_joined"] is False
         assert stored(body["game_id"])["phase"] == body["game_state"]["phase"] == "Deployment"
 
     def test_each_game_gets_its_own_id(self):
         assert self.start()["game_id"] != self.start()["game_id"]
+
+    def test_join_code_assigns_player_two_and_returns_the_current_state(self):
+        created = self.start()
+
+        joined = api.join_engine_game(created["join_code"].lower())
+
+        assert joined["game_id"] == created["game_id"]
+        assert joined["game_state"]["phase"] == created["game_state"]["phase"]
+        assert joined["game_state"]["player_1_units"] == created["game_state"]["player_1_units"]
+        assert joined["player_id"] == 2
+        assert joined["player_2_joined"] is True
+        assert ACTIVE_GAMES.get(created["game_id"]).player_2_joined is True
+
+    def test_unknown_join_code_is_rejected(self):
+        with pytest.raises(HTTPException) as error:
+            api.join_engine_game("XXXXXX")
+
+        assert error.value.status_code == 404
+
+    def test_second_player_cannot_claim_an_occupied_seat(self):
+        created = self.start()
+
+        with TestClient(app) as client:
+            api.join_engine_game(created["join_code"])
+            with client.websocket_connect(f"/ws/game/{created['game_id']}/2") as player_2:
+                assert player_2.receive_json()["type"] == "snapshot"
+                with pytest.raises(HTTPException) as error:
+                    api.join_engine_game(created["join_code"])
+
+        assert error.value.status_code == 409
+
+    def test_configuring_game_keeps_the_existing_room_and_updates_its_state(self):
+        created = self.start()
+        request = api.EngineGameSetupRequest(
+            deployment_map="Hammer and Anvil",
+            mission_mode="Matched Play",
+        )
+
+        configured = api.configure_engine_game(created["game_id"], request)
+
+        assert configured["game_id"] == created["game_id"]
+        assert configured["join_code"] == created["join_code"]
+        assert configured["game_state"]["deployment_map"] == "Hammer and Anvil"
+        assert stored(created["game_id"])["deployment_map"] == "Hammer and Anvil"
+
+    def test_websocket_room_broadcasts_join_and_successful_action_updates(self):
+        game_id = shooting_game()
+        session = ACTIVE_GAMES.get(game_id)
+
+        with TestClient(app) as client:
+            with client.websocket_connect(f"/ws/game/{game_id}/1") as player_1:
+                initial = player_1.receive_json()
+                assert initial["type"] == "snapshot"
+                assert initial["game_id"] == game_id
+
+                api.join_engine_game(session.join_code)
+                joined = player_1.receive_json()
+                assert joined["type"] == "player_joined"
+                assert joined["player_2_joined"] is True
+
+                with client.websocket_connect(f"/ws/game/{game_id}/2") as player_2:
+                    assert player_2.receive_json()["type"] == "snapshot"
+                    act(game_id, "start-charge")
+
+                    first_update = player_1.receive_json()
+                    second_update = player_2.receive_json()
+                    assert first_update["type"] == second_update["type"] == "state_update"
+                    assert first_update["game_state"]["phase"] == "Charge"
+                    assert second_update["game_state"]["phase"] == "Charge"
+                left = player_1.receive_json()
+                assert left["type"] == "player_left"
+                assert left["player_2_joined"] is False
 
     def test_editing_the_returned_state_does_not_change_the_server(self):
         body = self.start()
@@ -167,16 +243,21 @@ class TestStartGame:
         assert squad["model_count"] == 20
 
     def test_force_dispositions_generate_matched_play_mission(self):
+        player_1_disposition = api.DEFAULT_PLAYER_1_DISPOSITION
+        player_2_disposition = api.DEFAULT_PLAYER_2_DISPOSITION
         body = api.start_engine_session(EngineStartGameRequest(
-            roster_1={**GUARD_ROSTER, "force_disposition": "Take and Hold"},
-            roster_2={**GUARD_ROSTER, "force_disposition": "Purge the Foe"},
+            roster_1={**GUARD_ROSTER, "force_disposition": player_1_disposition},
+            roster_2={**GUARD_ROSTER, "force_disposition": player_2_disposition},
         ))
 
         assert body["game_state"]["mission_mode"] == "Matched Play"
-        assert body["game_state"]["player_1_force_disposition"] == "Take and Hold"
-        assert body["game_state"]["player_2_force_disposition"] == "Purge the Foe"
+        assert body["game_state"]["player_1_force_disposition"] == player_1_disposition
+        assert body["game_state"]["player_2_force_disposition"] == player_2_disposition
         assert body["game_state"]["primary_mission"] == api.MISSION_MATRIX[
-            ("Take and Hold", "Purge the Foe")
+            (player_1_disposition, player_2_disposition)
+        ]
+        assert body["game_state"]["player_2_primary_mission"] == api.MISSION_MATRIX[
+            (player_2_disposition, player_1_disposition)
         ]
 
     def test_invalid_force_disposition_is_rejected(self):
@@ -191,15 +272,17 @@ class TestStartGame:
 
 class TestPrimaryMissionGeneration:
     def test_open_play_draws_randomly_from_mission_table(self):
-        with patch("roster_creator.api.random.choice", return_value="Scorched Earth"):
+        mission_name = api.PRIMARY_MISSION_NAMES[0]
+        with patch("roster_creator.api.random.choice", return_value=mission_name):
             result = api.draw_primary_mission(PrimaryMissionRequest(
                 mission_mode="Open Play",
-                player_1_force_disposition="Take and Hold",
-                player_2_force_disposition="Purge the Foe",
+                player_1_force_disposition=api.DEFAULT_PLAYER_1_DISPOSITION,
+                player_2_force_disposition=api.DEFAULT_PLAYER_2_DISPOSITION,
             ))
 
-        assert result["primary_mission"] == "Scorched Earth"
-        assert result["mission"]["name"] == "Scorched Earth"
+        assert result["primary_mission"] == mission_name
+        assert result["player_2_primary_mission"] == mission_name
+        assert result["mission"]["name"] == mission_name
         assert result["mission"]["desc"]
 
 
@@ -253,6 +336,90 @@ class TestPhases:
         game_id = shooting_game()
 
         assert rejected(game_id, "start-fight").status_code == 409
+
+
+class TestMovementOverwatch:
+    def test_end_of_movement_offers_overwatch_against_a_unit_that_moved(self):
+        moved_unit = make_unit("moved", 1, x=20, has_moved=True, save=6)
+        shooter = make_unit(
+            "shooter",
+            2,
+            x=12,
+            current_wounds=1,
+            max_wounds=1,
+            max_models=1,
+            model_count=1,
+            weapons=[GUN],
+        )
+        game_id = new_game(
+            [moved_unit],
+            [shooter],
+            phase="Movement",
+            player_2_cp=1,
+        )
+
+        prompt = act(game_id, "start-shooting")
+
+        assert prompt["overwatch_prompt"] is True
+        assert prompt["overwatch_options"] == [{
+            "shooter_id": "shooter",
+            "shooter_name": "shooter",
+            "target_id": "moved",
+            "target_name": "moved",
+        }]
+        assert stored(game_id)["phase"] == "Overwatch"
+        assert rejected(game_id, "move-unit", unit_id="moved", x=25, y=20).status_code == 409
+
+        with patch("roster_creator.engine.state.random.randint", side_effect=[6] * 8 + [1] * 4):
+            result = act(
+                game_id,
+                "resolve-overwatch",
+                decision="yes",
+                shooter_id="shooter",
+                target_id="moved",
+            )
+
+        assert result["game_state"]["phase"] == "Shooting"
+        assert result["game_state"]["player_2_cp"] == 0
+        assert result["overwatch_result"]["hit_results"] == [True] * 4
+        assert result["game_state"]["player_1_units"][0]["current_wounds"] < 10
+
+    def test_declining_movement_overwatch_begins_shooting(self):
+        moved_unit = make_unit("moved", 1, x=20, has_moved=True)
+        shooter = make_unit("shooter", 2, x=12)
+        game_id = new_game(
+            [moved_unit],
+            [shooter],
+            phase="Movement",
+            player_2_cp=1,
+        )
+
+        act(game_id, "start-shooting")
+        result = act(game_id, "resolve-overwatch", decision="no")
+
+        assert result["game_state"]["phase"] == "Shooting"
+        assert result["game_state"]["player_2_cp"] == 1
+
+    def test_a_unit_that_remained_stationary_does_not_trigger_overwatch(self):
+        stationary = make_unit(
+            "stationary",
+            1,
+            x=20,
+            has_moved=True,
+            remained_stationary=True,
+        )
+        shooter = make_unit("shooter", 2, x=12)
+        game_id = new_game(
+            [stationary],
+            [shooter],
+            phase="Movement",
+            player_2_cp=1,
+        )
+
+        result = act(game_id, "start-shooting")
+
+        assert "overwatch_prompt" not in result
+        assert result["game_state"]["phase"] == "Shooting"
         assert stored(game_id)["phase"] == "Shooting"
 
     def test_end_turn_uses_the_stored_turn_and_player(self):
@@ -309,7 +476,7 @@ class TestSecondaryMissions:
                 self.card("cleanse"),
                 self.card("assassination"),
                 self.card("bring-it-down"),
-                self.card("cull-the-horde"),
+                self.card("no-prisoners"),
             ],
         )
         player_1_draw = act(game_id, "draw-secondary-missions")["drawn_secondaries"]
@@ -333,8 +500,9 @@ class TestSecondaryMissions:
                 2,
                 x=20,
                 current_wounds=1,
-                max_wounds=1,
+                max_wounds=10,
                 model_count=1,
+                wounds_per_model=10,
                 toughness=1,
                 save=7,
                 keywords=["Vehicle"],
@@ -666,6 +834,16 @@ class TestRerolls:
         act(game_id, "combat-reroll", stage="hit")
 
         assert stored(game_id)["player_1_cp"] == 1
+
+    def test_battle_shocked_attacker_cannot_use_command_reroll(self):
+        game_id = self.game_with_failed_hits()
+        stored_unit(game_id, "shooter")["is_battle_shocked"] = True
+
+        error = rejected(game_id, "combat-reroll", stage="hit")
+
+        assert error.status_code == 409
+        assert "Battle-shocked" in error.detail
+        assert stored(game_id)["player_1_cp"] == 2
 
     def test_dice_can_only_be_rerolled_once(self):
         game_id = self.game_with_failed_hits()

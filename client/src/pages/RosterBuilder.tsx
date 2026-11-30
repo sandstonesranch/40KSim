@@ -138,14 +138,6 @@ type SavedRosterData = {
   forceDisposition?: string;
 };
 
-const FORCE_DISPOSITIONS = [
-  'Take and Hold',
-  'Purge the Foe',
-  'Priority Targets',
-  'Reconnaissance',
-  'Disruption',
-] as const;
-
 function RosterBuilder() {
   const navigate = useNavigate();
   const [savedData] = useState<SavedRosterData>(() => {
@@ -199,7 +191,6 @@ function RosterBuilder() {
           ? parsed.pointsLimit
           : undefined,
         forceDisposition: typeof parsed.forceDisposition === 'string'
-          && FORCE_DISPOSITIONS.includes(parsed.forceDisposition as typeof FORCE_DISPOSITIONS[number])
           ? parsed.forceDisposition
           : undefined,
       };
@@ -209,6 +200,8 @@ function RosterBuilder() {
     }
   });
   const [factions, setFactions] = useState<Faction[]>([]);
+  const [forceDispositions, setForceDispositions] = useState<string[]>([]);
+  const [forceDispositionError, setForceDispositionError] = useState<string | null>(null);
   const [selectedFaction, setSelectedFaction] = useState<string>(savedData.selectedFaction || "");
   const [selectionStep, setSelectionStep] = useState<'grid' | 'faction' | 'subfaction' | 'subfaction-details'>('grid');
   const [tempFaction, setTempFaction] = useState<any>(null);
@@ -231,7 +224,7 @@ function RosterBuilder() {
   const [isDetachmentPickerOpen, setIsDetachmentPickerOpen] = useState(false);
   const [pointsLimit, setPointsLimit] = useState<number>(savedData.pointsLimit || 2000);
   const [forceDisposition, setForceDisposition] = useState<string>(
-    savedData.forceDisposition ?? FORCE_DISPOSITIONS[0],
+    savedData.forceDisposition ?? '',
   );
 
   const [search, setSearch] = useState("");
@@ -330,6 +323,45 @@ function RosterBuilder() {
       .then(data => {
         setFactions(data);
       });
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch(`${API_URL}/api/engine/force-dispositions`, { signal: controller.signal })
+      .then(async response => {
+        const data: unknown = await response.json().catch(() => null);
+        if (!response.ok) {
+          throw new Error(`Force dispositions failed to load with status ${response.status}.`);
+        }
+        if (
+          !isRecord(data)
+          || !Array.isArray(data.force_dispositions)
+          || data.force_dispositions.length === 0
+          || !data.force_dispositions.every(
+            (disposition): disposition is string => typeof disposition === 'string',
+          )
+        ) {
+          throw new Error('The force disposition response is invalid.');
+        }
+        return data.force_dispositions;
+      })
+      .then(dispositions => {
+        if (controller.signal.aborted) return;
+        setForceDispositions(dispositions);
+        setForceDisposition(current =>
+          dispositions.includes(current) ? current : dispositions[0],
+        );
+        setForceDispositionError(null);
+      })
+      .catch(error => {
+        if (error instanceof DOMException && error.name === 'AbortError') return;
+        console.error('Failed to load force dispositions', error);
+        setForceDispositionError(
+          error instanceof Error ? error.message : 'Could not load force dispositions.',
+        );
+      });
+
+    return () => controller.abort();
   }, []);
 
   // 2. Fetch Detachments when Faction changes
@@ -906,9 +938,9 @@ function RosterBuilder() {
         setPointsLimit(data.pointsLimit);
         setForceDisposition(
           typeof data.forceDisposition === 'string'
-            && FORCE_DISPOSITIONS.includes(data.forceDisposition as typeof FORCE_DISPOSITIONS[number])
+            && forceDispositions.includes(data.forceDisposition)
             ? data.forceDisposition
-            : FORCE_DISPOSITIONS[0],
+            : forceDispositions[0] ?? '',
         );
         setRoster(importedRoster);
       } catch (error) {
@@ -1315,12 +1347,14 @@ function RosterBuilder() {
               <span>FORCE DISPOSITION</span>
               <select
                 value={forceDisposition}
+                disabled={forceDispositions.length === 0}
                 onChange={event => setForceDisposition(event.currentTarget.value)}
               >
-                {FORCE_DISPOSITIONS.map(disposition => (
+                {forceDispositions.map(disposition => (
                   <option key={disposition} value={disposition}>{disposition}</option>
                 ))}
               </select>
+              {forceDispositionError && <p role="alert">{forceDispositionError}</p>}
             </label>
           </div>
         </div>

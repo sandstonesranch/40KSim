@@ -5006,7 +5006,8 @@ textarea:focus-visible {
   letter-spacing: 0.1em;
 }
 
-.game-deployment-map-select select {
+.game-deployment-map-select select,
+.game-deployment-map-select input {
   min-height: 42px;
   padding: 0.65rem 0.8rem;
   border: 1px solid rgba(196, 160, 82, 0.55);
@@ -5017,9 +5018,73 @@ textarea:focus-visible {
   letter-spacing: 0.03em;
 }
 
-.game-deployment-map-select select:focus-visible {
+.game-deployment-map-select select:focus-visible,
+.game-deployment-map-select input:focus-visible {
   outline: 2px solid var(--border-gold);
   outline-offset: 2px;
+}
+
+.game-room-join-form {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: 0.65rem;
+}
+
+.game-room-status {
+  color: var(--border-gold);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+}
+
+.game-room-status strong {
+  letter-spacing: 0.18em;
+}
+
+.game-room-share-code {
+  color: var(--text-main);
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+}
+
+.game-room-share-code strong {
+  color: var(--border-gold);
+  letter-spacing: 0.2em;
+}
+
+.game-room-wait-overlay {
+  position: fixed;
+  z-index: 55;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 1.25rem;
+  background: rgba(0, 0, 0, 0.82);
+  backdrop-filter: blur(4px);
+}
+
+.game-room-wait-card {
+  width: min(460px, 100%);
+  padding: 2rem;
+  border: 2px solid var(--border-gold);
+  background: #111114;
+  color: var(--text-main);
+  text-align: center;
+}
+
+.game-room-wait-card h2 {
+  color: var(--border-gold);
+  font-family: var(--font-stencil);
+  font-weight: 400;
+}
+
+.game-room-wait-card strong {
+  display: inline-block;
+  margin-top: 0.75rem;
+  color: var(--border-gold);
+  font-family: var(--font-mono);
+  font-size: 2rem;
+  letter-spacing: 0.3em;
 }
 
 .game-draw-mission {

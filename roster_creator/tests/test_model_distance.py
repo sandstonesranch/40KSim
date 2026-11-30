@@ -129,7 +129,6 @@ def charge(attacker_models: list[dict], roll: int):
         target_id="enemy",
         target_name="Enemy",
         distance=0,
-        overwatch_decision="no",
     )
     with patch("roster_creator.engine.state.random.randint", return_value=roll):
         return resolve_engine_charge(request)
