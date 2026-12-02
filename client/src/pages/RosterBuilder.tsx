@@ -1680,7 +1680,6 @@ function RosterBuilder() {
                   <li
                     key={unit.instanceId}
                     className={`roster-item ${unit.is_warlord ? 'warlord' : ''}${unitVios?.length ? ' has-violations' : ''}`}
-                    style={{ borderLeftColor: unitVios?.length ? 'var(--accent-red-bright)' : undefined }}
                   >
                     <div className="roster-item-top-row">
                     <div className="item-info clickable" onClick={() => openUnitModal(unit.id, unit.instanceId)}>
@@ -1693,23 +1692,13 @@ function RosterBuilder() {
                               ? 'BATTLELINE'
                               : 'FIELD FORMATION'}
                       </span>
+                      <span className="roster-unit-name">{unit.name}</span>
                       <div className="roster-unit-title-line">
-                        <span className="roster-unit-name">{unit.name}</span>
                         <span className="item-size">{unit.size} models</span>
                         {unit.is_warlord && <span className="warlord-badge">WARLORD</span>}
                         {unitVios?.length && (
                           <span
-                            style={{
-                              display: 'inline-block',
-                              marginLeft: '0.5rem',
-                              padding: '0.1rem 0.5rem',
-                              borderRadius: '999px',
-                              background: 'var(--accent-red-bright)',
-                              color: '#fff',
-                              fontSize: '0.6rem',
-                              fontWeight: 'bold',
-                              lineHeight: 1,
-                            }}
+                            className="roster-unit-violation"
                             title={unitVios.map(v => `${v.code}: ${v.message}`).join(' · ')}
                           >
                             ⚠ {unitVios.length}
