@@ -1382,8 +1382,9 @@ function RosterBuilder() {
             <h1>40Ksim Roster Builder</h1>
           </div>
 
-          {/* UPDATED HEADER CONTROLS */}
-          <div className="header-controls">
+          {/* SELECT FORCE zone */}
+          <div className="hud-zone">
+            <span className="hud-kicker">SELECT FORCE</span>
             <div className="selected-faction-display" style={{ fontSize: '1.2rem', fontWeight: 'bold', color: 'var(--text-main)', marginRight: '1rem', display: 'flex', alignItems: 'center' }}>
               {selectedFaction.includes('|') ? (
                 <>
@@ -1405,9 +1406,13 @@ function RosterBuilder() {
                 setSelectionStep('grid');
               }}
             >
-              Change
+              Change Force
             </button>
+          </div>
 
+          {/* COMMAND CONSOLE zone */}
+          <div className="hud-zone">
+            <span className="hud-kicker">COMMAND CONSOLE</span>
             <div className="detachment-group detachment-tags" aria-label="Selected detachments">
               {selectedDetachments.length === 0 && (
                 <span className="detachment-tag-empty">No detachment</span>
@@ -1466,39 +1471,46 @@ function RosterBuilder() {
         </div>
 
         <div className="header-right">
-          <div className={`points-display ${isOverLimit ? 'points-error' : ''}`}>
-            Total: <strong>{totalPoints}</strong> / {pointsLimit} pts
+          <div className="hud-zone telemetry-zone">
+            <span className="hud-kicker">TELEMETRY</span>
+            <div className={`points-display ${isOverLimit ? 'points-error' : ''}`}>
+              Total: <strong>{totalPoints}</strong> / {pointsLimit} pts
+            </div>
+            <div
+              className={`points-display dp-tracker ${isOverDetachmentLimit ? 'dp-over-limit' : ''}`}
+              title={`Detachment Points: ${pointsLimit} pts allows ${detachmentPointLimit} DP`}
+              role="status"
+            >
+              DP: <strong>{usedDetachmentPoints}</strong> / {detachmentPointLimit}
+            </div>
           </div>
-          <div
-            className={`points-display dp-tracker ${isOverDetachmentLimit ? 'dp-over-limit' : ''}`}
-            title={`Detachment Points: ${pointsLimit} pts allows ${detachmentPointLimit} DP`}
-            role="status"
-          >
-            DP: <strong>{usedDetachmentPoints}</strong> / {detachmentPointLimit}
+
+          <div className="hud-zone action-zone">
+            <span className="hud-kicker">ACTIONS</span>
+            <input
+              type="file"
+              accept=".json"
+              ref={fileInputRef}
+              onChange={handleImport}
+              style={{ display: 'none' }}
+            />
+            <button className="import-btn" onClick={() => fileInputRef.current?.click()}>
+              Import List
+            </button>
+            <button className="export-btn" onClick={exportRoster} disabled={roster.length === 0}>
+              Save List
+            </button>
+            <button className="export-btn" onClick={printRoster} disabled={roster.length === 0}>
+              🖨️ Print List
+            </button>
+            <button
+              className="start-simulator-btn"
+              onClick={startSimulator}
+              disabled={!selectedFaction || roster.length === 0}
+            >
+              START SIMULATOR
+            </button>
           </div>
-          <input
-            type="file"
-            accept=".json"
-            ref={fileInputRef}
-            onChange={handleImport}
-            style={{ display: 'none' }}
-          />
-          <button className="import-btn" onClick={() => fileInputRef.current?.click()}>
-            Import List
-          </button>
-          <button className="export-btn" onClick={exportRoster} disabled={roster.length === 0}>
-            Save List
-          </button>
-          <button
-            className="start-simulator-btn"
-            onClick={startSimulator}
-            disabled={!selectedFaction || roster.length === 0}
-          >
-            START SIMULATOR
-          </button>
-          <button className="export-btn" onClick={printRoster} disabled={roster.length === 0}>
-            🖨️ Print List
-          </button>
         </div>
       </header>
 

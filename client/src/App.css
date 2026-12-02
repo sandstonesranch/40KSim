@@ -6,9 +6,29 @@
 }
 
 :root {
-  color-scheme: light;
-  background: #ffffff;
-  color: #1a1b1e;
+  color-scheme: dark;
+  /* Dark cohesive palette — slate / deep gray / dark navy, no white */
+  --bg-main: #0a0b10;
+  --bg-panel: #111319;
+  --surface-card: #161a22;
+  --surface-raised: #1e232c;
+  --surface-inset: #0d0f14;
+  --border-metal: #333842;
+  --border-gold: #b9975b;
+  --border-gold-strong: #d4b87e;
+  --text-main: #e8e8ea;
+  --text-muted: #8a8f9a;
+  --text-dim: #5a606c;
+  --accent-neon: #00ff88;
+  --accent-green: #10b981;
+  --accent-green-bright: #10b981;
+  --accent-red-bright: #dc2626;
+  --accent-red: #b91c1c;
+  --gold-glow: rgba(185, 151, 91, 0.15);
+  --radius-sm: 1px;
+  --radius-md: 3px;
+  --font-stencil: 'Black Ops One', display;
+  --font-mono: 'Share Tech Mono', monospace;
 }
 
 body {
@@ -120,8 +140,41 @@ p {
   align-items: center;
   gap: 1rem;
   padding: 1rem 2rem;
-  background-color: #2a2a2a;
-  border-bottom: 2px solid #3a3a3a;
+  background-color: var(--bg-panel);
+  border-bottom: 2px solid var(--border-metal);
+}
+
+/* HUD zone grouping — clear sections, consistent spacing */
+.hud-zone {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.hud-kicker {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 0.55rem;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+  border-right: 1px solid var(--border-metal);
+  padding-right: 0.5rem;
+  margin-right: 0.5rem;
+  white-space: nowrap;
+}
+
+.telemetry-zone {
+  gap: 0.6rem;
+}
+
+.action-zone {
+  gap: 0.4rem;
+}
+
+.action-zone .start-simulator-btn {
+  box-shadow: 0 0 14px rgba(0, 255, 136, 0.5);
 }
 
 .top-bar h1 {
@@ -1095,18 +1148,49 @@ p {
 
 .dc-actions button {
   padding: 0.6rem 0.9rem;
-  border: 0;
-  border-radius: 0;
-  color: white;
-  font-weight: 700;
+  border: 1px solid var(--accent-neon);
+  border-radius: var(--radius-md);
+  background: var(--accent-neon);
+  color: #ffffff;
+  font-weight: 600;
   cursor: pointer;
+  box-shadow: 0 0 10px rgba(0, 255, 136, 0.6);
+  transition: all 0.2s;
+}
+
+.dc-actions button:hover:not(:disabled) {
+  box-shadow: 0 0 20px rgba(0, 255, 136, 0.9);
+  border-color: var(--accent-neon);
+}
+
+.dc-actions button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+  box-shadow: none;
+  background: var(--surface-inset);
+  border-color: var(--border-metal);
+  color: var(--text-muted);
 }
 
 .dc-cancel {
-  background: var(--surface-inset);
+  background: var(--surface-card);
   color: var(--text-main);
   border: 1px solid var(--border-metal);
   border-radius: var(--radius-md);
+  padding: 0.6rem 1rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.2s;
+}
+
+.dc-cancel:hover {
+  background: var(--surface-raised);
+  border-color: var(--border-gold);
+}
+
+.dc-cancel:focus-visible {
+  outline: 2px solid var(--accent-green-bright);
+  outline-offset: 3px;
 }
 
 .dc-add {
@@ -1567,35 +1651,7 @@ p {
   }
 }
 
-/* Adeptus Mechanicus cogitator theme */
-:root {
-  color-scheme: light;
-  --void-black: #ffffff;
-  --brass: #4f46e5;
-  --blood-red: #dc2626;
-  --toxic-green: #16a34a;
-  --panel-bg: #ffffff;
-  --bg-main: #ffffff;
-  --bg-panel: #ffffff;
-  --border-metal: #d9dde2;
-  --border-gold: var(--brass);
-  --accent-red: var(--blood-red);
-  --accent-green: var(--toxic-green);
-  --text-main: #1a1b1e;
-  --font-stencil: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-  --font-mono: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
 
-  --surface-card: #fbfbfc;
-  --surface-raised: #f2f4f7;
-  --surface-inset: #fbfbfc;
-  --text-muted: #6b7280;
-  --accent-green-bright: #16a34a;
-  --accent-red-bright: #dc2626;
-  --accent-neon: #00ff88;
-  --gold-glow: rgba(79, 70, 229, 0.12);
-  --radius-sm: 6px;
-  --radius-md: 8px;
-}
 
 *,
 *::before,
@@ -1606,14 +1662,14 @@ p {
 html,
 body {
   min-width: 320px;
-  background: #f4f5f7;
-  color: #1a1b1e;
+  background: var(--bg-main);
+  color: var(--text-main);
   font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
   line-height: 1.6;
 }
 
 body {
-  background: #f4f5f7;
+  background: var(--bg-main);
   background-attachment: fixed;
 }
 
@@ -1731,14 +1787,14 @@ textarea:focus-visible {
 }
 
 .app-container {
-  background-color: #ffffff;
+  background-color: var(--bg-main);
   color: var(--text-main);
 }
 
 .top-bar {
   border: 0;
   border-bottom: 1px solid var(--border-metal);
-  background-color: #ffffff;
+  background-color: var(--bg-panel);
   color: var(--text-main);
 }
 .top-bar h1 {
@@ -1971,7 +2027,7 @@ textarea:focus-visible {
 }
 
 .dc-stat-box {
-  border: 1px solid #4a391a;
+  border: 1px solid var(--border-metal);
   background: var(--surface-inset);
   font-family: var(--font-mono);
 }
@@ -7028,11 +7084,11 @@ textarea:focus-visible {
 }
 
 .game-board-screen .terrain-piece.building {
-  border-color: #45464a;
+  border-color: #e2e5e9;
   background:
-    repeating-linear-gradient(0deg, transparent 0 19px, rgba(0, 0, 0, 0.28) 19px 21px),
+    repeating-linear-gradient(0deg, transparent 0 19px, rgba(0, 0, 0, 0.08) 19px 21px),
     repeating-linear-gradient(90deg, rgba(212, 214, 218, 0.045) 0 20px, transparent 20px 22px),
-    linear-gradient(145deg, #55575b, #292a2d 72%);
+    linear-gradient(145deg, #eef0f3, #d9dde2 72%);
   box-shadow:
     inset 0 0 0 2px rgba(232, 225, 209, 0.12),
     inset -9px -10px 18px rgba(0, 0, 0, 0.58),
@@ -8092,7 +8148,7 @@ textarea:focus-visible {
 
 .detachment-tag button:hover,
 .detachment-tag button:focus-visible {
-  background: rgba(255, 255, 255, 0.06);
+  background: rgba(185, 151, 91, 0.15);
 }
 
 .detachment-tag-dp {
