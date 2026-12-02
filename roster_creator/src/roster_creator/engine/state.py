@@ -1,0 +1,3547 @@
+from dataclasses import InitVar, dataclass, field
+import copy
+import math
+import random
+import re
+from typing import Any
+
+from wh40kdc import Dataset, describe_scoring_card
+
+
+MISSION_DATASET = Dataset.embedded()
+
+
+def _is_11th_edition(record: dict[str, Any]) -> bool:
+    game_version = record.get("game_version")
+    return isinstance(game_version, dict) and game_version.get("edition") == "11th"
+
+
+def _mission_card_description(card: dict[str, Any]) -> str:
+    text = card.get("text")
+    if isinstance(text, str) and text.strip():
+        return text.strip()
+    return "\n".join(describe_scoring_card(card))
+
+
+_mission_cards = [
+    card for card in MISSION_DATASET.mission_cards.all if _is_11th_edition(card)
+]
+_primary_cards = [card for card in _mission_cards if card.get("card_type") == "primary"]
+_secondary_cards = [card for card in _mission_cards if card.get("card_type") == "secondary"]
+
+MISSION_DATA = {
+    "primary": {
+        card["id"]: {"name": card["name"], "desc": _mission_card_description(card)}
+        for card in _primary_cards
+    },
+    "secondary": {
+        card["id"]: {"name": card["name"], "desc": _mission_card_description(card)}
+        for card in _secondary_cards
+    },
+}
+
+FORCE_DISPOSITIONS = tuple(
+    disposition["name"]
+    for disposition in MISSION_DATASET.force_dispositions.all
+    if _is_11th_edition(disposition)
+)
+_force_disposition_name_by_id = {
+    disposition["id"]: disposition["name"]
+    for disposition in MISSION_DATASET.force_dispositions.all
+    if _is_11th_edition(disposition)
+}
+PRIMARY_MISSION_NAMES = tuple(mission["name"] for mission in MISSION_DATA["primary"].values())
+DEFAULT_PLAYER_1_DISPOSITION = FORCE_DISPOSITIONS[0]
+DEFAULT_PLAYER_2_DISPOSITION = FORCE_DISPOSITIONS[1]
+DEFAULT_PRIMARY_MISSION = PRIMARY_MISSION_NAMES[0]
+
+MISSION_MATRIX = {
+    (
+        _force_disposition_name_by_id[matchup["disposition"]],
+        _force_disposition_name_by_id[matchup["opponent_disposition"]],
+    ): MISSION_DATA["primary"][matchup["mission_id"]]["name"]
+    for matchup in MISSION_DATASET.mission_matchups.all
+    if _is_11th_edition(matchup)
+    and matchup["disposition"] in _force_disposition_name_by_id
+    and matchup["opponent_disposition"] in _force_disposition_name_by_id
+    and matchup["mission_id"] in MISSION_DATA["primary"]
+}
+
+
+def _secondary_condition_type(card: dict[str, Any]) -> str | None:
+    per_values = {
+        award.get("per")
+        for award in card.get("awards", [])
+        if isinstance(award.get("per"), str)
+    }
+    if any(value.startswith("enemy-character-model") for value in per_values):
+        return "destroy_character"
+    if any(value.startswith("enemy-model-with-wounds-10-or-more") for value in per_values):
+        return "destroy_wounds_10"
+    if any(value.startswith("enemy-unit-of-13-or-more-starting-strength") for value in per_values):
+        return "destroy_strength_13"
+    if "enemy-unit-destroyed-this-turn" in per_values:
+        return "destroy_unit"
+    return None
+
+
+def _secondary_vp_value(card: dict[str, Any]) -> int:
+    values = [
+        award.get(field_name, 0)
+        for award in card.get("awards", [])
+        for field_name in ("vp", "vp_max", "vp_per")
+        if isinstance(award.get(field_name), int)
+    ]
+    return max(values, default=0)
+
+
+SECONDARY_MISSION_DECK = [
+    {
+        **card,
+        "description": _mission_card_description(card),
+        "vp_value": _secondary_vp_value(card),
+        "condition_type": _secondary_condition_type(card),
+    }
+    for card in _secondary_cards
+]
+
+TRANSPORT_CAPACITIES_BY_NAME = {
+    "rhino": 10,
+    "trukk": 12,
+}
+
+FACTION_RULES = {
+    "adeptus-astartes": {
+        "name": "Combat Doctrines",
+        "desc": (
+            "At the start of your Command phase, you can select one of the following "
+            "Combat Doctrines to be active for your army. Each Doctrine can only be "
+            "selected once per battle, and only one Doctrine can be active per unit "
+            "at a time. If a rule makes a new Doctrine active for a unit, the previous "
+            "one ends.\n\n"
+            "Assault Doctrine: When this unit makes an Advance move, it is still "
+            "eligible to declare a charge.\n\n"
+            "Devastator Doctrine: This unit's ranged attacks have the [ASSAULT] "
+            "keyword (can shoot after Advancing).\n\n"
+            "Tactical Doctrine: When this unit makes a Fall Back move, it is still "
+            "eligible to shoot and declare a charge.\n\n"
+            "Certain detachments (Assault/Tactical/Devastator Brethren) grant an "
+            "extra use of their respective Doctrine."
+        ),
+    },
+    "orks": {
+        "name": "WAAAGH!",
+        "desc": "Once per battle, at the start of your Command phase, call a WAAAGH! to empower Ork units for the battle round.",
+    },
+    "necrons": {
+        "name": "Reanimation Protocols",
+        "desc": "Heal D3 wounds at the end of the Command phase.",
+    },
+    "adeptus-custodes": {
+        "name": "Martial Ka'tah",
+        "desc": "At the start of your Command phase, select a Martial Ka'tah stance for your Adeptus Custodes units.",
+    },
+    "chaos-space-marines": {
+        "name": "Dark Pacts",
+        "desc": "When a Chaos Space Marines unit is selected to shoot or fight, choose Lethal Hits or Sustained Hits and take a Leadership test.",
+    },
+    "adeptus-mechanicus": {
+        "name": "Doctrina Imperatives",
+        "desc": "At the start of your Command phase, select Protector or Conqueror for your Adeptus Mechanicus army.",
+    },
+    "aeldari": {
+        "name": "Strands of Fate",
+        "desc": "At battle start, roll six dice and retain the results as Fate Dice for later substitution.",
+    },
+    "world-eaters": {
+        "name": "Blood Tithe",
+        "desc": "Gain Blood Tithe points when enemy units are destroyed and spend them on army-wide benefits.",
+    },
+    "tyranids": {
+        "name": "Synaptic Imperatives",
+        "desc": (
+            "At the start of your Command phase, select an Imperative. Tyranid units "
+            "within 6\" of a friendly Synapse unit gain its benefit until your next "
+            "Command phase."
+        ),
+    },
+    "chaos-daemons": {
+        "name": "Shadow of Chaos",
+        "desc": (
+            "Daemon units within 6\" of another friendly Daemon unit are in the Shadow: "
+            "they get +1 to Battle-shock tests and heal D3 wounds at the start of your "
+            "Command phase."
+        ),
+    },
+    "leagues-of-votann": {
+        "name": "Judgement Tokens",
+        "desc": (
+            "When an enemy unit destroys a Votann unit, the unit that made the kill "
+            "gains a Judgement Token (maximum 3). Votann attacks against that unit gain "
+            "+1 to Hit with 1 token, +1 to Wound with 2, and both with 3."
+        ),
+    },
+    "grey-knights": {
+        "name": "Teleport Assault",
+        "desc": (
+            "At the end of your opponent's turn, you can remove up to 3 of your units "
+            "from the battlefield and place them into Reserves to Deep Strike."
+        ),
+    },
+    "genestealer-cults": {
+        "name": "Cult Ambush",
+        "desc": (
+            "When a Genestealer Cults unit is destroyed, roll a D6. On a 4+ it returns "
+            "to Reserves at full strength and can Deep Strike. Each unit can only return "
+            "once per game."
+        ),
+    },
+    "astra-militarum": {
+        "name": "Voice of Command",
+        "desc": (
+            "In your Command phase, each Officer can issue one Order to another friendly "
+            "unit within 6\": Take Aim! (+1 to ranged Hit rolls) or Move! Move! Move! (if "
+            "it Advances, add 6\" to its Move instead of rolling). Orders last until the "
+            "end of your turn."
+        ),
+    },
+    "adepta-sororitas": {
+        "name": "Acts of Faith",
+        "desc": (
+            "At the start of each battle round, gain 1 Miracle Die. Substitute a Miracle "
+            "Die for a Hit, Wound, Save or Charge roll, once per phase for each unit."
+        ),
+    },
+    "drukhari": {
+        "name": "Power from Pain",
+        "desc": (
+            "Gain 1 Pain Token when an enemy unit is destroyed or fails a Battle-shock "
+            "test. Spend tokens to Empower a unit for the turn: 1 for +1 to Advance and "
+            "Charge rolls, or 2 for +1 to melee Hit rolls."
+        ),
+    },
+}
+
+# Unit x/y coordinates are stored in inches; the 10 pixels-per-inch scale only
+# applies when the client draws them.
+AURA_RANGE_INCHES = 6.0
+MAX_JUDGEMENT_TOKENS = 3
+SYNAPTIC_IMPERATIVES = ("Invulnerable Save", "Sustained Hits", "Lethal Hits")
+SYNAPTIC_INVULNERABLE_SAVE = 5
+SYNAPTIC_AURA_PREFIX = "synaptic-imperative:"
+SHADOW_OF_CHAOS_AURA = "shadow-of-chaos"
+MAX_TELEPORT_ASSAULT_UNITS = 3
+CULT_AMBUSH_ROLL = 4
+ORDER_BUFFS = {"Take Aim!": "take-aim", "Move! Move! Move!": "move-move-move"}
+ORDER_ADVANCE_BONUS = 6.0
+FIRST_PLAYER = 1
+EMPOWER_ADVANCE_CHARGE_BUFF = "empower-advance-charge"
+EMPOWER_MELEE_HIT_BUFF = "empower-melee-hit"
+PAIN_TOKEN_BUFFS = {
+    "advance-charge": (EMPOWER_ADVANCE_CHARGE_BUFF, 1),
+    "melee-hit": (EMPOWER_MELEE_HIT_BUFF, 2),
+}
+
+
+@dataclass
+class ArmyRule:
+    faction_id: str
+    name: str
+    description: str
+    owner_player_id: int
+
+    def trigger_phase_start(
+        self,
+        game_state: "GameState",
+        player_id: int,
+    ) -> dict[str, Any] | None:
+        return None
+
+
+@dataclass
+class ChoiceArmyRule(ArmyRule):
+    choice_key: str
+    choices: tuple[str, ...]
+
+    def trigger_phase_start(
+        self,
+        game_state: "GameState",
+        player_id: int,
+    ) -> dict[str, Any]:
+        return {
+            "faction_id": self.faction_id,
+            "rule_name": self.name,
+            "choice_key": self.choice_key,
+            "choices": list(self.choices),
+            "player_id": player_id,
+        }
+
+
+def army_rule_for_faction(faction_id: str) -> ArmyRule | None:
+    faction_id = normalize_army_rule_faction(faction_id)
+    rule = FACTION_RULES.get(faction_id)
+    if rule is None:
+        return None
+    if faction_id == "adeptus-astartes":
+        return ChoiceArmyRule(faction_id, rule["name"], rule["desc"], 1, "doctrine", ("Assault", "Devastator", "Tactical"))
+    if faction_id == "adeptus-custodes":
+        return ChoiceArmyRule(faction_id, rule["name"], rule["desc"], 1, "kata_stance", ("Rendax", "Dacatarai"))
+    if faction_id == "adeptus-mechanicus":
+        return ChoiceArmyRule(faction_id, rule["name"], rule["desc"], 1, "doctrina", ("Protector", "Conqueror"))
+    if faction_id == "tyranids":
+        return ChoiceArmyRule(faction_id, rule["name"], rule["desc"], 1, "synaptic_imperative", SYNAPTIC_IMPERATIVES)
+    return ArmyRule(faction_id, rule["name"], rule["desc"], 1)
+
+
+def normalize_army_rule_faction(faction_id: str) -> str:
+    normalized = faction_id.split("|", 1)[0].strip().casefold().replace(" ", "-")
+    if normalized in {
+        "space-marines", "blood-angels", "dark-angels", "ultramarines",
+        "imperial-fists", "black-templars", "salamanders", "raven-guard",
+        "iron-hands", "white-scars", "space-wolves", "deathwatch",
+    }:
+        return "adeptus-astartes"
+    if normalized == "ork":
+        return "orks"
+    return normalized
+
+def register_unit_destruction(
+    game_state: "GameState",
+    player_id: int,
+    unit_faction: str,
+    unit_id: str | None = None,
+    destroyer_id: str | None = None,
+) -> int:
+    if unit_id is not None and unit_id in game_state.blood_tithe_registered_destructions:
+        return game_state.blood_tithe_points
+    if (
+        game_state.blood_tithe_player == player_id
+        and normalize_army_rule_faction(unit_faction) != "world-eaters"
+    ):
+        game_state.blood_tithe_points += 1
+        if unit_id is not None:
+            game_state.blood_tithe_registered_destructions.append(unit_id)
+    destroyed_unit = next(
+        (
+            unit
+            for unit in (*game_state.player_1_units, *game_state.player_2_units)
+            if unit.instance_id == unit_id
+        ),
+        None,
+    )
+    if destroyed_unit is not None:
+        resolve_destruction_triggers(game_state, destroyed_unit, destroyer_id)
+    return game_state.blood_tithe_points
+
+
+def army_rules_for_rosters(roster_factions: list[tuple[str, int]]) -> list[ArmyRule]:
+    rules: list[ArmyRule] = []
+    for faction_id, player_id in roster_factions:
+        normalized_id = normalize_army_rule_faction(faction_id)
+        definition = FACTION_RULES.get(normalized_id)
+        if definition is None:
+            continue
+        rule = army_rule_for_faction(normalized_id)
+        if rule is not None:
+            rule.owner_player_id = player_id
+            rules.append(rule)
+    return rules
+
+DEPLOYMENT_MAPS = {
+    "Dawn of War": (
+        {"x": 0, "y": 0, "width": 900, "height": 120},
+        {"x": 0, "y": 540, "width": 900, "height": 120},
+    ),
+    "Hammer and Anvil": (
+        {"x": 0, "y": 0, "width": 120, "height": 660},
+        {"x": 780, "y": 0, "width": 120, "height": 660},
+    ),
+    "Search and Destroy": (
+        {"x": 0, "y": 0, "width": 200, "height": 200},
+        {"x": 700, "y": 460, "width": 200, "height": 200},
+    ),
+}
+
+
+def get_deployment_zones(
+    deployment_map: str,
+) -> tuple[dict[str, int], dict[str, int]]:
+    try:
+        player_one_zone, player_two_zone = DEPLOYMENT_MAPS[deployment_map]
+    except KeyError as error:
+        raise ValueError(f"Unknown deployment map '{deployment_map}'.") from error
+    return player_one_zone.copy(), player_two_zone.copy()
+
+
+def has_infiltrators_keyword(keywords: list[str]) -> bool:
+    return any("infiltrators" in keyword.casefold() for keyword in keywords)
+
+
+def is_within_infiltrator_exclusion_zone(
+    center_x: float,
+    center_y: float,
+    enemy_zone: dict[str, int],
+    radius: float = 90,
+) -> bool:
+    distance_x = max(
+        enemy_zone["x"] - center_x,
+        0,
+        center_x - (enemy_zone["x"] + enemy_zone["width"]),
+    )
+    distance_y = max(
+        enemy_zone["y"] - center_y,
+        0,
+        center_y - (enemy_zone["y"] + enemy_zone["height"]),
+    )
+    return distance_x**2 + distance_y**2 <= radius**2
+
+
+def get_objectives_for_map(
+    deployment_map: str,
+) -> list[dict[str, float | int]]:
+    objective_layouts = {
+        "Dawn of War": [(450, 60), (225, 330), (450, 330), (675, 330), (450, 600)],
+        "Hammer and Anvil": [(60, 330), (300, 330), (450, 330), (600, 330), (840, 330)],
+        "Search and Destroy": [(100, 100), (450, 180), (300, 330), (600, 330), (800, 560)],
+    }
+    try:
+        coordinates = objective_layouts[deployment_map]
+    except KeyError as error:
+        raise ValueError(f"Unknown deployment map '{deployment_map}'.") from error
+    return [
+        {"id": index, "x": x / 10, "y": y / 10, "controlled_by": 0}
+        for index, (x, y) in enumerate(coordinates, start=1)
+    ]
+
+
+@dataclass
+class Model:
+    model_id: str
+    x: float
+    y: float
+    wounds: int
+    base_size: float = 1.0
+    z: float = 0.0
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.base_size) or self.base_size <= 0:
+            raise ValueError("Model base_size must be a positive finite number.")
+        if not math.isfinite(self.z) or self.z < 0:
+            raise ValueError("Model z must be a non-negative finite number.")
+
+
+@dataclass
+class BoardUnit:
+    instance_id: str
+    name: str
+    team: int
+    current_wounds: int
+    max_wounds: int
+    faction_id: str = ""
+    x: float = 0.0
+    y: float = 0.0
+    z: float = 0.0
+    weapons: list[dict[str, Any]] = field(default_factory=list)
+    stats: dict[str, str | int] = field(default_factory=dict)
+    feel_no_pain: int | None = None
+    attached_to: str | None = None
+    keywords: list[str] = field(default_factory=list)
+    toughness: int = 4
+    models: list[Model] = field(default_factory=list)
+    base_size: float = 1.0
+    model_count: InitVar[int | None] = None
+    max_models: int = 1
+    objective_control: int = 1
+    objective_control_before_battle_shock: int | None = None
+    save: int = 3
+    invulnerable_save: int | None = None
+    is_in_melee: bool = False
+    is_deployed: bool = False
+    is_in_reserves: bool = False
+    is_embarked: bool = False
+    capacity: int = 0
+    embarked_units: list[str] = field(default_factory=list)
+    movement: float = 6.0
+    advance_movement: float = 0.0
+    wounds_per_model: int = 1
+    leadership: int = 7
+    is_attached_leader: bool = False
+    is_attached_bodyguard: bool = False
+    is_battle_shocked: bool = False
+    has_charged: bool = False
+    has_shot: bool = False
+    has_fought: bool = False
+    has_moved: bool = False
+    has_advanced: bool = False
+    has_fallen_back: bool = False
+    cannot_charge_this_turn: bool = False
+    remained_stationary: bool = False
+    points: int = 0
+    enhancement: str | None = None
+    enhancement_id: str | None = None
+    attacks_bonus: int = 0
+    enhancement_modifiers: list[str] = field(default_factory=list)
+    judgement_tokens: int = 0
+    active_auras: list[str] = field(default_factory=list)
+    has_ambushed: bool = False
+    turn_buffs: list[str] = field(default_factory=list)
+    has_orders_ability: bool = False
+
+    def __post_init__(self, model_count: int | None) -> None:
+        if not self.models:
+            count = (
+                max(0, model_count)
+                if model_count is not None
+                else min(
+                    max(0, self.max_models),
+                    math.ceil(self.current_wounds / max(1, self.wounds_per_model)),
+                )
+            )
+            columns = max(1, math.ceil(math.sqrt(count)))
+            offsets = [
+                (index % columns, index // columns)
+                for index in range(count)
+            ]
+            offset_x = (
+                sum(column for column, _ in offsets) / count if count else 0
+            )
+            offset_y = sum(row for _, row in offsets) / count if count else 0
+            remaining_wounds = max(0, self.current_wounds)
+            extra_wounds = max(0, remaining_wounds - count)
+            spacing = max(1.0, self.base_size)
+            for index in range(count):
+                column, row = offsets[index]
+                wounds = (
+                    1 + min(max(0, self.wounds_per_model - 1), extra_wounds)
+                    if model_count is not None
+                    else min(max(1, self.wounds_per_model), remaining_wounds)
+                )
+                self.models.append(
+                    Model(
+                        model_id=f"{self.instance_id}:model-{index + 1}",
+                        x=self.x + (column - offset_x) * spacing,
+                        y=self.y + (row - offset_y) * spacing,
+                        wounds=wounds,
+                        base_size=self.base_size,
+                        z=self.z,
+                    )
+                )
+                if model_count is not None:
+                    extra_wounds -= wounds - 1
+                else:
+                    remaining_wounds -= wounds
+        else:
+            self.models = [
+                Model(**model) if isinstance(model, dict) else model
+                for model in self.models
+            ]
+            self.x, self.y = unit_model_center(self)
+            self.z = unit_model_height(self)
+        self.max_models = max(self.max_models, len(self.models))
+        if self.is_battle_shocked:
+            if self.objective_control_before_battle_shock is None:
+                self.objective_control_before_battle_shock = self.objective_control
+            self.objective_control = 0
+
+
+def set_battle_shocked(unit: BoardUnit, shocked: bool) -> None:
+    if shocked:
+        if not unit.is_battle_shocked and unit.objective_control_before_battle_shock is None:
+            unit.objective_control_before_battle_shock = unit.objective_control
+        unit.objective_control = 0
+    else:
+        if unit.objective_control_before_battle_shock is not None:
+            unit.objective_control = unit.objective_control_before_battle_shock
+        unit.objective_control_before_battle_shock = None
+    unit.is_battle_shocked = shocked
+
+
+def unit_model_center(unit: BoardUnit) -> tuple[float, float]:
+    if not unit.models:
+        return unit.x, unit.y
+    return (
+        sum(model.x for model in unit.models) / len(unit.models),
+        sum(model.y for model in unit.models) / len(unit.models),
+    )
+
+
+def unit_model_height(unit: BoardUnit) -> float:
+    if not unit.models:
+        return unit.z
+    return sum(model.z for model in unit.models) / len(unit.models)
+
+
+def get_model_count(unit: BoardUnit) -> int:
+    return sum(model.wounds > 0 for model in unit.models)
+
+
+def set_model_count(unit: BoardUnit, count: int) -> None:
+    count = min(
+        max(0, count),
+        max(0, unit.max_models),
+        math.ceil(max(0, unit.current_wounds) / max(1, unit.wounds_per_model)),
+    )
+    center_x, center_y = unit_model_center(unit)
+    columns = max(1, math.ceil(math.sqrt(count)))
+    offsets = [(index % columns, index // columns) for index in range(count)]
+    offset_x = sum(column for column, _ in offsets) / count if count else 0
+    offset_y = sum(row for _, row in offsets) / count if count else 0
+    spacing = max(1.0, unit.base_size)
+    while len(unit.models) < count:
+        index = len(unit.models)
+        column, row = offsets[index]
+        unit.models.append(
+            Model(
+                model_id=f"{unit.instance_id}:model-{index + 1}",
+                x=center_x + (column - offset_x) * spacing,
+                y=center_y + (row - offset_y) * spacing,
+                wounds=0,
+                base_size=unit.base_size,
+                z=unit.z,
+            )
+        )
+    remaining_wounds = max(0, unit.current_wounds)
+    for index, model in enumerate(unit.models):
+        if index >= count:
+            model.wounds = 0
+        elif remaining_wounds > 0:
+            model.wounds = min(max(1, unit.wounds_per_model), remaining_wounds)
+            remaining_wounds -= model.wounds
+        else:
+            model.wounds = max(1, unit.wounds_per_model)
+
+
+def translate_unit_models(
+    unit: BoardUnit,
+    dx: float,
+    dy: float,
+    dz: float = 0.0,
+) -> None:
+    for model in unit.models:
+        model.x += dx
+        model.y += dy
+        model.z += dz
+    unit.x, unit.y = unit_model_center(unit)
+    unit.z = unit_model_height(unit)
+
+
+def model_is_coherent(unit: BoardUnit, model_id: str, x: float, y: float) -> bool:
+    model = next((item for item in unit.models if item.model_id == model_id), None)
+    if model is None:
+        raise ValueError(f"Model '{model_id}' does not belong to unit '{unit.instance_id}'.")
+    previous_x, previous_y = model.x, model.y
+    model.x, model.y = x, y
+    try:
+        return check_unit_coherency(unit)[0]
+    finally:
+        model.x, model.y = previous_x, previous_y
+
+
+def check_unit_coherency(unit: BoardUnit) -> tuple[bool, str]:
+    living_models = [model for model in unit.models if model.wounds > 0]
+    keywords = {keyword.casefold() for keyword in unit.keywords}
+    if len(living_models) <= 1 or {"vehicle", "monster"} & keywords:
+        return True, ""
+
+    for model in living_models:
+        for other in living_models:
+            if other.model_id == model.model_id:
+                continue
+            horizontal_distance = math.hypot(model.x - other.x, model.y - other.y)
+            vertical_distance = abs(model.z - other.z)
+            if horizontal_distance > 9 or vertical_distance > 5:
+                return False, "Model is out of coherency (spread too far)"
+
+    for model in living_models:
+        has_coherency_partner = any(
+            other.model_id != model.model_id
+            and math.hypot(model.x - other.x, model.y - other.y) <= 2
+            and abs(model.z - other.z) <= 5
+            for other in living_models
+        )
+        if not has_coherency_partner:
+            return False, "Model is out of coherency (isolated)"
+
+    return True, ""
+
+
+def unit_is_coherent(unit: BoardUnit) -> bool:
+    return check_unit_coherency(unit)[0]
+
+
+@dataclass
+class Terrain:
+    id: str
+    x: float
+    y: float
+    width: float
+    depth: float
+    blocks_los: bool
+    type: str = "ruin"
+    height: int = 1
+    breachable: bool = True
+    floors: list[dict[str, Any]] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        normalized_floors: list[dict[str, Any]] = []
+        for index, floor in enumerate(self.floors):
+            if not isinstance(floor, dict):
+                raise ValueError(f"Terrain '{self.id}' floor {index} must be an object.")
+            z_height = floor.get("z_height", 0.0)
+            footprint = floor.get("footprint", {})
+            if not isinstance(z_height, (int, float)) or isinstance(z_height, bool):
+                raise ValueError(f"Terrain '{self.id}' floor {index} has an invalid z_height.")
+            if not math.isfinite(float(z_height)) or z_height < 0:
+                raise ValueError(f"Terrain '{self.id}' floor {index} has an invalid z_height.")
+            if not isinstance(footprint, dict):
+                raise ValueError(f"Terrain '{self.id}' floor {index} footprint must be an object.")
+            width = footprint.get("width", self.width)
+            depth = footprint.get("depth", footprint.get("length", self.depth))
+            x = footprint.get("x", 0.0)
+            y = footprint.get("y", 0.0)
+            if any(
+                not isinstance(value, (int, float))
+                or isinstance(value, bool)
+                or not math.isfinite(float(value))
+                for value in (x, y, width, depth)
+            ) or width < 0 or depth < 0:
+                raise ValueError(f"Terrain '{self.id}' floor {index} has an invalid footprint.")
+            blocks_los = floor.get("blocks_los", True)
+            if not isinstance(blocks_los, bool):
+                raise ValueError(f"Terrain '{self.id}' floor {index} blocks_los must be a boolean.")
+            normalized_floors.append({
+                **floor,
+                "z_height": float(z_height),
+                "footprint": {
+                    "x": float(x),
+                    "y": float(y),
+                    "width": float(width),
+                    "depth": float(depth),
+                },
+                "blocks_los": blocks_los,
+            })
+        self.floors = normalized_floors
+
+    def floor_contains(self, floor: dict[str, Any], x: float, y: float) -> bool:
+        footprint = floor["footprint"]
+        left = self.x + footprint["x"]
+        top = self.y + footprint["y"]
+        return left <= x <= left + footprint["width"] and top <= y <= top + footprint["depth"]
+
+
+# How far a model's z may be from a surface and still count as standing on it.
+FLOOR_STANDING_TOLERANCE = 0.05
+
+
+def standing_heights(terrain: list[Terrain], x: float, y: float) -> list[float]:
+    """Heights a model at (x, y) can stand at: the ground, plus every floor above that point."""
+    heights = {0.0}
+    for piece in terrain:
+        for floor in piece.floors:
+            if piece.floor_contains(floor, x, y):
+                heights.add(floor["z_height"])
+    return sorted(heights)
+
+
+def floor_under_model(
+    terrain: list[Terrain],
+    x: float,
+    y: float,
+    z: float,
+) -> tuple[Terrain, dict[str, Any]] | None:
+    """Return the terrain floor a model is standing on, or None if it is on the ground or unsupported.
+
+    A model standing on the ground beneath a platform is not on that platform: its z must
+    match the floor's z_height.
+    """
+    for piece in terrain:
+        for floor in piece.floors:
+            if (
+                floor["z_height"] > 0
+                and abs(floor["z_height"] - z) <= FLOOR_STANDING_TOLERANCE
+                and piece.floor_contains(floor, x, y)
+            ):
+                return piece, floor
+    return None
+
+
+def ruin_floors(width: float, depth: float) -> list[dict[str, Any]]:
+    """A two-level ruin: a walled ground floor and an open second-floor platform over half of it."""
+    return [
+        {"z_height": 0.0, "footprint": {"x": 0.0, "y": 0.0, "width": width, "depth": depth}, "blocks_los": True},
+        {
+            "z_height": 3.0,
+            "footprint": {"x": 1.0, "y": 1.0, "width": width / 2, "depth": depth / 2},
+            "blocks_los": False,
+        },
+    ]
+
+
+def model_elevation_is_supported(terrain: list[Terrain], x: float, y: float, z: float) -> bool:
+    """A model must stand on the ground or on a floor; it cannot hover between levels."""
+    return any(abs(height - z) <= FLOOR_STANDING_TOLERANCE for height in standing_heights(terrain, x, y))
+
+
+@dataclass
+class GameState:
+    turn: int = 1
+    phase: str = "Deployment"
+    active_player: int = 1
+    attacker_id: int = 1
+    defender_id: int = 2
+    player_1_detachment_id: str = "none"
+    player_2_detachment_id: str = "none"
+    waaagh_active: bool = False
+    active_doctrine: str | None = None
+    kata_stance: str | None = None
+    doctrina_imperative: str | None = None
+    synaptic_imperative: str | None = None
+    active_army_rules: list[ArmyRule] = field(default_factory=list)
+    pending_army_rule_choices: list[dict[str, Any]] = field(default_factory=list)
+    fate_dice_pool: list[int] = field(default_factory=list)
+    fate_dice_player: int | None = None
+    fate_die_value: int | None = None
+    fate_die_roll_type: str | None = None
+    blood_tithe_points: int = 0
+    blood_tithe_player: int | None = None
+    blood_tithe_charge_bonus: int = 0
+    blood_tithe_registered_destructions: list[str] = field(default_factory=list)
+    miracle_dice_pool: list[int] = field(default_factory=list)
+    miracle_dice_player: int | None = None
+    miracle_die_unit_id: str | None = None
+    acts_of_faith_used: list[str] = field(default_factory=list)
+    pain_tokens: int = 0
+    pain_player: int | None = None
+    orders_issued: list[str] = field(default_factory=list)
+    reanimation_used: bool = False
+    teleport_assault_available: bool = False
+    player_1_units: list[BoardUnit] = field(default_factory=list)
+    player_2_units: list[BoardUnit] = field(default_factory=list)
+    player_1_vp: int = 0
+    player_2_vp: int = 0
+    player_1_primary_vp: int = 0
+    player_2_primary_vp: int = 0
+    player_1_cp: int = 0
+    player_2_cp: int = 0
+    deployment_map: str = "Dawn of War"
+    primary_mission: str = DEFAULT_PRIMARY_MISSION
+    player_2_primary_mission: str = DEFAULT_PRIMARY_MISSION
+    mission_mode: str = "Matched Play"
+    player_1_force_disposition: str = DEFAULT_PLAYER_1_DISPOSITION
+    player_2_force_disposition: str = DEFAULT_PLAYER_2_DISPOSITION
+    player_1_zone: dict[str, int] = field(
+        default_factory=lambda: get_deployment_zones("Dawn of War")[0]
+    )
+    player_2_zone: dict[str, int] = field(
+        default_factory=lambda: get_deployment_zones("Dawn of War")[1]
+    )
+    objectives: list[dict[str, float | int]] = field(
+        default_factory=lambda: get_objectives_for_map("Dawn of War")
+    )
+    primary_scored: list[str] = field(default_factory=list)
+    player_1_secondaries: list[str] = field(default_factory=list)
+    secondary_deck: list[dict[str, Any]] = field(
+        default_factory=lambda: [card.copy() for card in SECONDARY_MISSION_DECK]
+    )
+    secondary_hand: list[dict[str, Any]] = field(default_factory=list)
+    player_1_secondary_hand: list[dict[str, Any]] = field(default_factory=list)
+    player_2_secondary_hand: list[dict[str, Any]] = field(default_factory=list)
+    player_1_secondary_drawn_turn: int = 0
+    player_2_secondary_drawn_turn: int = 0
+    secondary_discard_pile: list[dict[str, Any]] = field(default_factory=list)
+    terrain: list[Terrain] = field(default_factory=list)
+    fight_active_player: int = 1
+    fight_available_unit_ids: list[str] = field(default_factory=list)
+    fight_pile_in_player: int | None = None
+    fight_pile_in_unit_ids: list[str] = field(default_factory=list)
+    winner: str | None = None
+    aura_log: list[dict[str, Any]] = field(default_factory=list)
+    cult_ambush_log: list[dict[str, Any]] = field(default_factory=list)
+
+    def get_attached_leader(self, bodyguard_id: str) -> BoardUnit | None:
+        return next(
+            (
+                unit
+                for unit in (*self.player_1_units, *self.player_2_units)
+                if unit.is_attached_leader
+                and unit.attached_to == bodyguard_id
+                and unit.current_wounds > 0
+            ),
+            None,
+        )
+
+    def gain_cp(self, player: int) -> None:
+        if player == 1:
+            self.player_1_cp = min(6, self.player_1_cp + 1)
+        elif player == 2:
+            self.player_2_cp = min(6, self.player_2_cp + 1)
+        else:
+            raise ValueError("Command Points can only be granted to player 1 or 2.")
+
+    def check_battle_shock(self) -> bool:
+        return check_battle_shock(self)
+
+    def trigger_army_rules(self, player_id: int) -> list[dict[str, Any]]:
+        choices = [
+            choice
+            for rule in self.active_army_rules
+            if rule.owner_player_id == player_id
+            if (choice := rule.trigger_phase_start(self, player_id)) is not None
+        ]
+        self.pending_army_rule_choices = choices
+        return choices
+
+    def trigger_reanimation(self) -> list[dict[str, str | int]]:
+        results: list[dict[str, str | int]] = []
+        for unit in [*self.player_1_units, *self.player_2_units]:
+            has_reanimation_rule = any(
+                "reanimation protocols" in keyword.casefold()
+                or "necron" in keyword.casefold()
+                for keyword in unit.keywords
+            )
+            if (
+                not has_reanimation_rule
+                or get_model_count(unit) <= 0
+                or unit.current_wounds >= unit.max_wounds
+            ):
+                continue
+
+            rolled_wounds = random.randint(1, 3)
+            healed = min(rolled_wounds, unit.max_wounds - unit.current_wounds)
+            unit.current_wounds += healed
+            results.append({
+                "unit_id": unit.instance_id,
+                "unit_name": unit.name,
+                "healed": healed,
+                "new_wounds": unit.current_wounds,
+            })
+        return results
+
+
+def is_unit_on_board(unit: BoardUnit) -> bool:
+    return (
+        unit.current_wounds > 0
+        and unit.is_deployed
+        and not unit.is_embarked
+        and not unit.is_in_reserves
+    )
+
+
+def living_models(unit: BoardUnit) -> list[Model]:
+    """The unit's models still in play; a unit without model data counts as one model at its centre."""
+    models = [model for model in unit.models if model.wounds > 0]
+    if models:
+        return models
+    return [
+        Model(
+            model_id=f"{unit.instance_id}:footprint",
+            x=unit.x,
+            y=unit.y,
+            wounds=1,
+            base_size=unit.base_size,
+            z=unit.z,
+        )
+    ]
+
+
+def get_closest_model_distance(unit_a: BoardUnit, unit_b: BoardUnit) -> float:
+    """Horizontal distance between the two units' closest models.
+
+    Distances are measured between the closest points of the models' bases, so it
+    is the gap between model centres less both base radii. Height is ignored.
+    """
+    return min(
+        max(
+            0.0,
+            math.hypot(model_a.x - model_b.x, model_a.y - model_b.y)
+            - (model_a.base_size + model_b.base_size) / 2,
+        )
+        for model_a in living_models(unit_a)
+        for model_b in living_models(unit_b)
+    )
+
+
+ENGAGEMENT_RANGE_INCHES = 2.0
+
+
+def within_engagement_range(unit_a: BoardUnit, unit_b: BoardUnit) -> bool:
+    """The one Engagement Range test used everywhere: fighting, charging, shooting and
+    moving. Two units are engaged when their closest models' bases are within 2"."""
+    return get_closest_model_distance(unit_a, unit_b) <= ENGAGEMENT_RANGE_INCHES + 1e-9
+
+
+def get_units_in_range(
+    source_unit: BoardUnit,
+    all_units: list[BoardUnit],
+    range_in_inches: float,
+) -> list[BoardUnit]:
+    """Return other on-board units whose centres are within range of the source.
+
+    Coordinates are stored in inches, so no pixel conversion is needed here.
+    """
+    if not is_unit_on_board(source_unit):
+        return []
+    return [
+        unit
+        for unit in all_units
+        if unit.instance_id != source_unit.instance_id
+        and is_unit_on_board(unit)
+        and math.hypot(unit.x - source_unit.x, unit.y - source_unit.y) <= range_in_inches
+    ]
+
+
+def _unit_in_faction(unit: BoardUnit, faction_id: str, faction_keyword: str) -> bool:
+    return (
+        normalize_army_rule_faction(unit.faction_id) == faction_id
+        or any(keyword.casefold() == faction_keyword for keyword in unit.keywords)
+    )
+
+
+def is_tyranid_unit(unit: BoardUnit) -> bool:
+    return _unit_in_faction(unit, "tyranids", "tyranids")
+
+
+def is_daemon_unit(unit: BoardUnit) -> bool:
+    # Matched by faction because other Chaos armies and Aeldari also field units
+    # with the bare DAEMON keyword.
+    return _unit_in_faction(unit, "chaos-daemons", "legiones daemonica")
+
+
+def is_votann_unit(unit: BoardUnit) -> bool:
+    return _unit_in_faction(unit, "leagues-of-votann", "leagues of votann")
+
+
+def is_synapse_unit(unit: BoardUnit) -> bool:
+    return any(keyword.casefold() == "synapse" for keyword in unit.keywords)
+
+
+def get_active_auras(
+    game_state: GameState,
+    player_id: int,
+    phase: str,
+) -> list[dict[str, str | int]]:
+    """Recalculate one player's aura buffs at the start of Command or Shooting.
+
+    Buffs are stored on each unit, so they last through the opponent's turn until
+    this player's next recalculation. Shadow of Chaos healing happens only in the
+    Command phase. Returns a log of any healing.
+    """
+    units = game_state.player_1_units if player_id == 1 else game_state.player_2_units
+
+    synapse_range_ids: set[str] = set()
+    for source in units:
+        if is_synapse_unit(source) and is_unit_on_board(source):
+            synapse_range_ids.add(source.instance_id)
+            synapse_range_ids.update(
+                unit.instance_id
+                for unit in get_units_in_range(source, units, AURA_RANGE_INCHES)
+            )
+
+    daemons = [unit for unit in units if is_daemon_unit(unit)]
+    events: list[dict[str, str | int]] = []
+    for unit in units:
+        auras: list[str] = []
+        if (
+            game_state.synaptic_imperative is not None
+            and is_tyranid_unit(unit)
+            and unit.instance_id in synapse_range_ids
+        ):
+            auras.append(f"{SYNAPTIC_AURA_PREFIX}{game_state.synaptic_imperative}")
+        in_shadow = is_daemon_unit(unit) and bool(
+            get_units_in_range(unit, daemons, AURA_RANGE_INCHES)
+        )
+        if in_shadow:
+            auras.append(SHADOW_OF_CHAOS_AURA)
+            if phase == "Command" and unit.current_wounds < unit.max_wounds:
+                healed = min(random.randint(1, 3), unit.max_wounds - unit.current_wounds)
+                unit.current_wounds += healed
+                set_model_count(
+                    unit,
+                    max(
+                        get_model_count(unit),
+                    min(
+                        max(1, unit.max_models),
+                        math.ceil(unit.current_wounds / max(1, unit.wounds_per_model)),
+                    ),
+                    ),
+                )
+                events.append({
+                    "aura": FACTION_RULES["chaos-daemons"]["name"],
+                    "unit_id": unit.instance_id,
+                    "unit_name": unit.name,
+                    "healed": healed,
+                    "new_wounds": unit.current_wounds,
+                })
+        unit.active_auras = auras
+    return events
+
+
+def award_judgement_token(
+    game_state: GameState,
+    destroyer_id: str | None,
+    destroyed_unit: BoardUnit,
+) -> BoardUnit | None:
+    """Give the enemy unit that destroyed a Votann unit a Judgement Token, up to the max."""
+    if destroyer_id is None or not is_votann_unit(destroyed_unit):
+        return None
+    destroyer = next(
+        (
+            unit
+            for unit in (*game_state.player_1_units, *game_state.player_2_units)
+            if unit.instance_id == destroyer_id
+        ),
+        None,
+    )
+    if (
+        destroyer is None
+        or destroyer.team == destroyed_unit.team
+        or not is_unit_on_board(destroyer)
+    ):
+        return None
+    destroyer.judgement_tokens = min(MAX_JUDGEMENT_TOKENS, destroyer.judgement_tokens + 1)
+    return destroyer
+
+
+def is_genestealer_cults_unit(unit: BoardUnit) -> bool:
+    return _unit_in_faction(unit, "genestealer-cults", "genestealer cults")
+
+
+def _place_unit_in_reserves(unit: BoardUnit) -> None:
+    # deploy-unit requires is_deployed to be False before a unit can arrive, and
+    # scoring and fight activations skip undeployed units.
+    unit.is_in_reserves = True
+    unit.is_deployed = False
+    unit.is_in_melee = False
+    unit.active_auras = []
+    unit.turn_buffs = []
+
+
+def attempt_cult_ambush(game_state: GameState, unit: BoardUnit) -> bool:
+    """Roll for a destroyed Genestealer Cults unit to return to Reserves at full strength.
+
+    Each unit can only return once per game.
+    """
+    if not is_genestealer_cults_unit(unit) or unit.has_ambushed:
+        return False
+    roll = random.randint(1, 6)
+    if roll < CULT_AMBUSH_ROLL:
+        return False
+
+    unit.has_ambushed = True
+    _place_unit_in_reserves(unit)
+    unit.current_wounds = unit.max_wounds
+    set_model_count(unit, max(1, unit.max_models))
+    unit.judgement_tokens = 0
+    set_battle_shocked(unit, False)
+    unit.has_charged = False
+    unit.has_shot = False
+    unit.has_fought = False
+    unit.has_moved = False
+    unit.has_advanced = False
+    unit.advance_movement = 0.0
+    unit.has_fallen_back = False
+    unit.cannot_charge_this_turn = False
+    unit.remained_stationary = False
+    # It can be destroyed again later, which must count as a new destruction.
+    game_state.blood_tithe_registered_destructions = [
+        unit_id
+        for unit_id in game_state.blood_tithe_registered_destructions
+        if unit_id != unit.instance_id
+    ]
+    game_state.fight_available_unit_ids = [
+        unit_id
+        for unit_id in game_state.fight_available_unit_ids
+        if unit_id != unit.instance_id
+    ]
+    game_state.cult_ambush_log.append({
+        "unit_id": unit.instance_id,
+        "unit_name": unit.name,
+        "roll": roll,
+    })
+    return True
+
+
+def resolve_destruction_triggers(
+    game_state: GameState,
+    destroyed_unit: BoardUnit,
+    destroyer_id: str | None,
+) -> None:
+    """Apply the army rules that react to a unit being destroyed."""
+    award_judgement_token(game_state, destroyer_id, destroyed_unit)
+    award_pain_token(game_state, destroyed_unit)
+    attempt_cult_ambush(game_state, destroyed_unit)
+
+
+def award_pain_token(game_state: GameState, enemy_unit: BoardUnit) -> None:
+    """Power from Pain: an enemy unit was destroyed or failed a Battle-shock test."""
+    if game_state.pain_player is not None and enemy_unit.team != game_state.pain_player:
+        game_state.pain_tokens += 1
+
+
+def spend_pain_tokens(
+    game_state: GameState,
+    player_id: int,
+    unit_id: str,
+    buff: str,
+) -> int:
+    """Empower one of the player's on-board units for the turn. Returns the cost."""
+    if game_state.pain_player != player_id:
+        raise ValueError("This player has no Pain Tokens.")
+    turn_buff, cost = PAIN_TOKEN_BUFFS[buff]
+    if game_state.pain_tokens < cost:
+        raise ValueError("Not enough Pain Tokens for that Empowerment.")
+    units = game_state.player_1_units if player_id == 1 else game_state.player_2_units
+    unit = next((candidate for candidate in units if candidate.instance_id == unit_id), None)
+    if unit is None or not is_unit_on_board(unit):
+        raise ValueError("Only a friendly unit on the battlefield can be Empowered.")
+    if turn_buff in unit.turn_buffs:
+        raise ValueError(f"{unit.name} already has that Empowerment this turn.")
+    game_state.pain_tokens -= cost
+    unit.turn_buffs.append(turn_buff)
+    return cost
+
+
+def can_issue_orders(unit: BoardUnit) -> bool:
+    # Most Officers have no separate Orders ability in the data, and Drayden's Lance
+    # has the ability without the keyword, so either one qualifies.
+    return unit.has_orders_ability or any(
+        keyword.casefold() == "officer" for keyword in unit.keywords
+    )
+
+
+def issue_order(
+    game_state: GameState,
+    player_id: int,
+    officer_id: str,
+    target_id: str,
+    order: str,
+) -> BoardUnit:
+    """Voice of Command: an Officer gives one Order to a friendly unit within 6\"."""
+    if not player_has_army_rule(game_state, player_id, "astra-militarum"):
+        raise ValueError("Orders can only be issued by an Astra Militarum army.")
+    units = game_state.player_1_units if player_id == 1 else game_state.player_2_units
+    units_by_id = {unit.instance_id: unit for unit in units}
+    officer = units_by_id.get(officer_id)
+    if officer is None or not can_issue_orders(officer) or not is_unit_on_board(officer):
+        raise ValueError("Orders must come from a friendly Officer on the battlefield.")
+    if target_id == officer_id:
+        raise ValueError("An Officer cannot issue an Order to itself.")
+    if officer_id in game_state.orders_issued:
+        raise ValueError(f"{officer.name} has already issued an Order this turn.")
+    target = units_by_id.get(target_id)
+    if target is None or not is_unit_on_board(target):
+        raise ValueError("Orders must target a friendly unit on the battlefield.")
+    if target not in get_units_in_range(officer, units, AURA_RANGE_INCHES):
+        raise ValueError(f"{target.name} is not within 6 inches of {officer.name}.")
+    turn_buff = ORDER_BUFFS[order]
+    if turn_buff in target.turn_buffs:
+        raise ValueError(f"{target.name} already has that Order this turn.")
+    target.turn_buffs.append(turn_buff)
+    game_state.orders_issued.append(officer_id)
+    return target
+
+
+def grant_miracle_die(game_state: GameState) -> None:
+    """Acts of Faith: called at the start of each battle round."""
+    if game_state.miracle_dice_player is not None:
+        game_state.miracle_dice_pool.append(random.randint(1, 6))
+
+
+def spend_miracle_die(
+    game_state: GameState,
+    player_id: int,
+    die_index: int,
+    unit_id: str,
+) -> int:
+    """Remove a Miracle Die from the pool for a unit's Act of Faith and return its value."""
+    if game_state.miracle_dice_player != player_id:
+        raise ValueError("This player has no Miracle Dice.")
+    if not 0 <= die_index < len(game_state.miracle_dice_pool):
+        raise ValueError("Miracle Die index is outside the available pool.")
+    units = game_state.player_1_units if player_id == 1 else game_state.player_2_units
+    if not any(unit.instance_id == unit_id for unit in units):
+        raise ValueError("An Act of Faith must be performed by a friendly unit.")
+    act_key = f"{game_state.turn}:{game_state.active_player}:{game_state.phase}:{unit_id}"
+    if act_key in game_state.acts_of_faith_used:
+        raise ValueError("This unit has already performed an Act of Faith this phase.")
+    game_state.acts_of_faith_used.append(act_key)
+    return game_state.miracle_dice_pool.pop(die_index)
+
+
+def player_has_army_rule(game_state: GameState, player_id: int, faction_id: str) -> bool:
+    return any(
+        rule.owner_player_id == player_id and rule.faction_id == faction_id
+        for rule in game_state.active_army_rules
+    )
+
+
+def teleport_assault(
+    game_state: GameState,
+    player_id: int,
+    instance_ids: list[str],
+) -> list[BoardUnit]:
+    """Move up to 3 of a Grey Knights player's on-board units into Reserves."""
+    if not player_has_army_rule(game_state, player_id, "grey-knights"):
+        raise ValueError("Teleport Assault can only be used by a Grey Knights army.")
+    if len(instance_ids) > MAX_TELEPORT_ASSAULT_UNITS:
+        raise ValueError(
+            f"Teleport Assault can move at most {MAX_TELEPORT_ASSAULT_UNITS} units."
+        )
+    if len(set(instance_ids)) != len(instance_ids):
+        raise ValueError("Teleport Assault cannot select the same unit twice.")
+
+    units_by_id = {
+        unit.instance_id: unit
+        for unit in (game_state.player_1_units if player_id == 1 else game_state.player_2_units)
+    }
+    selected: list[BoardUnit] = []
+    for instance_id in instance_ids:
+        unit = units_by_id.get(instance_id)
+        if unit is None:
+            raise ValueError(f"Unit '{instance_id}' does not belong to the Grey Knights player.")
+        if not is_unit_on_board(unit):
+            raise ValueError(f"{unit.name} is not on the battlefield.")
+        if unit.embarked_units:
+            raise ValueError(f"{unit.name} cannot teleport while units are embarked in it.")
+        selected.append(unit)
+
+    for unit in selected:
+        _place_unit_in_reserves(unit)
+    game_state.teleport_assault_available = False
+    return selected
+
+
+def check_line_of_sight(
+    attacker: BoardUnit,
+    target: BoardUnit,
+    terrain_list: list[Terrain],
+) -> bool:
+    def base_edge_points(unit: BoardUnit) -> list[tuple[float, float, float]]:
+        models = [model for model in unit.models if model.wounds > 0]
+        if not models:
+            models = [
+                Model(
+                    model_id=f"{unit.instance_id}:footprint",
+                    x=unit.x,
+                    y=unit.y,
+                    wounds=1,
+                    base_size=unit.base_size,
+                    z=unit.z,
+                )
+            ]
+        return [
+            (
+                model.x + math.cos(index * math.tau / 16) * model.base_size / 2,
+                model.y + math.sin(index * math.tau / 16) * model.base_size / 2,
+                model.z,
+            )
+            for model in models
+            for index in range(16)
+        ]
+
+    ignore_dense = any(
+        phrase in keyword.casefold()
+        for keyword in attacker.keywords
+        for phrase in ("ignore dense", "ignores dense", "ignore obscuring")
+    )
+    blocking_terrain = [
+        terrain
+        for terrain in terrain_list
+        if terrain.blocks_los
+        or any(floor["blocks_los"] for floor in terrain.floors)
+        or (terrain.type.casefold() == "dense" and not ignore_dense)
+    ]
+    for terrain in blocking_terrain:
+        if terrain.width < 0 or terrain.depth < 0:
+            raise ValueError(f"Terrain '{terrain.id}' must have non-negative dimensions.")
+
+    def segment_intersects_box(
+        start: tuple[float, float, float],
+        end: tuple[float, float, float],
+        bounds: tuple[float, float, float, float, float, float],
+    ) -> bool:
+        lower_bound, upper_bound = 0.0, 1.0
+        for origin, destination, minimum, maximum in (
+            (start[0], end[0], bounds[0], bounds[1]),
+            (start[1], end[1], bounds[2], bounds[3]),
+            (start[2], end[2], bounds[4], bounds[5]),
+        ):
+            direction = destination - origin
+            if direction == 0:
+                if origin < minimum or origin > maximum:
+                    return False
+                continue
+            entry = (minimum - origin) / direction
+            exit = (maximum - origin) / direction
+            if entry > exit:
+                entry, exit = exit, entry
+            lower_bound = max(lower_bound, entry)
+            upper_bound = min(upper_bound, exit)
+            if lower_bound > upper_bound:
+                return False
+        return lower_bound <= upper_bound
+
+    def line_blockers(
+        start: tuple[float, float, float],
+        end: tuple[float, float, float],
+    ) -> list[Terrain]:
+        blockers: list[Terrain] = []
+
+        for terrain in blocking_terrain:
+            if (
+                terrain.type == "barricade"
+                and terrain.height == 1
+                and attacker.y > target.y
+            ):
+                continue
+            inset_x = min(0.5, terrain.width / 2)
+            inset_y = min(0.5, terrain.depth / 2)
+            terrain_blocks_volume = terrain.blocks_los or (
+                terrain.type.casefold() == "dense" and not ignore_dense
+            )
+            if terrain_blocks_volume and segment_intersects_box(
+                start,
+                end,
+                (
+                    terrain.x + inset_x,
+                    terrain.x + terrain.width - inset_x,
+                    terrain.y + inset_y,
+                    terrain.y + terrain.depth - inset_y,
+                    0.0,
+                    float(terrain.height),
+                ),
+            ):
+                blockers.append(terrain)
+                continue
+
+            for floor in terrain.floors:
+                if not floor["blocks_los"]:
+                    continue
+                start_z, end_z = start[2], end[2]
+                if start_z == end_z:
+                    continue
+                fraction = (floor["z_height"] - start_z) / (end_z - start_z)
+                if not 0 < fraction < 1:
+                    continue
+                footprint = floor["footprint"]
+                point_x = start[0] + fraction * (end[0] - start[0])
+                point_y = start[1] + fraction * (end[1] - start[1])
+                left = terrain.x + footprint["x"]
+                top = terrain.y + footprint["y"]
+                if (
+                    left <= point_x <= left + footprint["width"]
+                    and top <= point_y <= top + footprint["depth"]
+                ):
+                    blockers.append(terrain)
+                    break
+
+        return blockers
+
+    blocked_terrain: dict[str, Terrain] = {}
+    for start in base_edge_points(attacker):
+        for end in base_edge_points(target):
+            blockers = line_blockers(start, end)
+            if not blockers:
+                return True
+            blocked_terrain.update((terrain.id, terrain) for terrain in blockers)
+
+    terrain_names = ", ".join(
+        f"{terrain.id} ({terrain.type})"
+        for terrain in blocked_terrain.values()
+    )
+    print(f"Line of Sight blocked by terrain: {terrain_names}")
+    return False
+
+
+def get_movement_blocking_terrain(
+    unit: BoardUnit,
+    destination_x: float,
+    destination_y: float,
+    terrain_list: list[Terrain],
+    origin_x: float | None = None,
+    origin_y: float | None = None,
+) -> Terrain | None:
+    unit_keywords = {keyword.upper() for keyword in unit.keywords}
+    can_breach = (
+        bool(unit_keywords & {"INFANTRY", "BEASTS"})
+        and not bool(unit_keywords & {"VEHICLE", "MONSTER"})
+    )
+
+    def intersects(
+        terrain: Terrain,
+        start_x: float,
+        start_y: float,
+        end_x: float,
+        end_y: float,
+    ) -> bool:
+        lower = 0.0
+        upper = 1.0
+        for start, delta, minimum, maximum in (
+            (
+                start_x,
+                end_x - start_x,
+                terrain.x,
+                terrain.x + terrain.width,
+            ),
+            (
+                start_y,
+                end_y - start_y,
+                terrain.y,
+                terrain.y + terrain.depth,
+            ),
+        ):
+            if delta == 0:
+                if start < minimum or start > maximum:
+                    return False
+                continue
+            entry = (minimum - start) / delta
+            exit = (maximum - start) / delta
+            if entry > exit:
+                entry, exit = exit, entry
+            lower = max(lower, entry)
+            upper = min(upper, exit)
+            if lower > upper:
+                return False
+        return True
+
+    def point_segment_distance_squared(
+        point_x: float,
+        point_y: float,
+        start_x: float,
+        start_y: float,
+        end_x: float,
+        end_y: float,
+    ) -> float:
+        delta_x, delta_y = end_x - start_x, end_y - start_y
+        length_squared = delta_x * delta_x + delta_y * delta_y
+        projection = 0.0 if length_squared == 0 else max(
+            0.0,
+            min(
+                1.0,
+                ((point_x - start_x) * delta_x + (point_y - start_y) * delta_y)
+                / length_squared,
+            ),
+        )
+        closest_x = start_x + projection * delta_x
+        closest_y = start_y + projection * delta_y
+        return (point_x - closest_x) ** 2 + (point_y - closest_y) ** 2
+
+    def point_rect_distance_squared(terrain: Terrain, x: float, y: float) -> float:
+        dx = max(terrain.x - x, 0.0, x - (terrain.x + terrain.width))
+        dy = max(terrain.y - y, 0.0, y - (terrain.y + terrain.depth))
+        return dx * dx + dy * dy
+
+    def footprint_intersects(
+        terrain: Terrain,
+        start_x: float,
+        start_y: float,
+        end_x: float,
+        end_y: float,
+        radius: float,
+    ) -> bool:
+        if intersects(terrain, start_x, start_y, end_x, end_y):
+            return True
+        corners = (
+            (terrain.x, terrain.y),
+            (terrain.x + terrain.width, terrain.y),
+            (terrain.x, terrain.y + terrain.depth),
+            (terrain.x + terrain.width, terrain.y + terrain.depth),
+        )
+        distance_squared = min(
+            *(
+                point_segment_distance_squared(
+                    corner_x,
+                    corner_y,
+                    start_x,
+                    start_y,
+                    end_x,
+                    end_y,
+                )
+                for corner_x, corner_y in corners
+            ),
+            point_rect_distance_squared(terrain, start_x, start_y),
+            point_rect_distance_squared(terrain, end_x, end_y),
+        )
+        return distance_squared <= radius * radius
+
+    dx = destination_x - unit.x
+    dy = destination_y - unit.y
+    models = unit.models or [
+        Model(
+            model_id=f"{unit.instance_id}:footprint",
+            x=unit.x,
+            y=unit.y,
+            wounds=max(1, unit.current_wounds),
+            base_size=unit.base_size,
+        )
+    ]
+    for model in (item for item in models if item.wounds > 0):
+        radius = max(0.0, model.base_size / 2)
+        start_x = (model.x if origin_x is None else model.x + origin_x - unit.x) + 4
+        start_y = (model.y if origin_y is None else model.y + origin_y - unit.y) + 4
+        end_x = model.x + dx + 4
+        end_y = model.y + dy + 4
+        for terrain in terrain_list:
+            start_inside = point_rect_distance_squared(
+                terrain, start_x, start_y
+            ) <= radius * radius
+            destination_inside = point_rect_distance_squared(
+                terrain, end_x, end_y
+            ) <= radius * radius
+            if not footprint_intersects(
+                terrain, start_x, start_y, end_x, end_y, radius
+            ) or (start_inside and not destination_inside):
+                continue
+            if terrain.breachable and can_breach:
+                continue
+            return terrain
+    return None
+
+
+def get_model_movement_blocking_terrain(
+    model: Model,
+    destination_x: float,
+    destination_y: float,
+    terrain_list: list[Terrain],
+    origin_x: float | None = None,
+    origin_y: float | None = None,
+    unit_keywords: list[str] | None = None,
+) -> Terrain | None:
+    """Return terrain the model's circular footprint cannot pass through."""
+    unit = BoardUnit(
+        instance_id=model.model_id,
+        name=model.model_id,
+        team=0,
+        current_wounds=max(1, model.wounds),
+        max_wounds=max(1, model.wounds),
+        x=model.x,
+        y=model.y,
+        keywords=unit_keywords or [],
+        models=[model],
+        base_size=model.base_size,
+    )
+    return get_movement_blocking_terrain(
+        unit,
+        destination_x,
+        destination_y,
+        terrain_list,
+        origin_x,
+        origin_y,
+    )
+
+
+def terrain_blocks_movement(
+    unit: BoardUnit,
+    destination_x: float,
+    destination_y: float,
+    terrain_list: list[Terrain],
+    origin_x: float | None = None,
+    origin_y: float | None = None,
+) -> bool:
+    return get_movement_blocking_terrain(
+        unit,
+        destination_x,
+        destination_y,
+        terrain_list,
+        origin_x,
+        origin_y,
+    ) is not None
+
+
+def resolve_charge(
+    attacker: BoardUnit,
+    target: BoardUnit,
+    distance: float,
+    fate_die: int | None = None,
+    charge_bonus: int = 0,
+    dice_rolls: list[int] | None = None,
+) -> dict[str, bool | list[int] | int]:
+    if distance < 0:
+        raise ValueError("Charge distance cannot be negative.")
+    if fate_die is not None and (fate_die < 1 or fate_die > 6):
+        raise ValueError("Fate Dice must be between 1 and 6.")
+    rolls = list(dice_rolls) if dice_rolls is not None else [
+        random.randint(1, 6),
+        random.randint(1, 6),
+    ]
+    if len(rolls) != 2 or any(roll < 1 or roll > 6 for roll in rolls):
+        raise ValueError("A charge roll must contain two D6 results.")
+    if fate_die is not None:
+        rolls[0] = fate_die
+    total = sum(rolls) + charge_bonus
+    return {
+        "success": total >= max(0, distance - 2),
+        "rolls": rolls,
+        "total": total,
+    }
+
+
+def get_heroic_intervention_candidates(
+    game_state: GameState,
+    charged_unit: BoardUnit,
+    charging_unit: BoardUnit | None = None,
+) -> list[BoardUnit]:
+    defender_cp = (
+        game_state.player_1_cp if charged_unit.team == 1 else game_state.player_2_cp
+    )
+    if defender_cp < 1:
+        return []
+
+    defending_units = (
+        game_state.player_1_units
+        if charged_unit.team == 1
+        else game_state.player_2_units
+    )
+    return [
+        unit
+        for unit in defending_units
+        if unit.current_wounds > 0
+        and unit.is_deployed
+        and not unit.is_embarked
+        and not unit.is_battle_shocked
+        and any("CHARACTER" in keyword.upper() for keyword in unit.keywords)
+        and get_closest_model_distance(unit, charging_unit or charged_unit) <= 6
+        and (charging_unit is None or not within_engagement_range(unit, charging_unit))
+    ]
+
+
+def apply_heroic_intervention(
+    game_state: GameState,
+    character: BoardUnit,
+    charged_unit: BoardUnit,
+    charging_unit: BoardUnit,
+) -> None:
+    if character.team != charged_unit.team or character.team == charging_unit.team:
+        raise ValueError("Heroic Intervention must be made by the defending player.")
+    if not within_engagement_range(charged_unit, charging_unit):
+        raise ValueError("The charged unit is not within Engagement Range.")
+    if character not in get_heroic_intervention_candidates(
+        game_state,
+        charged_unit,
+        charging_unit,
+    ):
+        raise ValueError("This Character is not eligible for Heroic Intervention.")
+
+    dx = charged_unit.x - charging_unit.x
+    dy = charged_unit.y - charging_unit.y
+    separation = math.hypot(dx, dy)
+    if separation == 0:
+        dx, dy, separation = 1, 0, 1
+    destination_x = charging_unit.x + dx / separation * 2
+    destination_y = charging_unit.y + dy / separation * 2
+    translate_unit_models(
+        character,
+        destination_x - character.x,
+        destination_y - character.y,
+    )
+    character.has_charged = True
+    character.is_in_melee = True
+    charging_unit.is_in_melee = True
+    if character.team == 1:
+        game_state.player_1_cp -= 1
+    else:
+        game_state.player_2_cp -= 1
+
+
+def refresh_fight_activations(
+    game_state: GameState,
+    preferred_player: int | None = None,
+) -> None:
+    if game_state.fight_pile_in_player is not None:
+        game_state.fight_available_unit_ids = []
+        game_state.fight_active_player = game_state.fight_pile_in_player
+        return
+    units = [*game_state.player_1_units, *game_state.player_2_units]
+    engaged_units: list[BoardUnit] = []
+    for unit in units:
+        if unit.current_wounds <= 0 or not unit.is_deployed:
+            unit.is_in_melee = False
+            continue
+        engaged = any(
+            enemy.team != unit.team
+            and enemy.current_wounds > 0
+            and enemy.is_deployed
+            and within_engagement_range(unit, enemy)
+            for enemy in units
+        )
+        unit.is_in_melee = engaged
+        if engaged and not unit.has_fought:
+            engaged_units.append(unit)
+
+    fights_first_units = [unit for unit in engaged_units if unit.has_charged]
+    selectable_units = fights_first_units or engaged_units
+    game_state.fight_available_unit_ids = [
+        unit.instance_id for unit in selectable_units
+    ]
+
+    if not selectable_units:
+        game_state.fight_active_player = preferred_player or game_state.active_player
+        return
+    if preferred_player in (1, 2) and any(
+        unit.team == preferred_player for unit in selectable_units
+    ):
+        game_state.fight_active_player = preferred_player
+        return
+    game_state.fight_active_player = selectable_units[0].team
+
+
+def complete_fight_activation(game_state: GameState, unit_id: str) -> None:
+    if game_state.phase != "Fight":
+        raise ValueError("Fight activations are only available during the Fight phase.")
+    if game_state.fight_pile_in_player is not None:
+        raise ValueError("Complete both players' Pile-In moves before fighting.")
+    if unit_id not in game_state.fight_available_unit_ids:
+        raise ValueError("Unit is not eligible to fight right now.")
+    units = [*game_state.player_1_units, *game_state.player_2_units]
+    unit = next(unit for unit in units if unit.instance_id == unit_id)
+    if unit.team != game_state.fight_active_player:
+        raise ValueError("Select an eligible unit for the active fight player.")
+
+    unit.has_fought = True
+    refresh_fight_activations(game_state, preferred_player=3 - unit.team)
+
+
+def advance_fight_pile_in(game_state: GameState, finish_player: bool = False) -> None:
+    player = game_state.fight_pile_in_player
+    if player is None:
+        raise ValueError("Pile-In moves are already complete.")
+    game_state.fight_available_unit_ids = []
+    units_by_id = {
+        unit.instance_id: unit
+        for unit in (*game_state.player_1_units, *game_state.player_2_units)
+    }
+    if finish_player:
+        game_state.fight_pile_in_unit_ids = [
+            unit_id
+            for unit_id in game_state.fight_pile_in_unit_ids
+            if units_by_id.get(unit_id) is not None
+            and units_by_id[unit_id].team != player
+        ]
+    if any(
+        units_by_id.get(unit_id) is not None and units_by_id[unit_id].team == player
+        for unit_id in game_state.fight_pile_in_unit_ids
+    ):
+        return
+
+    next_player = 3 - player
+    game_state.fight_pile_in_player = next_player
+    game_state.fight_active_player = next_player
+    if any(
+        units_by_id.get(unit_id) is not None and units_by_id[unit_id].team == next_player
+        for unit_id in game_state.fight_pile_in_unit_ids
+    ):
+        return
+
+    game_state.fight_pile_in_player = None
+    game_state.fight_pile_in_unit_ids = []
+    refresh_fight_activations(game_state, preferred_player=game_state.active_player)
+
+
+def check_battle_shock(unit: BoardUnit) -> bool:
+    if unit.max_wounds <= 0:
+        raise ValueError("A unit must have positive maximum wounds to test Battle-shock.")
+    below_half_strength = get_model_count(unit) * 2 < max(1, unit.max_models)
+    if unit.current_wounds <= 0 or not below_half_strength:
+        set_battle_shocked(unit, False)
+        return False
+
+    leadership = max(2, unit.leadership)
+    shadow_bonus = 1 if SHADOW_OF_CHAOS_AURA in unit.active_auras else 0
+    test_result = random.randint(1, 6) + random.randint(1, 6) + shadow_bonus
+    set_battle_shocked(unit, test_result < leadership)
+    return unit.is_battle_shocked
+
+
+def calculate_primary_score(game_state: GameState, active_player: int) -> int:
+    if active_player not in (1, 2):
+        raise ValueError("Primary scoring requires active player 1 or 2.")
+
+    scoring_key = f"{game_state.turn}:{active_player}"
+    if scoring_key in game_state.primary_scored:
+        return 0
+
+    units = [*game_state.player_1_units, *game_state.player_2_units]
+    controlled_objectives = 0
+    updated_objectives: list[dict[str, float | int]] = []
+    for objective in game_state.objectives:
+        oc_by_player = [0, 0, 0]
+        for unit in units:
+            if unit.current_wounds <= 0 or not unit.is_deployed or unit.is_battle_shocked:
+                continue
+            unit_center_x = unit.x * 10 + 40
+            unit_center_y = unit.y * 10 + 40
+            objective_x = objective["x"] * 10
+            objective_y = objective["y"] * 10
+            distance_pixels = (
+                (unit_center_x - objective_x) ** 2
+                + (unit_center_y - objective_y) ** 2
+            ) ** 0.5
+            if distance_pixels <= 30:
+                oc_by_player[unit.team] += unit.objective_control * get_model_count(unit)
+
+        controller = (
+            1 if oc_by_player[1] > oc_by_player[2]
+            else 2 if oc_by_player[2] > oc_by_player[1]
+            else 0
+        )
+        if controller == active_player:
+            controlled_objectives += 1
+        updated_objectives.append({**objective, "controlled_by": controller})
+
+    game_state.objectives = updated_objectives
+    primary_vp_key = f"player_{active_player}_primary_vp"
+    primary_vp = getattr(game_state, primary_vp_key)
+    score = min(controlled_objectives * 5, 15, max(0, 45 - primary_vp))
+    if active_player == 1:
+        game_state.player_1_vp += score
+    else:
+        game_state.player_2_vp += score
+    setattr(game_state, primary_vp_key, primary_vp + score)
+    game_state.primary_scored.append(scoring_key)
+    return score
+
+
+def weapon_keyword_rules(
+    weapon: dict[str, Any],
+) -> tuple[bool, int, int, bool, bool]:
+    raw_keywords = weapon.get("keywords", [])
+    keywords = raw_keywords if isinstance(raw_keywords, list) else [raw_keywords]
+    lethal_hits = False
+    sustained_hits = 0
+    rapid_fire = 0
+    twin_linked = False
+    devastating_wounds = False
+
+    for keyword in keywords:
+        if isinstance(keyword, dict):
+            name = keyword.get("name", keyword.get("keyword_id", ""))
+            parameters = keyword.get("parameters", {})
+            value = parameters.get("value") if isinstance(parameters, dict) else None
+            if isinstance(name, str):
+                name = name.replace("-", " ")
+                if isinstance(value, (str, int)) and not isinstance(value, bool):
+                    name = f"{name} {value}"
+        else:
+            name = keyword
+        if not isinstance(name, str):
+            continue
+
+        normalized = re.sub(r"\s+", " ", name.strip().casefold().replace("-", " "))
+        if normalized == "lethal hits":
+            lethal_hits = True
+            continue
+        if normalized == "twin linked":
+            twin_linked = True
+            continue
+        if normalized == "devastating wounds":
+            devastating_wounds = True
+            continue
+        sustained_match = re.fullmatch(r"sustained hits(?:\s+(\d+))?", normalized)
+        if sustained_match:
+            sustained_hits = max(sustained_hits, int(sustained_match.group(1) or "1"))
+            continue
+        rapid_fire_match = re.fullmatch(r"rapid fire(?:\s+(\d+))?", normalized)
+        if rapid_fire_match:
+            rapid_fire = max(rapid_fire, int(rapid_fire_match.group(1) or "1"))
+
+    return lethal_hits, sustained_hits, rapid_fire, twin_linked, devastating_wounds
+
+
+def weapon_keyword_value(weapon: dict[str, Any], keyword_name: str) -> int | None:
+    normalized_name = keyword_name.casefold()
+    raw_keywords = weapon.get("keywords", [])
+    keywords = raw_keywords if isinstance(raw_keywords, list) else [raw_keywords]
+    for keyword in keywords:
+        if not isinstance(keyword, str):
+            continue
+        normalized = re.sub(r"\s+", " ", keyword.strip().casefold())
+        if not normalized.startswith(normalized_name):
+            continue
+        suffix = normalized[len(normalized_name):].strip()
+        if not suffix:
+            return 1
+        if suffix.isdigit():
+            return int(suffix)
+        if re.fullmatch(r"d[36]", suffix):
+            return roll_damage(suffix)
+    return None
+
+
+def target_has_cover(target: BoardUnit, terrain_list: list[Terrain]) -> bool:
+    cover_types = {"crater", "ruin", "forest", "woods", "barricade"}
+    target_x = target.x + 4
+    target_y = target.y + 4
+    for terrain in terrain_list:
+        if terrain.type.casefold() not in cover_types:
+            continue
+        closest_x = min(max(target_x, terrain.x), terrain.x + terrain.width)
+        closest_y = min(max(target_y, terrain.y), terrain.y + terrain.depth)
+        if math.hypot(target_x - closest_x, target_y - closest_y) <= 1:
+            return True
+    return False
+
+
+def roll_damage(damage_str: str, dice_rolls: list[int] | None = None) -> int:
+    expression = damage_str.strip().upper()
+    flat_match = re.fullmatch(r"\d+", expression)
+    if flat_match:
+        return max(1, int(expression))
+
+    dice_match = re.fullmatch(r"(?:(\d*)D([36]))(?:([+-])(\d+))?", expression)
+    if not dice_match:
+        raise ValueError(f"Unsupported damage characteristic '{damage_str}'.")
+
+    dice_count = int(dice_match.group(1) or "1")
+    if not 1 <= dice_count <= 100:
+        raise ValueError("Damage characteristics must roll between 1 and 100 dice.")
+    dice_sides = int(dice_match.group(2))
+    modifier = int(dice_match.group(4) or "0")
+    if dice_match.group(3) == "-":
+        modifier = -modifier
+
+    rolls = [random.randint(1, dice_sides) for _ in range(dice_count)]
+    if dice_rolls is not None:
+        dice_rolls.extend(rolls)
+    return max(1, sum(rolls) + modifier)
+
+
+def apply_damage_by_model(
+    target: BoardUnit,
+    damage_values: list[int],
+) -> tuple[int, list[int]]:
+    wounds_per_model = max(1, target.wounds_per_model)
+    remaining_wounds = max(0, target.current_wounds)
+    living_models = math.ceil(remaining_wounds / wounds_per_model)
+    model_wounds = [wounds_per_model] * living_models
+    excess = living_models * wounds_per_model - remaining_wounds
+    if model_wounds and excess:
+        model_wounds[0] -= excess
+
+    applied_values: list[int] = []
+    for damage in damage_values:
+        model_index = next(
+            (index for index, wounds in enumerate(model_wounds) if wounds > 0),
+            None,
+        )
+        if model_index is None:
+            applied_values.append(0)
+            continue
+        applied = min(max(0, damage), model_wounds[model_index])
+        model_wounds[model_index] -= applied
+        remaining_wounds -= applied
+        applied_values.append(applied)
+
+    return target.current_wounds - remaining_wounds, applied_values
+
+
+def apply_damage_by_model_with_fnp(
+    target: BoardUnit,
+    damage_values: list[int],
+) -> tuple[int, list[int], list[int], list[bool]]:
+    wounds_per_model = max(1, target.wounds_per_model)
+    remaining_wounds = max(0, target.current_wounds)
+    living_models = math.ceil(remaining_wounds / wounds_per_model)
+    model_wounds = [wounds_per_model] * living_models
+    excess = living_models * wounds_per_model - remaining_wounds
+    if model_wounds and excess:
+        model_wounds[0] -= excess
+
+    applied_values: list[int] = []
+    fnp_rolls: list[int] = []
+    fnp_results: list[bool] = []
+    for damage in damage_values:
+        model_index = next(
+            (index for index, wounds in enumerate(model_wounds) if wounds > 0),
+            None,
+        )
+        if model_index is None:
+            applied_values.append(0)
+            continue
+
+        damage_to_model = min(max(0, damage), model_wounds[model_index])
+        rolls = (
+            [random.randint(1, 6) for _ in range(damage_to_model)]
+            if target.feel_no_pain is not None
+            else []
+        )
+        results = (
+            [roll >= target.feel_no_pain for roll in rolls]
+            if target.feel_no_pain is not None
+            else []
+        )
+        damage_applied = damage_to_model - sum(results)
+        model_wounds[model_index] -= damage_applied
+        remaining_wounds -= damage_applied
+        applied_values.append(damage_applied)
+        fnp_rolls.extend(rolls)
+        fnp_results.extend(results)
+
+    return (
+        target.current_wounds - remaining_wounds,
+        applied_values,
+        fnp_rolls,
+        fnp_results,
+    )
+
+
+def calculate_mortal_wounds(target: BoardUnit, amount: int) -> dict[str, Any]:
+    if amount < 0:
+        raise ValueError("Mortal wound amount cannot be negative.")
+    if target.current_wounds <= 0 or amount == 0:
+        return {
+            "mortal_wounds": amount,
+            "fnp_rolls": [],
+            "fnp_results": [],
+            "fnp_target": target.feel_no_pain,
+            "damage": 0,
+            "current_wounds": target.current_wounds,
+        }
+
+    fnp_rolls = (
+        [random.randint(1, 6) for _ in range(amount)]
+        if target.feel_no_pain is not None
+        else []
+    )
+    fnp_results = (
+        [roll >= target.feel_no_pain for roll in fnp_rolls]
+        if target.feel_no_pain is not None
+        else []
+    )
+    prevented = sum(fnp_results)
+    damage = min(target.current_wounds, amount - prevented)
+    target.current_wounds -= damage
+    set_model_count(target, math.ceil(
+        target.current_wounds / max(1, target.wounds_per_model)
+    ))
+    return {
+        "mortal_wounds": amount,
+        "fnp_rolls": fnp_rolls,
+        "fnp_results": fnp_results,
+        "fnp_target": target.feel_no_pain,
+        "damage": damage,
+        "current_wounds": target.current_wounds,
+    }
+
+
+def resolve_grenade_stratagem(
+    attacker: BoardUnit,
+    target: BoardUnit,
+    range_inches: float = 8,
+) -> dict[str, Any]:
+    if attacker.team == target.team:
+        raise ValueError("Grenades must target an enemy unit.")
+    if attacker.current_wounds <= 0 or target.current_wounds <= 0:
+        raise ValueError("Destroyed units cannot use or be targeted by Grenades.")
+    if within_engagement_range(attacker, target):
+        raise ValueError("Grenades cannot target a unit within Engagement Range of the throwing unit.")
+    if get_closest_model_distance(attacker, target) > range_inches:
+        raise ValueError("The target unit is outside Grenade range (8 inches).")
+
+    rolls = [random.randint(1, 6) for _ in range(6)]
+    mortal_wounds = sum(roll >= 4 for roll in rolls)
+    mortal_result = calculate_mortal_wounds(target, mortal_wounds)
+    return {
+        "rolls": rolls,
+        "mortal_wounds": mortal_wounds,
+        "fnp_rolls": mortal_result["fnp_rolls"],
+        "fnp_results": mortal_result["fnp_results"],
+        "fnp_target": mortal_result["fnp_target"],
+        "damage": mortal_result["damage"],
+        "target_current_wounds": mortal_result["current_wounds"],
+    }
+
+
+def is_ork_unit(unit: BoardUnit) -> bool:
+    return bool(
+        re.search(r"\borks?\b", unit.name, re.IGNORECASE)
+        or any(re.search(r"\borks?\b", keyword, re.IGNORECASE) for keyword in unit.keywords)
+    )
+
+
+def normalized_enhancement_name(name: str | None) -> str:
+    return re.sub(r"[^a-z0-9]", "", (name or "").casefold())
+
+
+def enhancement_buffs(name: str | None) -> dict[str, Any]:
+    normalized_name = normalized_enhancement_name(name)
+    if normalized_name == "artificerarmour":
+        return {
+            "save": 2,
+            "invulnerable_save": None,
+            "feel_no_pain": None,
+            "attacks_bonus": 0,
+            "modifiers": ["2+ Armor Save (Artificer Armour)"],
+        }
+    if normalized_name == "sempiternalweave":
+        return {
+            "save": None,
+            "invulnerable_save": 4,
+            "feel_no_pain": None,
+            "attacks_bonus": 0,
+            "modifiers": ["4+ Invulnerable Save (Sempiternal Weave)"],
+        }
+    if normalized_name == "thehonourvehement":
+        return {
+            "save": None,
+            "invulnerable_save": None,
+            "feel_no_pain": None,
+            "attacks_bonus": 1,
+            "modifiers": ["+1 Attack (The Honour Vehement)"],
+        }
+    return {
+        "save": None,
+        "invulnerable_save": None,
+        "feel_no_pain": None,
+        "attacks_bonus": 0,
+        "modifiers": [],
+    }
+
+
+def apply_detachment_buffs(
+    unit: BoardUnit,
+    detachment_id: str,
+    action_type: str,
+    has_attached_character: bool = False,
+) -> dict[str, Any]:
+    is_attached_to_character = (
+        has_attached_character
+        or unit.is_attached_bodyguard
+    )
+    if (
+        detachment_id == "awakened-dynasty"
+        and action_type in {"shoot", "fight"}
+        and is_attached_to_character
+    ):
+        return {
+            "hit_bonus": 1,
+            "modifiers": ["+1 to Hit (Awakened Dynasty Character leading)"],
+        }
+    return {"hit_bonus": 0, "modifiers": []}
+
+
+def calculate_shooting(
+    attacker: BoardUnit,
+    target: BoardUnit,
+    weapon: dict[str, Any],
+    overwatch: bool = False,
+    attached_leader: BoardUnit | None = None,
+    detachment_id: str = "none",
+    has_attached_character: bool = False,
+    waaagh_active: bool = False,
+    terrain_list: list[Terrain] | None = None,
+    kata_stance: str | None = None,
+    doctrina_imperative: str | None = None,
+    distance: float | None = None,
+    firing_models: int | None = None,
+) -> dict[str, Any]:
+    """Resolve one weapon profile. `distance` is the range measured when the unit chose its
+    target, and `firing_models` is how many of its models carry the weapon (all by default)."""
+    def characteristic(value: str | int | None, default: int) -> int:
+        if isinstance(value, bool):
+            return default
+        if isinstance(value, int):
+            return value
+        if isinstance(value, str):
+            digits = value.strip().rstrip("+")
+            if digits.isdigit():
+                return int(digits)
+        return default
+
+    raw_mortal_wounds = weapon.get("mortal_wounds")
+    keywords = weapon.get("keywords", [])
+    has_mortal_wound_spec = (
+        raw_mortal_wounds is not None
+        and raw_mortal_wounds is not False
+        and raw_mortal_wounds != 0
+        and raw_mortal_wounds != ""
+    )
+    has_mortal_wounds_keyword = isinstance(keywords, list) and any(
+        isinstance(keyword, str) and "mortal wound" in keyword.casefold()
+        for keyword in keywords
+    )
+    if has_mortal_wound_spec or has_mortal_wounds_keyword:
+        mortal_wound_spec = raw_mortal_wounds
+        if isinstance(mortal_wound_spec, bool):
+            mortal_wound_spec = weapon.get("damage", weapon.get("D", "1"))
+        elif mortal_wound_spec is None:
+            mortal_wound_spec = weapon.get("damage", weapon.get("D", "1"))
+        mortal_wound_dice: list[int] = []
+        mortal_wounds = roll_damage(str(mortal_wound_spec), mortal_wound_dice)
+        mortal_result = calculate_mortal_wounds(target, mortal_wounds)
+        return {
+            "attack_rolls": [],
+            "hit_rolls": [],
+            "hit_results": [],
+            "hits": 0,
+            "additional_hits": 0,
+            "hit_target": 0,
+            "modifiers": ["Mortal wounds bypass Hit, Wound, and Save rolls"],
+            "wound_rolls": [],
+            "wound_results": [],
+            "wounds": 0,
+            "lethal_wounds": 0,
+            "devastating_wounds": 0,
+            "wound_target": 0,
+            "save_rolls": [],
+            "save_results": [],
+            "save_target": 0,
+            "failed_saves": 0,
+            "damage_per_wound": 1,
+            "damage_characteristic": str(mortal_wound_spec),
+            "damage_rolls": mortal_wound_dice,
+            "damage_values": [1] * mortal_wounds,
+            "applied_damage_values": [1] * mortal_result["damage"],
+            "damage": mortal_result["damage"],
+            "mortal_wounds": mortal_result["mortal_wounds"],
+            "mortal_damage": mortal_result["damage"],
+            "mortal_wound_dice": mortal_wound_dice,
+            "fnp_rolls": mortal_result["fnp_rolls"],
+            "fnp_results": mortal_result["fnp_results"],
+            "fnp_target": mortal_result["fnp_target"],
+            "target_current_wounds": mortal_result["current_wounds"],
+            "log": (
+                f"{attacker.name} inflicted {mortal_result['mortal_wounds']} mortal wound(s) "
+                f"on {target.name}; {mortal_result['damage']} wound(s) got through."
+            ),
+        }
+
+    synaptic_keyword = next(
+        (
+            keyword
+            for aura, keyword in (
+                (f"{SYNAPTIC_AURA_PREFIX}Lethal Hits", "Lethal Hits"),
+                (f"{SYNAPTIC_AURA_PREFIX}Sustained Hits", "Sustained Hits 1"),
+            )
+            if aura in attacker.active_auras
+        ),
+        None,
+    )
+    if synaptic_keyword is not None:
+        existing_keywords = keywords if isinstance(keywords, list) else [keywords]
+        weapon = {**weapon, "keywords": [*existing_keywords, synaptic_keyword]}
+
+    (
+        lethal_hits,
+        sustained_hits,
+        rapid_fire,
+        twin_linked,
+        devastating_wounds,
+    ) = weapon_keyword_rules(weapon)
+    if isinstance(weapon.get("keywords"), list):
+        detected_keywords = ", ".join(
+            keyword if isinstance(keyword, str) else str(keyword)
+            for keyword in weapon["keywords"]
+        )
+    else:
+        detected_keywords = str(weapon.get("keywords", ""))
+    print(f"[Weapon Keywords] {weapon.get('name', 'Weapon')}: {detected_keywords or 'none'}")
+
+    attacks_value = weapon.get("attacks", weapon.get("A"))
+    attack_rolls: list[int] = []
+    if isinstance(attacks_value, str):
+        attack_match = re.fullmatch(r"(?:(\d*)D([36]))(?:\+(\d+))?", attacks_value.strip().upper())
+        if attack_match:
+            dice_count = int(attack_match.group(1) or "1")
+            dice_sides = int(attack_match.group(2))
+            bonus = int(attack_match.group(3) or "0")
+            if dice_count > 100:
+                raise ValueError("Weapon attacks cannot roll more than 100 dice.")
+            attack_rolls = [random.randint(1, dice_sides) for _ in range(dice_count)]
+            weapon_attacks = sum(attack_rolls) + bonus
+        else:
+            weapon_attacks = characteristic(attacks_value, 1)
+    else:
+        weapon_attacks = characteristic(attacks_value, 1)
+    if weapon_attacks < 1:
+        raise ValueError("Weapon attacks must be between 1 and 100.")
+    if get_model_count(attacker) < 1:
+        raise ValueError("Attacking model count must be at least 1.")
+    is_ork_attacker = is_ork_unit(attacker)
+    waaagh_buff_active = waaagh_active and is_ork_attacker
+    enhancement = enhancement_buffs(attacker.enhancement)
+    attack_bonus = max(attacker.attacks_bonus, enhancement["attacks_bonus"])
+    if waaagh_buff_active:
+        weapon_attacks += 1
+    weapon_attacks += attack_bonus
+    if kata_stance == "Dacatarai":
+        weapon_attacks += 1
+    blast_value = weapon_keyword_value(weapon, "blast")
+    if blast_value is not None:
+        weapon_attacks += (get_model_count(target) // 5) * blast_value
+    is_melee = str(weapon.get("range", "")).casefold() == "melee"
+    # Rapid Fire's half range is measured from the closest models, like weapon range.
+    if distance is None:
+        distance = get_closest_model_distance(attacker, target)
+    rapid_fire_range = re.search(r"\d+(?:\.\d+)?", str(weapon.get("range", "")))
+    rapid_fire_active = False
+    if rapid_fire and not is_melee and rapid_fire_range:
+        weapon_range = float(rapid_fire_range.group())
+        rapid_fire_active = distance <= weapon_range / 2
+        if rapid_fire_active:
+            weapon_attacks += rapid_fire
+    living_attackers = get_model_count(attacker)
+    shooting_models = (
+        living_attackers
+        if firing_models is None
+        else max(1, min(firing_models, living_attackers))
+    )
+    total_attacks = int(weapon_attacks) * shooting_models
+    if total_attacks > 500:
+        raise ValueError("Total weapon attacks must not exceed 500 dice.")
+
+    hit_skill = characteristic(
+        weapon.get("WS" if is_melee else "BS"),
+        characteristic(weapon.get("BS"), 3),
+    )
+    modifiers: list[str] = []
+    if synaptic_keyword is not None:
+        modifiers.append(f"Synaptic Imperative: {synaptic_keyword}")
+    if lethal_hits:
+        modifiers.append("Lethal Hits: Critical Hits automatically wound")
+    if sustained_hits:
+        modifiers.append(
+            f"Sustained Hits {sustained_hits}: Critical Hits score "
+            f"{sustained_hits} additional hit(s)"
+        )
+    if rapid_fire_active:
+        modifiers.append(
+            f"Rapid Fire {rapid_fire}: +{rapid_fire} attack(s) at half range"
+        )
+    if twin_linked:
+        modifiers.append("Twin-linked: Re-roll failed Wound rolls")
+    if devastating_wounds:
+        modifiers.append("Devastating Wounds: Critical Wounds inflict mortal wounds")
+    if waaagh_buff_active:
+        modifiers.append("WAAAGH!: +1 Strength and +1 Attack")
+    modifiers.extend(
+        modifier
+        for modifier in attacker.enhancement_modifiers or enhancement["modifiers"]
+        if "Attack" in modifier
+    )
+    hit_bonus = 0
+    if (
+        not overwatch
+        and attached_leader is not None
+        and any(
+            keyword.casefold() in {"ork", "orks"}
+            for keyword in attached_leader.keywords
+        )
+        and "warboss" in attached_leader.name.casefold()
+    ):
+        hit_bonus += 1
+        modifiers.append("+1 to Hit (Warboss attached)")
+    wound_bonus = 0
+    if (
+        not overwatch
+        and attached_leader is not None
+        and "overlord" in attached_leader.name.casefold()
+    ):
+        wound_bonus += 1
+        modifiers.append("+1 to Wound (Overlord attached)")
+    detachment_buffs = apply_detachment_buffs(
+        attacker,
+        detachment_id,
+        "fight" if is_melee else "shoot",
+        has_attached_character,
+    )
+    if not overwatch:
+        hit_bonus += detachment_buffs["hit_bonus"]
+        modifiers.extend(detachment_buffs["modifiers"])
+    if not overwatch and doctrina_imperative == "Protector" and not is_melee:
+        hit_bonus += 1
+        modifiers.append("Protector Imperative: +1 to ranged Hit rolls")
+    elif not overwatch and doctrina_imperative == "Conqueror" and is_melee:
+        hit_bonus += 1
+        modifiers.append("Conqueror Imperative: +1 to melee Hit rolls")
+    judgement_tokens = (
+        min(MAX_JUDGEMENT_TOKENS, target.judgement_tokens)
+        if is_votann_unit(attacker)
+        else 0
+    )
+    if judgement_tokens in (1, 3) and not overwatch:
+        hit_bonus += 1
+        modifiers.append(f"Judgement Tokens ({judgement_tokens}): +1 to Hit")
+    if judgement_tokens in (2, 3):
+        wound_bonus += 1
+        modifiers.append(f"Judgement Tokens ({judgement_tokens}): +1 to Wound")
+    if not overwatch and not is_melee and "take-aim" in attacker.turn_buffs:
+        hit_bonus += 1
+        modifiers.append("Take Aim!: +1 to ranged Hit rolls")
+    if not overwatch and is_melee and EMPOWER_MELEE_HIT_BUFF in attacker.turn_buffs:
+        hit_bonus += 1
+        modifiers.append("Empowered: +1 to melee Hit rolls")
+    ignores_cover = weapon_keyword_value(weapon, "ignores cover") is not None
+    in_cover = (
+        not is_melee
+        and not overwatch
+        and not ignores_cover
+        and target_has_cover(target, terrain_list or [])
+    )
+    if in_cover:
+        modifiers.append("Benefit of Cover: -1 Ballistic Skill")
+    hit_skill = max(2, hit_skill + int(in_cover) - min(1, hit_bonus))
+    strength = characteristic(weapon.get("S"), 4) + int(waaagh_buff_active)
+    toughness = max(1, target.toughness)
+    if strength >= toughness * 2:
+        wound_target = 2
+    elif strength > toughness:
+        wound_target = 3
+    elif strength == toughness:
+        wound_target = 4
+    elif strength * 2 <= toughness:
+        wound_target = 6
+    else:
+        wound_target = 5
+    wound_target = max(2, wound_target - min(1, wound_bonus))
+
+    torrent = not overwatch and weapon_keyword_value(weapon, "torrent") is not None
+    hit_rolls = [] if torrent else [random.randint(1, 6) for _ in range(total_attacks)]
+    hit_results = (
+        [True] * total_attacks
+        if torrent
+        else [roll == 6 if overwatch else roll >= hit_skill for roll in hit_rolls]
+    )
+    critical_hits = sum(
+        roll == 6 and succeeded
+        for roll, succeeded in zip(hit_rolls, hit_results)
+    )
+    additional_hits = critical_hits * sustained_hits
+    lethal_wounds = critical_hits if lethal_hits else 0
+    wound_rolls = [
+        random.randint(1, 6)
+        for _ in range(sum(hit_results) + additional_hits - lethal_wounds)
+    ]
+    if twin_linked:
+        wound_rolls = [
+            random.randint(1, 6) if roll < wound_target else roll
+            for roll in wound_rolls
+        ]
+    wound_results = [roll >= wound_target for roll in wound_rolls]
+    devastating_wound_count = (
+        sum(roll == 6 and succeeded for roll, succeeded in zip(wound_rolls, wound_results))
+        if devastating_wounds
+        else 0
+    )
+    wounds = lethal_wounds + sum(wound_results)
+    armor_save = max(2, min(7, characteristic(target.save, 3)))
+    ap_match = re.search(r"-?\d+", str(weapon.get("AP", 0)))
+    weapon_ap = int(ap_match.group()) if ap_match else 0
+    if kata_stance == "Rendax" and is_melee:
+        weapon_ap += 1
+        modifiers.append("Rendax Stance: improved melee AP")
+    if ap_match:
+        armor_save = max(2, min(7, armor_save - weapon_ap))
+    effective_invulnerable_save = target.invulnerable_save
+    if waaagh_active and is_ork_unit(target) and effective_invulnerable_save is None:
+        effective_invulnerable_save = 5
+    if f"{SYNAPTIC_AURA_PREFIX}Invulnerable Save" in target.active_auras:
+        effective_invulnerable_save = min(
+            effective_invulnerable_save or SYNAPTIC_INVULNERABLE_SAVE,
+            SYNAPTIC_INVULNERABLE_SAVE,
+        )
+    invulnerable_save = (
+        max(2, min(7, effective_invulnerable_save))
+        if effective_invulnerable_save is not None
+        else None
+    )
+    save_target = min(armor_save, invulnerable_save or armor_save)
+    if invulnerable_save is not None and invulnerable_save < armor_save:
+        modifiers.append(
+            f"{invulnerable_save}+ Invulnerable Save (Sempiternal Weave)"
+            if normalized_enhancement_name(target.enhancement) == "sempiternalweave"
+            and invulnerable_save == 4
+            else f"{invulnerable_save}+ Invulnerable Save (better than {armor_save}+ Armor Save)"
+        )
+    if (
+        normalized_enhancement_name(target.enhancement) == "artificerarmour"
+        and target.save == 2
+    ):
+        modifiers.append("2+ Armor Save (Artificer Armour)")
+    save_eligible_wounds = (
+        lethal_wounds + sum(wound_results) - devastating_wound_count
+    )
+    save_rolls = [random.randint(1, 6) for _ in range(save_eligible_wounds)]
+    save_results = [roll >= save_target for roll in save_rolls]
+    failed_saves = sum(not saved for saved in save_results)
+    damage_expression = str(weapon.get("damage", weapon.get("D", 1))).strip()
+    melta_value = weapon_keyword_value(weapon, "melta")
+    if melta_value is not None and rapid_fire_range and distance <= float(rapid_fire_range.group()) / 2:
+        if re.fullmatch(r"\d+", damage_expression):
+            damage_expression = str(int(damage_expression) + melta_value)
+        else:
+            damage_expression = re.sub(
+                r"^([dD][36])(?:\+([0-9]+))?$",
+                lambda match: f"{match.group(1)}+{int(match.group(2) or 0) + melta_value}",
+                damage_expression,
+            )
+    damage_per_wound = max(1, characteristic(damage_expression, 1))
+    damage_rolls: list[int | None] = []
+    damage_values: list[int] = []
+    mortal_wound_dice: list[int] = []
+    mortal_damage_values: list[int] = []
+    for _ in range(devastating_wound_count):
+        individual_rolls: list[int] = []
+        mortal_damage_values.append(roll_damage(damage_expression, individual_rolls))
+        mortal_wound_dice.extend(individual_rolls)
+    for saved in save_results:
+        if saved:
+            damage_rolls.append(None)
+            damage_values.append(0)
+            continue
+        individual_rolls: list[int] = []
+        damage_value = roll_damage(damage_expression, individual_rolls)
+        damage_rolls.append(sum(individual_rolls) if individual_rolls else None)
+        damage_values.append(damage_value)
+    mortal_wounds = sum(mortal_damage_values)
+    mortal_result = calculate_mortal_wounds(target, mortal_wounds)
+    (
+        normal_damage,
+        applied_damage_values,
+        normal_fnp_rolls,
+        normal_fnp_results,
+    ) = apply_damage_by_model_with_fnp(target, damage_values)
+    damage = mortal_result["damage"] + normal_damage
+    target_current_wounds = target.current_wounds - normal_damage
+    set_model_count(target, math.ceil(
+        target_current_wounds / max(1, target.wounds_per_model)
+    ))
+    wound_label = "wound" if failed_saves == 1 else "wounds"
+    combat_log = (
+        f"{attacker.name} caused {failed_saves} unsaved {wound_label} "
+        f"({damage} damage) to {target.name}."
+        if mortal_wounds == 0
+        else f"{attacker.name} caused {failed_saves} unsaved {wound_label} "
+        f"and {mortal_wounds} mortal wound(s) ({damage} total damage) to {target.name}."
+    )
+
+    return {
+        "attack_rolls": attack_rolls,
+        "hit_rolls": hit_rolls,
+        "hit_results": hit_results,
+        "hits": sum(hit_results) + additional_hits,
+        "additional_hits": additional_hits,
+        "hit_target": hit_skill,
+        "modifiers": modifiers,
+        "wound_rolls": wound_rolls,
+        "wound_results": wound_results,
+        "wounds": wounds,
+        "lethal_wounds": lethal_wounds,
+        "devastating_wounds": devastating_wound_count,
+        "wound_target": wound_target,
+        "save_rolls": save_rolls,
+        "save_results": save_results,
+        "save_target": save_target,
+        "failed_saves": failed_saves,
+        "damage_per_wound": damage_per_wound,
+        "damage_characteristic": damage_expression,
+        "damage_rolls": damage_rolls,
+        "damage_values": damage_values,
+        "applied_damage_values": applied_damage_values,
+        "damage": damage,
+        "target_current_wounds": target_current_wounds,
+        "mortal_wounds": mortal_wounds,
+        "mortal_damage": mortal_result["damage"],
+        "mortal_wound_dice": mortal_wound_dice,
+        "fnp_rolls": mortal_result["fnp_rolls"] + normal_fnp_rolls,
+        "fnp_results": mortal_result["fnp_results"] + normal_fnp_results,
+        "fnp_target": mortal_result["fnp_target"],
+        "weapon_keywords": weapon.get("keywords", []),
+        "log": combat_log,
+    }
+
+
+def resolve_melee(
+    attacker: BoardUnit,
+    target: BoardUnit,
+    weapon: dict[str, Any],
+    attached_leader: BoardUnit | None = None,
+    detachment_id: str = "none",
+    has_attached_character: bool = False,
+    waaagh_active: bool = False,
+    kata_stance: str | None = None,
+    doctrina_imperative: str | None = None,
+) -> dict[str, int | str | list[int] | list[bool] | list[str]]:
+    melee_weapon = {**weapon, "range": "Melee"}
+    return calculate_shooting(
+        attacker,
+        target,
+        melee_weapon,
+        attached_leader=attached_leader,
+        detachment_id=detachment_id,
+        has_attached_character=has_attached_character,
+        waaagh_active=waaagh_active,
+        kata_stance=kata_stance,
+        doctrina_imperative=doctrina_imperative,
+    )
+
+
+def is_ranged_weapon(weapon: dict[str, Any]) -> bool:
+    return str(weapon.get("range", "")).strip().casefold() != "melee"
+
+
+def is_big_shooter(unit: BoardUnit) -> bool:
+    """MONSTERS and VEHICLES fire every weapon even while in Engagement Range."""
+    return any(str(keyword).casefold() in {"monster", "vehicle"} for keyword in unit.keywords)
+
+
+def is_pistol(weapon: dict[str, Any]) -> bool:
+    return weapon_keyword_value(weapon, "pistol") is not None
+
+
+def select_shooting_weapons(
+    attacker: BoardUnit,
+    weapons: list[dict[str, Any]],
+    in_engagement_range: bool = False,
+) -> list[dict[str, Any]]:
+    """The ranged weapons a unit fires when it is selected to shoot.
+
+    Every ranged weapon fires, Pistols included, with these exceptions:
+    - A weapon with several profiles (standard / supercharge) fires its first profile only.
+    - A unit in Engagement Range fires only its Pistols, unless it is a MONSTER or
+      VEHICLE, which fires everything.
+    Identical copies of a weapon are merged so their models roll together.
+    """
+    ranged = [
+        weapon for weapon in weapons
+        if is_ranged_weapon(weapon) and int(weapon.get("profile_index", 0) or 0) == 0
+    ]
+    if in_engagement_range and not is_big_shooter(attacker):
+        ranged = [weapon for weapon in ranged if is_pistol(weapon)]
+
+    merged: dict[str, dict[str, Any]] = {}
+    for weapon in ranged:
+        profile = {key: value for key, value in weapon.items() if key != "models_equipped"}
+        key = repr(sorted(profile.items(), key=lambda item: item[0]))
+        equipped = weapon.get("models_equipped")
+        if key not in merged:
+            merged[key] = {**profile, "models_equipped": equipped}
+            continue
+        existing = merged[key].get("models_equipped")
+        # A copy carried by the whole unit outranks copies carried by single models.
+        merged[key]["models_equipped"] = (
+            None if existing is None or equipped is None else int(existing) + int(equipped)
+        )
+    return [
+        {key: value for key, value in weapon.items() if not (key == "models_equipped" and value is None)}
+        for weapon in merged.values()
+    ]
+
+
+CONCATENATED_COMBAT_FIELDS = (
+    "attack_rolls", "hit_rolls", "hit_results", "wound_rolls", "wound_results",
+    "save_rolls", "save_results", "damage_rolls", "damage_values", "applied_damage_values",
+    "mortal_wound_dice", "fnp_rolls", "fnp_results",
+)
+SUMMED_COMBAT_FIELDS = (
+    "hits", "additional_hits", "wounds", "lethal_wounds", "devastating_wounds",
+    "failed_saves", "damage", "mortal_wounds", "mortal_damage",
+)
+
+
+def combine_weapon_results(results: list[dict[str, Any]]) -> dict[str, Any]:
+    """Merge per-weapon results into one attack.
+
+    Dice lists are joined in weapon order and totals are added up. The per-weapon
+    results are kept under `weapon_results`, because each weapon has its own Hit,
+    Wound and Save targets. Single-value fields such as `hit_target` come from the
+    first weapon.
+    """
+    if not results:
+        raise ValueError("An attack needs at least one weapon.")
+
+    def unique(values: list[Any]) -> list[Any]:
+        seen: list[Any] = []
+        for value in values:
+            if value not in seen:
+                seen.append(value)
+        return seen
+
+    weapon_results = [
+        {key: value for key, value in result.items() if key != "weapon_results"}
+        for result in results
+    ]
+    combined: dict[str, Any] = dict(weapon_results[0])
+    for field_name in CONCATENATED_COMBAT_FIELDS:
+        combined[field_name] = [value for result in weapon_results for value in result.get(field_name, [])]
+    for field_name in SUMMED_COMBAT_FIELDS:
+        combined[field_name] = sum(int(result.get(field_name, 0) or 0) for result in weapon_results)
+    combined["modifiers"] = unique([
+        modifier for result in weapon_results for modifier in result.get("modifiers", [])
+    ])
+    combined["weapon_keywords"] = unique([
+        keyword for result in weapon_results for keyword in result.get("weapon_keywords", [])
+    ])
+    combined["damage_characteristic"] = ", ".join(unique([
+        str(result.get("damage_characteristic", "")) for result in weapon_results
+    ]))
+    combined["fnp_target"] = next(
+        (result.get("fnp_target") for result in weapon_results if result.get("fnp_target") is not None),
+        None,
+    )
+    combined["target_current_wounds"] = weapon_results[-1].get("target_current_wounds")
+    combined["log"] = " ".join(
+        f"{result.get('weapon_name', 'Weapon')}: {result.get('log', '')}".strip()
+        for result in weapon_results
+    ) if len(weapon_results) > 1 else weapon_results[0].get("log", "")
+    combined.pop("weapon_name", None)
+    combined["weapon_names"] = [result.get("weapon_name", "Weapon") for result in weapon_results]
+    combined["weapon_results"] = weapon_results
+    return combined
+
+
+def calculate_shooting_volley(
+    attacker: BoardUnit,
+    target: BoardUnit,
+    weapons: list[dict[str, Any]],
+    distance: float | None = None,
+    **options: Any,
+) -> dict[str, Any]:
+    """Fire every given weapon at the target and return one combined result.
+
+    Weapons resolve in order. Each one sees the target as the earlier weapons left
+    it, but range is measured once, when the target was chosen. The target passed
+    in is not changed.
+    """
+    if not weapons:
+        raise ValueError("The unit has no ranged weapons to fire.")
+    if distance is None:
+        distance = get_closest_model_distance(attacker, target)
+    remaining_target = copy.deepcopy(target)
+    results: list[dict[str, Any]] = []
+    for weapon in weapons:
+        wounds_before = remaining_target.current_wounds
+        equipped = weapon.get("models_equipped")
+        result = calculate_shooting(
+            attacker,
+            remaining_target,
+            {key: value for key, value in weapon.items() if key != "models_equipped"},
+            distance=distance,
+            firing_models=int(equipped) if isinstance(equipped, int) else None,
+            **options,
+        )
+        remaining_target.current_wounds = max(0, wounds_before - int(result.get("damage", 0) or 0))
+        set_model_count(
+            remaining_target,
+            math.ceil(remaining_target.current_wounds / max(1, remaining_target.wounds_per_model)),
+        )
+        result["target_current_wounds"] = remaining_target.current_wounds
+        result["weapon_name"] = str(weapon.get("name", "Weapon"))
+        result["models_firing"] = (
+            get_model_count(attacker)
+            if not isinstance(equipped, int)
+            else max(1, min(equipped, get_model_count(attacker)))
+        )
+        results.append(result)
+    return combine_weapon_results(results)
+
+
+def create_game_from_rosters(
+    roster_1: dict[str, object],
+    roster_2: dict[str, object],
+    deployment_map: str = "Dawn of War",
+) -> GameState:
+    ds = Dataset.embedded()
+    player_one_zone, player_two_zone = get_deployment_zones(deployment_map)
+    objectives = get_objectives_for_map(deployment_map)
+    if deployment_map == "Dawn of War":
+        terrain = [
+            Terrain("western-ruin", 25.0, 22.0, 16.0, 14.0, True, "ruin", height=3,
+                    floors=ruin_floors(16.0, 14.0)),
+            Terrain("eastern-ruin", 49.0, 30.0, 16.0, 14.0, True, "ruin", height=3,
+                    floors=ruin_floors(16.0, 14.0)),
+            Terrain("northwest-building", 7.0, 25.0, 10.0, 8.0, True, "building", height=3, breachable=False),
+            Terrain("northeast-building", 73.0, 25.0, 10.0, 8.0, True, "building", height=3, breachable=False),
+            Terrain("southwest-building", 7.0, 39.0, 10.0, 8.0, True, "building", height=3, breachable=False),
+            Terrain("southeast-building", 73.0, 39.0, 10.0, 8.0, True, "building", height=3, breachable=False),
+            Terrain("western-forest", 10.0, 14.0, 12.0, 9.0, False, "forest"),
+            Terrain("eastern-forest", 68.0, 43.0, 12.0, 9.0, False, "forest"),
+            Terrain("north-barricade", 43.0, 16.0, 6.0, 2.0, True, "barricade"),
+            Terrain("south-barricade", 43.0, 48.0, 6.0, 2.0, True, "barricade"),
+        ]
+    elif deployment_map == "Hammer and Anvil":
+        terrain = [
+            Terrain("central-ruin", 35.0, 25.0, 20.0, 16.0, True, "ruin", height=3,
+                    floors=ruin_floors(20.0, 16.0)),
+            Terrain("top-forest", 39.0, 2.0, 12.0, 8.0, False, "forest"),
+            Terrain("bottom-forest", 39.0, 56.0, 12.0, 8.0, False, "forest"),
+        ]
+    elif deployment_map == "Search and Destroy":
+        terrain = [
+            Terrain("top-right-crater", 76.0, 4.0, 9.0, 9.0, False, "crater"),
+            Terrain("bottom-left-crater", 5.0, 53.0, 9.0, 9.0, False, "crater"),
+            Terrain("north-barricade", 35.0, 23.0, 8.0, 2.0, False, "barricade"),
+            Terrain("south-barricade", 47.0, 41.0, 8.0, 2.0, False, "barricade"),
+        ]
+    else:
+        raise ValueError(f"Unknown deployment map '{deployment_map}'.")
+
+    game_state = GameState(
+        deployment_map=deployment_map,
+        attacker_id=1,
+        defender_id=2,
+        player_1_detachment_id=str(roster_1.get("detachment_id", "none")),
+        player_2_detachment_id=str(roster_2.get("detachment_id", "none")),
+        player_1_zone=player_one_zone,
+        player_2_zone=player_two_zone,
+        objectives=objectives,
+        terrain=terrain,
+        active_army_rules=army_rules_for_rosters([
+            (str(roster_1.get("faction_id", "")), 1),
+            (str(roster_2.get("faction_id", "")), 2),
+        ]),
+        fate_dice_pool=(
+            [random.randint(1, 6) for _ in range(6)]
+            if normalize_army_rule_faction(str(roster_1.get("faction_id", ""))) == "aeldari"
+            or normalize_army_rule_faction(str(roster_2.get("faction_id", ""))) == "aeldari"
+            else []
+        ),
+        fate_dice_player=(
+            1 if normalize_army_rule_faction(str(roster_1.get("faction_id", ""))) == "aeldari"
+            else 2 if normalize_army_rule_faction(str(roster_2.get("faction_id", ""))) == "aeldari"
+            else None
+        ),
+        blood_tithe_points=0,
+        blood_tithe_player=(
+            1 if normalize_army_rule_faction(str(roster_1.get("faction_id", ""))) == "world-eaters"
+            else 2 if normalize_army_rule_faction(str(roster_2.get("faction_id", ""))) == "world-eaters"
+            else None
+        ),
+        miracle_dice_player=(
+            1 if normalize_army_rule_faction(str(roster_1.get("faction_id", ""))) == "adepta-sororitas"
+            else 2 if normalize_army_rule_faction(str(roster_2.get("faction_id", ""))) == "adepta-sororitas"
+            else None
+        ),
+        pain_player=(
+            1 if normalize_army_rule_faction(str(roster_1.get("faction_id", ""))) == "drukhari"
+            else 2 if normalize_army_rule_faction(str(roster_2.get("faction_id", ""))) == "drukhari"
+            else None
+        ),
+    )
+
+    def build_units(roster_dict: dict[str, object], team_id: int) -> list[BoardUnit]:
+        entries = roster_dict.get("entries", [])
+        if not isinstance(entries, list):
+            raise ValueError("Roster 'entries' must be a list.")
+
+        def datasheet_base_size(unit: object, datasheet_id: str) -> float:
+            raw = getattr(unit, "raw", {})
+            raw = raw if isinstance(raw, dict) else {}
+            direct_size = raw.get("base_size", getattr(unit, "base_size", None))
+            if isinstance(direct_size, (int, float)) and not isinstance(direct_size, bool):
+                if math.isfinite(float(direct_size)) and direct_size > 0:
+                    return float(direct_size)
+
+            size_mm = raw.get("base_size_mm")
+            if isinstance(size_mm, dict):
+                diameter = size_mm.get("diameter")
+                if isinstance(diameter, (int, float)) and not isinstance(diameter, bool):
+                    if math.isfinite(float(diameter)) and diameter > 0:
+                        return float(diameter) / 25.4
+            elif isinstance(size_mm, (int, float)) and not isinstance(size_mm, bool):
+                if math.isfinite(float(size_mm)) and size_mm > 0:
+                    return float(size_mm) / 25.4
+
+            name_and_keywords = " ".join(
+                [
+                    str(getattr(unit, "name", "")),
+                    datasheet_id,
+                    *(str(keyword) for keyword in getattr(unit, "keywords", [])),
+                    *(str(keyword) for keyword in getattr(unit, "faction_keywords", [])),
+                ]
+            ).casefold()
+            if "titanic" in name_and_keywords or "stompa" in name_and_keywords:
+                return 6.0
+            if any(
+                tank_name in name_and_keywords
+                for tank_name in ("land raider", "baneblade", "monolith", "gorkanaut", "morkanaut")
+            ):
+                return 5.0
+            if "dreadnought" in name_and_keywords or "walker" in name_and_keywords:
+                return 2.4
+            if any(
+                vehicle_name in name_and_keywords
+                for vehicle_name in ("rhino", "predator", "vehicle")
+            ):
+                return 3.0
+            if any(
+                infantry_name in name_and_keywords
+                for infantry_name in ("terminator", "gravis", "centurion", "heavy infantry")
+            ):
+                return 1.6
+            if any(
+                keyword in name_and_keywords
+                for keyword in ("infantry", "swarm", "swarms")
+            ):
+                return 1.0
+            return 1.0
+
+        def weapon_name_key(name: str) -> str:
+            return "".join(character for character in name.casefold() if character.isalnum())
+
+        def weapon_profile(
+            weapon: object,
+            fallback_name: str | None = None,
+            profile_index: int = 0,
+        ) -> dict[str, Any]:
+            weapon_name = getattr(weapon, "name", fallback_name)
+            if not isinstance(weapon_name, str):
+                raise ValueError("Weapon data must include a name.")
+
+            weapon_data: dict[str, Any] = {
+                "name": weapon_name,
+                "range": 24,
+                "attacks": 1,
+                "S": 4,
+                "AP": 0,
+                "D": 1,
+            }
+            weapon_data["stats"] = {
+                "Range": weapon_data["range"],
+                "A": weapon_data["attacks"],
+                "BS": "-",
+                "WS": "-",
+                "S": weapon_data["S"],
+                "AP": weapon_data["AP"],
+                "D": weapon_data["D"],
+            }
+            profiles = getattr(weapon, "profiles", [])
+            if profiles:
+                profile = profiles[profile_index]
+                profile_name = profile.get("name")
+                if len(profiles) > 1:
+                    # Only one profile of a multi-profile weapon fires at a time.
+                    weapon_data["profile_index"] = profile_index
+                if len(profiles) > 1 and isinstance(profile_name, str) and profile_name:
+                    weapon_data["name"] = f"{weapon_name} - {profile_name}"
+                weapon_range = profile.get("range")
+                if (
+                    isinstance(weapon_range, (str, int))
+                    and not isinstance(weapon_range, bool)
+                    and str(weapon_range).strip() not in {"", "-"}
+                ):
+                    weapon_data["range"] = weapon_range
+                stats = profile.get("stats")
+                if isinstance(stats, dict):
+                    for stat_key, weapon_key in (
+                        ("A", "attacks"),
+                        ("BS", "BS"),
+                        ("WS", "WS"),
+                        ("S", "S"),
+                        ("AP", "AP"),
+                        ("D", "D"),
+                    ):
+                        stat_value = stats.get(stat_key)
+                        if (
+                            isinstance(stat_value, (str, int))
+                            and not isinstance(stat_value, bool)
+                            and str(stat_value).strip() not in {"", "-"}
+                        ):
+                            weapon_data[weapon_key] = stat_value
+                mortal_wound_value = profile.get("mortal_wounds")
+                if (
+                    isinstance(mortal_wound_value, (str, int, bool))
+                    and not (isinstance(mortal_wound_value, str) and not mortal_wound_value.strip())
+                ):
+                    weapon_data["mortal_wounds"] = mortal_wound_value
+                weapon_data["stats"] = {
+                    "Range": weapon_data["range"],
+                    "A": weapon_data["attacks"],
+                    "BS": weapon_data.get("BS", "-"),
+                    "WS": weapon_data.get("WS", "-"),
+                    "S": weapon_data["S"],
+                    "AP": weapon_data["AP"],
+                    "D": weapon_data["D"],
+                }
+                raw_keywords = profile.get("keywords", profile.get("Keywords", []))
+                if isinstance(raw_keywords, list):
+                    keywords: list[str] = []
+                    for keyword in raw_keywords:
+                        if isinstance(keyword, str):
+                            keywords.append(keyword)
+                        elif isinstance(keyword, dict):
+                            keyword_name = keyword.get("name", keyword.get("keyword_id"))
+                            if not isinstance(keyword_name, str):
+                                continue
+                            keyword_name = keyword_name.replace("-", " ").title()
+                            parameters = keyword.get("parameters", {})
+                            value = parameters.get("value") if isinstance(parameters, dict) else None
+                            if isinstance(value, (str, int)) and not isinstance(value, bool):
+                                keyword_name = f"{keyword_name} {value}"
+                            keywords.append(keyword_name)
+                    weapon_data["keywords"] = keywords
+            return weapon_data
+
+        def weapon_profiles(weapon: object, fallback_name: str | None = None) -> list[dict[str, Any]]:
+            profiles = getattr(weapon, "profiles", [])
+            if not profiles:
+                return [weapon_profile(weapon, fallback_name)]
+            return [
+                weapon_profile(weapon, fallback_name, profile_index)
+                for profile_index in range(len(profiles))
+            ]
+
+        units: list[BoardUnit] = []
+        for index, entry in enumerate(entries):
+            if not isinstance(entry, dict):
+                raise ValueError(f"Roster entry at index {index} must be an object.")
+
+            datasheet_id = entry.get("datasheet_id")
+            instance_id = entry.get("instance_id")
+            size = entry.get("size")
+            if not isinstance(datasheet_id, str) or not isinstance(instance_id, str):
+                raise ValueError(
+                    f"Roster entry at index {index} must include string "
+                    "'datasheet_id' and 'instance_id' fields."
+                )
+            if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
+                raise ValueError(
+                    f"Roster entry '{instance_id}' must have a positive integer size."
+                )
+
+            unit = ds.units.find(datasheet_id)
+            if unit is None:
+                raise ValueError(f"Unknown datasheet ID '{datasheet_id}'.")
+            raw_capacity = getattr(
+                unit,
+                "transport_capacity",
+                getattr(unit, "capacity", 0),
+            )
+            if not isinstance(raw_capacity, int) or isinstance(raw_capacity, bool):
+                raw_capacity = 0
+            known_capacity = max(
+                (
+                    value
+                    for transport_name, value in TRANSPORT_CAPACITIES_BY_NAME.items()
+                    if (
+                        transport_name in unit.name.casefold()
+                        or transport_name in datasheet_id.casefold()
+                    )
+                ),
+                default=0,
+            )
+            capacity = max(
+                raw_capacity,
+                known_capacity,
+            )
+            print(
+                f'Building {unit.name} - Points: {entry.get("points")}, '
+                f'Weapons: {len(unit.weapons)}'
+            )
+
+            unit_profile = unit.profile_at(0)
+            movement_str = str(unit_profile.get("M", '6"'))
+            try:
+                movement = float(movement_str.replace('"', "").strip())
+            except (TypeError, ValueError):
+                movement = 0.0
+            wounds_value = unit_profile.get("W")
+            try:
+                wounds_per_model = int(wounds_value)
+            except (TypeError, ValueError) as error:
+                raise ValueError(
+                    f"Datasheet '{datasheet_id}' has an invalid Wounds characteristic."
+                ) from error
+            if wounds_per_model <= 0:
+                raise ValueError(
+                    f"Datasheet '{datasheet_id}' must have a positive Wounds characteristic."
+                )
+            try:
+                toughness = int(unit_profile.get("T", 4))
+            except (TypeError, ValueError):
+                toughness = 4
+            save_value = unit_profile.get("Sv")
+            try:
+                save = int(str(save_value).strip().rstrip("+"))
+            except (TypeError, ValueError) as error:
+                raise ValueError(
+                    f"Datasheet '{datasheet_id}' has an invalid Save characteristic."
+                ) from error
+            if save < 2:
+                raise ValueError(
+                    f"Datasheet '{datasheet_id}' must have a Save characteristic of 2+ or worse."
+                )
+            leadership_value = unit_profile.get("Ld", 7)
+            try:
+                leadership = int(str(leadership_value).strip().rstrip("+"))
+            except (TypeError, ValueError):
+                leadership = 7
+            if leadership < 2:
+                leadership = 7
+            unit_stats = {
+                "M": str(unit_profile.get("M", movement_str)).strip().rstrip('"'),
+                "T": str(unit_profile.get("T", toughness)),
+                "SV": str(unit_profile.get("Sv", save)),
+                "W": str(unit_profile.get("W", wounds_per_model)),
+                "LD": str(unit_profile.get("Ld", leadership)),
+                "OC": str(unit_profile.get("OC", 0)),
+            }
+            try:
+                objective_control = int(str(unit_profile.get("OC", 1)).strip().rstrip("+"))
+            except (TypeError, ValueError):
+                objective_control = 1
+            unit_keywords = list(dict.fromkeys([
+                *unit.keywords,
+                *unit.faction_keywords,
+            ]))
+            ability_keywords: list[str] = []
+            for ability_collection_name in ("abilities", "core_abilities"):
+                ability_collection = getattr(unit, ability_collection_name, [])
+                if isinstance(ability_collection, (str, dict)):
+                    ability_collection = [ability_collection]
+                if not isinstance(ability_collection, (list, tuple, set)):
+                    continue
+                for ability in ability_collection:
+                    ability_data = getattr(ability, "raw", ability)
+                    if not isinstance(ability_data, dict):
+                        continue
+                    effect = ability_data.get("effect")
+                    if not isinstance(effect, dict) or effect.get("type") != "unit-keyword":
+                        continue
+                    ability_name = ability_data.get("name")
+                    if not isinstance(ability_name, str):
+                        ability_name = getattr(ability, "name", None)
+                    if isinstance(ability_name, str):
+                        ability_keywords.append(ability_name)
+            unit_keywords = list(dict.fromkeys([
+                *unit_keywords,
+                *ability_keywords,
+            ]))
+            base_size = datasheet_base_size(unit, datasheet_id)
+            if (
+                "flayed ones" in unit.name.casefold()
+                and not has_infiltrators_keyword(unit_keywords)
+            ):
+                unit_keywords.append("Infiltrators")
+            def defensive_save_value(value: object, minimum: int, maximum: int) -> int | None:
+                if isinstance(value, int) and not isinstance(value, bool):
+                    return value if minimum <= value <= maximum else None
+                if isinstance(value, str):
+                    match = re.search(r"\d+", value)
+                    if match:
+                        parsed = int(match.group())
+                        return parsed if minimum <= parsed <= maximum else None
+                return None
+
+            invulnerable_save = entry.get("invulnerable_save")
+            if invulnerable_save is None:
+                for stat_name in ("invuln_sv", "InvSv", "Inv", "Invulnerable Save"):
+                    invulnerable_save = defensive_save_value(
+                        unit_profile.get(stat_name),
+                        2,
+                        7,
+                    )
+                    if invulnerable_save is not None:
+                        break
+            if invulnerable_save is None:
+                for keyword in unit_keywords:
+                    invulnerable_match = re.search(
+                        r"(?:(\d+)\s*\+\s*(?:invulnerable|invuln)|"
+                        r"(?:invulnerable|invuln)(?:\s+save)?\s*\(?\s*(\d+)\s*\+?)",
+                        str(keyword),
+                        re.IGNORECASE,
+                    )
+                    if invulnerable_match:
+                        value = invulnerable_match.group(1) or invulnerable_match.group(2)
+                        invulnerable_save = defensive_save_value(value, 2, 7)
+                        if invulnerable_save is not None:
+                            break
+
+            feel_no_pain = defensive_save_value(
+                entry.get("feel_no_pain"),
+                2,
+                6,
+            )
+            if feel_no_pain is None:
+                feel_no_pain = defensive_save_value(
+                    unit_profile.get("FNP", unit_profile.get("Feel No Pain")),
+                    2,
+                    6,
+                )
+            for keyword in unit_keywords:
+                fnp_match = re.search(
+                    r"(?:feel no pain|fnp)\s*\(?\s*(\d+)\s*\+?",
+                    str(keyword),
+                    re.IGNORECASE,
+                )
+                if fnp_match and feel_no_pain is None:
+                    feel_no_pain = defensive_save_value(fnp_match.group(1), 2, 6)
+
+            raw_wargear = entry.get("wargear", [])
+            if not isinstance(raw_wargear, list):
+                raise ValueError(f"Roster entry '{instance_id}' wargear must be a list.")
+            selected_wargear: list[tuple[str, list[str], int]] = []
+            replaced_weapon_names: set[str] = set()
+            for wargear_index, selection in enumerate(raw_wargear):
+                if isinstance(selection, str):
+                    wargear_name = selection
+                    replaced_names: list[str] = []
+                elif isinstance(selection, dict):
+                    wargear_name = selection.get("name")
+                    replaced_value = selection.get("replaced", [])
+                    quantity = selection.get("quantity", 1)
+                    if not isinstance(quantity, int) or isinstance(quantity, bool) or quantity < 1:
+                        raise ValueError(
+                            f"Roster entry '{instance_id}' wargear selection "
+                            f"{wargear_index} must have a positive integer quantity."
+                        )
+                    if not isinstance(replaced_value, list) or not all(
+                        isinstance(name, str) for name in replaced_value
+                    ):
+                        raise ValueError(
+                            f"Roster entry '{instance_id}' wargear selection "
+                            f"{wargear_index} has invalid replaced weapons."
+                        )
+                    replaced_names = replaced_value
+                else:
+                    raise ValueError(
+                        f"Roster entry '{instance_id}' wargear selection "
+                        f"{wargear_index} must be a string or object."
+                    )
+                if isinstance(selection, str):
+                    quantity = 1
+
+                if not isinstance(wargear_name, str) or not wargear_name.strip():
+                    raise ValueError(
+                        f"Roster entry '{instance_id}' wargear selection "
+                        f"{wargear_index} must include a weapon name."
+                    )
+                selected_wargear.append((wargear_name, replaced_names, quantity))
+
+            available_weapon_names = {
+                weapon_name_key(weapon.name) for weapon in unit.weapons
+            }
+            selected_quantities = {
+                weapon_name_key(wargear_name): quantity
+                for wargear_name, _, quantity in selected_wargear
+                if "+" not in wargear_name
+            }
+            for wargear_name, _, quantity in selected_wargear:
+                if "+" in wargear_name:
+                    for component_name in wargear_name.split("+"):
+                        if component_name.strip():
+                            selected_quantities[weapon_name_key(component_name.strip())] = quantity
+            # How many models swapped each default weapon away.
+            replaced_model_counts: dict[str, int] = {}
+            for _, replaced_names, replaced_quantity in selected_wargear:
+                for replaced_name in replaced_names:
+                    replacement_key = weapon_name_key(replaced_name)
+                    if replacement_key in available_weapon_names:
+                        replaced_weapon_names.add(replacement_key)
+                        replaced_model_counts[replacement_key] = (
+                            replaced_model_counts.get(replacement_key, 0) + replaced_quantity
+                        )
+                        continue
+
+                    suffix_matches = {
+                        weapon_key
+                        for weapon_key in available_weapon_names
+                        if weapon_key.endswith(replacement_key)
+                    }
+                    if len(suffix_matches) > 1:
+                        raise ValueError(
+                            f"Roster entry '{instance_id}' has an ambiguous "
+                            f"replacement weapon '{replaced_name}'. Use its full name."
+                        )
+                    replaced_weapon_names.update(suffix_matches or {replacement_key})
+                    for matched_key in suffix_matches or {replacement_key}:
+                        replaced_model_counts[matched_key] = (
+                            replaced_model_counts.get(matched_key, 0) + replaced_quantity
+                        )
+
+            selectable_weapon_names: set[str] = set()
+            replaceable_weapon_names: set[str] = set()
+            for option in getattr(unit, "wargear_options", []):
+                option_data = getattr(option, "raw", option)
+                if not isinstance(option_data, dict):
+                    continue
+                option_replaces = option_data.get("replaces", [])
+                if isinstance(option_replaces, list):
+                    for weapon_id in option_replaces:
+                        weapon = ds.weapons.find(weapon_id) if isinstance(weapon_id, str) else None
+                        if weapon is not None:
+                            replaceable_weapon_names.add(weapon_name_key(weapon.name))
+
+                choices = option_data.get(
+                    "replacement", option_data.get("replacement_choice", [])
+                )
+                if not isinstance(choices, list):
+                    continue
+                for choice in choices:
+                    choice_ids = choice if isinstance(choice, list) else [choice]
+                    for weapon_id in choice_ids:
+                        weapon = ds.weapons.find(weapon_id) if isinstance(weapon_id, str) else None
+                        if weapon is not None:
+                            selectable_weapon_names.add(weapon_name_key(weapon.name))
+
+            unit_weapons_by_name = {
+                weapon_name_key(weapon.name): weapon for weapon in unit.weapons
+            }
+            weapons: list[dict[str, str | int]] = []
+            seen_weapon_names: set[str] = set()
+            for weapon in unit.weapons:
+                weapon_key = weapon_name_key(weapon.name)
+                # Models that did not swap a default weapon away still carry it.
+                models_still_equipped = size - replaced_model_counts.get(weapon_key, 0)
+                if (
+                    weapon.type not in {"ranged", "melee"}
+                    or (weapon_key in replaced_weapon_names and models_still_equipped <= 0)
+                    or weapon_key in selected_quantities
+                    or (
+                        weapon_key in selectable_weapon_names
+                        and weapon_key not in replaceable_weapon_names
+                    )
+                    or weapon_key in seen_weapon_names
+                ):
+                    continue
+                seen_weapon_names.add(weapon_key)
+                if weapon_key in replaced_weapon_names:
+                    weapons.extend(
+                        {**profile, "models_equipped": models_still_equipped}
+                        for profile in weapon_profiles(weapon)
+                    )
+                else:
+                    weapons.extend(weapon_profiles(weapon))
+
+            for wargear_name, _, quantity in selected_wargear:
+                component_names = [
+                    component.strip()
+                    for component in wargear_name.split("+")
+                    if component.strip()
+                ]
+                resolved_weapons: list[tuple[object, str]] = []
+                for component_name in component_names:
+                    component_key = weapon_name_key(component_name)
+                    weapon = unit_weapons_by_name.get(component_key)
+                    if weapon is None:
+                        weapon = ds.weapons.find(component_name)
+                    if weapon is None or weapon.type not in {"ranged", "melee"}:
+                        raise ValueError(
+                            f"Roster entry '{instance_id}' selected unknown weapon '{component_name}'."
+                        )
+                    resolved_weapons.append((weapon, component_name))
+                for weapon, component_name in resolved_weapons:
+                    # Each copy is carried by one model.
+                    for _ in range(quantity):
+                        weapons.extend(
+                            {**profile, "models_equipped": 1}
+                            for profile in weapon_profiles(weapon, fallback_name=component_name)
+                        )
+            attached_to = entry.get("attached_to")
+            if attached_to is not None and not isinstance(attached_to, str):
+                raise ValueError(
+                    f"Roster entry '{instance_id}' has an invalid attached_to value."
+                )
+            enhancement = entry.get("enhancement")
+            if enhancement is not None and not isinstance(enhancement, str):
+                raise ValueError(
+                    f"Roster entry '{instance_id}' has an invalid enhancement value."
+                )
+            enhancement_id = entry.get("enhancement_id")
+            if enhancement_id is not None and not isinstance(enhancement_id, str):
+                raise ValueError(
+                    f"Roster entry '{instance_id}' has an invalid enhancement_id value."
+                )
+            enhancement_effects = enhancement_buffs(enhancement)
+            if enhancement_effects["save"] is not None:
+                save = min(save, enhancement_effects["save"])
+                unit_stats["SV"] = str(save)
+            if enhancement_effects["invulnerable_save"] is not None:
+                invulnerable_save = min(
+                    invulnerable_save or 7,
+                    enhancement_effects["invulnerable_save"],
+                )
+            if enhancement_effects["feel_no_pain"] is not None:
+                feel_no_pain = min(
+                    feel_no_pain or 7,
+                    enhancement_effects["feel_no_pain"],
+                )
+            if invulnerable_save is not None and (
+                not isinstance(invulnerable_save, int)
+                or isinstance(invulnerable_save, bool)
+                or not 2 <= invulnerable_save <= 7
+            ):
+                raise ValueError(
+                    f"Roster entry '{instance_id}' has an invalid invulnerable_save value."
+                )
+
+            max_wounds = wounds_per_model * size
+            point_tiers = getattr(unit, "points", [])
+            default_points = next(
+                (
+                    tier["cost"]
+                    for tier in point_tiers
+                    if (
+                        isinstance(tier.get("models"), int)
+                        and tier["models"] <= size
+                        and size <= (tier.get("models_max") or tier["models"])
+                    )
+                    and isinstance(tier.get("cost"), int)
+                ),
+                next(
+                    (
+                        tier["cost"]
+                        for tier in point_tiers
+                        if isinstance(tier.get("cost"), int)
+                    ),
+                    0,
+                ),
+            )
+            points_value = entry.get("points", default_points)
+            if (
+                not isinstance(points_value, int)
+                or isinstance(points_value, bool)
+                or points_value < 0
+            ):
+                raise ValueError(
+                    f"Roster entry '{instance_id}' must have a non-negative integer points value."
+                )
+            units.append(
+                BoardUnit(
+                    instance_id=instance_id,
+                    name=unit.name,
+                    team=team_id,
+                    faction_id=str(roster_dict.get("faction_id", "")),
+                    current_wounds=max_wounds,
+                    max_wounds=max_wounds,
+                    points=points_value,
+                    toughness=toughness,
+                    base_size=base_size,
+                    x=0.0,
+                    y=0.0,
+                    weapons=weapons,
+                    stats=unit_stats,
+                    feel_no_pain=feel_no_pain,
+                    attached_to=attached_to,
+                    keywords=unit_keywords,
+                    max_models=size,
+                    objective_control=objective_control,
+                    save=save,
+                    invulnerable_save=invulnerable_save,
+                    is_deployed=False,
+                    movement=movement,
+                    wounds_per_model=wounds_per_model,
+                    leadership=leadership,
+                    is_attached_leader=attached_to is not None,
+                    enhancement=enhancement,
+                    enhancement_id=enhancement_id,
+                    attacks_bonus=enhancement_effects["attacks_bonus"],
+                    enhancement_modifiers=enhancement_effects["modifiers"],
+                    capacity=capacity,
+                    has_orders_ability=any(
+                        str(getattr(ability, "name", "")).casefold() == "orders"
+                        for ability in getattr(unit, "abilities", [])
+                    ),
+                )
+            )
+
+        return units
+
+    game_state.player_1_units.extend(build_units(roster_1, 1))
+    game_state.player_2_units.extend(build_units(roster_2, 2))
+    for player_units in (game_state.player_1_units, game_state.player_2_units):
+        bodyguard_ids = {
+            unit.attached_to for unit in player_units if unit.attached_to is not None
+        }
+        for unit in player_units:
+            unit.is_attached_bodyguard = unit.instance_id in bodyguard_ids
+    return game_state

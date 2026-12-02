@@ -1,7 +1,7 @@
 import pytest
 from wh40kdc import Dataset
 from roster_creator.importer import import_simple_list
-from roster_creator.validator import validate
+from roster_creator.validator import WargearSelection, validate
 
 
 @pytest.fixture(scope="module")
@@ -13,7 +13,8 @@ def test_import_from_external_json(ds):
     # Simulate a JSON file a user might upload
     mock_json_data = {
         "faction": "adeptus-astartes",
-        "detachment": "gladius-task-force",
+        # 1 DP: Gladius Task Force (3 DP) is over the 2 DP an Incursion allows.
+        "detachment": "librarius-conclave",
         "points_limit": 1000,
         "units": [
             {"name": "Captain", "size": 1, "is_warlord": True},
@@ -30,3 +31,24 @@ def test_import_from_external_json(ds):
 
     violations = validate(roster, ds)
     assert len(violations) == 0
+
+
+def test_import_preserves_multiple_detachments_and_unit_assignments():
+    roster = import_simple_list({
+        "faction": "adeptus-astartes",
+        "subfaction": "Salamanders",
+        "detachments": ["librarius-conclave", "forgefathers-seekers"],
+        "points_limit": 2000,
+        "units": [{
+            "name": "Captain",
+            "size": 1,
+            "assigned_detachment": "forgefathers-seekers",
+            "wargear": [{"name": "Power Fist", "replaced": ["Bolt Pistol"], "quantity": 1}],
+        }],
+    })
+
+    assert roster.detachment_ids == ["librarius-conclave", "forgefathers-seekers"]
+    assert roster.entries[0].assigned_detachment == "forgefathers-seekers"
+    assert roster.entries[0].wargear == [
+        WargearSelection(name="Power Fist", replaced=["Bolt Pistol"], quantity=1)
+    ]

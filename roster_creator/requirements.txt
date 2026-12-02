@@ -1,0 +1,9 @@
+wh40kdc==1.4.5
+fastapi
+uvicorn
+websockets
+mcp
+pytest
+httpx
+redis>=5.0
+fakeredis

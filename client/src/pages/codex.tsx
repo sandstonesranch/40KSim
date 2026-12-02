@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type CSSProperties } from 'react';
+import { startTransition, useEffect, useMemo, useState, type CSSProperties } from 'react';
 import '../App.css';
 
 type Faction = { id: string; name: string };
@@ -19,7 +19,7 @@ type DetachmentRules = {
 };
 type Tab = 'units' | 'detachments' | 'stratagems' | 'enhancements';
 
-const API_URL = 'http://127.0.0.1:8000';
+const API_URL = import.meta.env.VITE_API_URL;
 
 const cleanMarkdown = (text: string | undefined | null) => {
   if (!text || typeof text !== 'string') return '';
@@ -83,14 +83,16 @@ export default function Codex() {
   useEffect(() => {
     if (!selectedFaction) return;
     let active = true;
-    setLoadingFactionContent(true);
-    setError(null);
-    setUnits([]);
-    setDetachments([]);
-    setExpandedUnitId(null);
-    setUnitRules({});
-    setSelectedDetachmentId(null);
-    setDetachmentRules({});
+    startTransition(() => {
+      setLoadingFactionContent(true);
+      setError(null);
+      setUnits([]);
+      setDetachments([]);
+      setExpandedUnitId(null);
+      setUnitRules({});
+      setSelectedDetachmentId(null);
+      setDetachmentRules({});
+    });
 
     const [factionId, subfaction] = selectedFaction.id.split('|', 2);
     const detachmentParams = new URLSearchParams({ faction_id: factionId });
@@ -100,12 +102,17 @@ export default function Codex() {
       fetchJson<Record<string, Unit[]>>(
         `${API_URL}/api/search?faction_id=${encodeURIComponent(selectedFaction.id)}&limit=1000`,
       ),
-      fetchJson<Detachment[]>(
+      fetchJson<{ generic_detachments: Detachment[]; subfaction_detachments: Detachment[] }>(
         `${API_URL}/api/detachments?${detachmentParams.toString()}`,
       ),
     ])
-      .then(([groupedUnits, factionDetachments]) => {
+      .then(([groupedUnits, detachmentList]) => {
         if (!active) return;
+        // A subfaction's own detachments come first, then the generic ones.
+        const factionDetachments = [
+          ...detachmentList.subfaction_detachments,
+          ...detachmentList.generic_detachments,
+        ];
         const factionUnits = Object.values(groupedUnits).flat();
         setUnits(factionUnits);
         setDetachments(factionDetachments);
