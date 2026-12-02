@@ -1314,7 +1314,7 @@ function RosterBuilder() {
               {factionMeta?.army_rule ? (
                 <div className="dc-ability-card">
                   <strong>{factionMeta.army_rule.name}</strong>
-                  <p style={{ whiteSpace: 'pre-wrap', lineHeight: '1.6', color: '#ccc', marginTop: '0.5rem' }}>
+                  <p style={{ whiteSpace: 'pre-wrap', lineHeight: '1.6', marginTop: '0.5rem' }}>
                     {cleanMarkdown(factionMeta.army_rule.description)}
                   </p>
                 </div>
@@ -1331,7 +1331,7 @@ function RosterBuilder() {
                   ))}
                 </div>
               )}
-              {selectionError && <p role="alert" style={{ color: '#ff7070' }}>{selectionError}</p>}
+              {selectionError && <p role="alert" style={{ color: 'var(--accent-red-bright)' }}>{selectionError}</p>}
               <div style={{ display: 'flex', justifyContent: 'center', gap: '1rem', marginTop: '1rem' }}>
                 <button className="info-btn" onClick={() => setSelectionStep('grid')}>Back</button>
                 <button className="export-btn" onClick={handleConfirmFaction} disabled={isLoadingFaction || !factionMeta}>
@@ -1384,7 +1384,7 @@ function RosterBuilder() {
 
           {/* UPDATED HEADER CONTROLS */}
           <div className="header-controls">
-            <div className="selected-faction-display" style={{ fontSize: '1.2rem', fontWeight: 'bold', color: '#fff', marginRight: '1rem', display: 'flex', alignItems: 'center' }}>
+            <div className="selected-faction-display" style={{ fontSize: '1.2rem', fontWeight: 'bold', color: 'var(--text-main)', marginRight: '1rem', display: 'flex', alignItems: 'center' }}>
               {selectedFaction.includes('|') ? (
                 <>
                   {selectedFactionDetails?.name || selectedFactionId}
@@ -1396,8 +1396,7 @@ function RosterBuilder() {
               )}
             </div>
             <button
-              className="info-btn"
-              style={{ marginLeft: '-0.5rem', borderColor: '#dc3545', color: '#dc3545' }}
+              className="danger info-btn"
               onClick={() => {
                 if (roster.length > 0 && !window.confirm("Changing factions will clear your current roster. Are you sure?")) return;
                 setRoster([]);
@@ -1669,7 +1668,7 @@ function RosterBuilder() {
                   <li
                     key={unit.instanceId}
                     className={`roster-item ${unit.is_warlord ? 'warlord' : ''}${unitVios?.length ? ' has-violations' : ''}`}
-                    style={{ borderLeftColor: unitVios?.length ? '#dc3545' : undefined }}
+                    style={{ borderLeftColor: unitVios?.length ? 'var(--accent-red-bright)' : undefined }}
                   >
                     <div className="roster-item-top-row">
                     <div className="item-info clickable" onClick={() => openUnitModal(unit.id, unit.instanceId)}>
@@ -1693,7 +1692,7 @@ function RosterBuilder() {
                               marginLeft: '0.5rem',
                               padding: '0.1rem 0.5rem',
                               borderRadius: '999px',
-                              background: '#dc3545',
+                              background: 'var(--accent-red-bright)',
                               color: '#fff',
                               fontSize: '0.6rem',
                               fontWeight: 'bold',
@@ -2004,8 +2003,8 @@ function RosterBuilder() {
                   <div className="dc-ability-grid">
                     {unitRulesText.map((ability, index) => (
                       <div key={index} className="dc-ability-card" style={{ borderLeftColor: 'var(--accent-green)', background: 'var(--surface-card)' }}>
-                        <strong style={{ fontSize: '1rem', color: '#fff' }}>{ability.name}</strong>
-                        <p style={{ whiteSpace: 'pre-wrap', lineHeight: '1.6', color: '#ccc', marginTop: '0.5rem', fontSize: '0.9rem' }}>
+                        <strong style={{ fontSize: '1rem', color: 'var(--text-main)' }}>{ability.name}</strong>
+                        <p style={{ whiteSpace: 'pre-wrap', lineHeight: '1.6', marginTop: '0.5rem', fontSize: '0.9rem' }}>
                           {ability.text}
                         </p>
                       </div>
@@ -2022,8 +2021,8 @@ function RosterBuilder() {
                       <span
                         key={unitName}
                         style={{
-                          background: '#333',
-                          color: '#ddd',
+                          background: 'var(--surface-inset)',
+                          color: 'var(--text-muted)',
                           padding: '0.25rem 0.6rem',
                           borderRadius: '4px',
                         }}
@@ -2039,7 +2038,7 @@ function RosterBuilder() {
                 <div className="dc-abilities-section" style={{ marginTop: '1.5rem' }}>
                   <h3>WARGEAR OPTIONS</h3>
                   <div style={{ background: 'var(--surface-inset)', padding: '1rem', borderRadius: '0', marginBottom: '1rem', border: '1px solid var(--border-metal)' }}>
-                    <strong style={{ color: '#fff', fontSize: '0.9rem', display: 'block', marginBottom: '0.5rem' }}>Current Loadout:</strong>
+                    <strong style={{ color: 'var(--text-main)', fontSize: '0.9rem', display: 'block', marginBottom: '0.5rem' }}>Current Loadout:</strong>
                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
                       {currentLoadout.map((weapon, index) => (
                         <span key={index} style={{ background: 'var(--surface-raised)', color: 'var(--border-gold)', padding: '0.2rem 0.6rem', borderRadius: '0', fontSize: '0.8rem' }}>
@@ -2051,7 +2050,7 @@ function RosterBuilder() {
                   <div className="dc-ability-grid">
                     {selectedUnitDetails.wargear_options.map((opt, i) => (
                       <div key={i} className="dc-ability-card" style={{ borderLeftColor: 'var(--border-gold)' }}>
-                        <p style={{ margin: 0, color: '#ddd', fontSize: '0.9rem' }}>
+                        <p style={{ margin: 0, color: 'var(--text-main)', fontSize: '0.9rem' }}>
                           Replace <strong>{opt.replaces.join(', ')}</strong> with:
                         </p>
                         {(() => {
@@ -2358,10 +2357,11 @@ function RosterBuilder() {
             onClick={event => event.stopPropagation()}
           >
             <h2 style={{ color: 'var(--border-gold)', marginBottom: '1rem' }}>{keywordPopup.name}</h2>
-            <p style={{ lineHeight: '1.6', color: '#ddd' }}>{keywordPopup.text}</p>
+            <p style={{ lineHeight: '1.6', color: 'var(--text-main)' }}>{keywordPopup.text}</p>
             <button
+              className="danger"
               onClick={() => setKeywordPopup(null)}
-              style={{ marginTop: '1.5rem', padding: '0.5rem 1rem', background: '#444', color: 'white', border: 'none', borderRadius: '4px', cursor: 'pointer', width: '100%' }}
+              style={{ marginTop: '1.5rem', width: '100%' }}
             >
               Close
             </button>
