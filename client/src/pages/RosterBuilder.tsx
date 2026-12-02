@@ -1,4 +1,4 @@
-import { startTransition, useState, useEffect, useRef, type ChangeEvent } from 'react';
+import { startTransition, useState, useEffect, useRef, useMemo, type ChangeEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import '../App.css';
 
@@ -58,7 +58,7 @@ const readDetachmentList = (data: Record<string, unknown>): string[] | undefined
   }
   return undefined;
 };
-type Violation = { code: string; severity: string; message: string; };
+type Violation = { code: string; severity: string; message: string; entry_id?: string; };
 type Suggestion = { missing_role: string; suggested_unit_id: string; suggested_unit_name: string; points: number; reason: string; };
 type WargearOption = { replaces: string[]; choices: string[]; is_free: boolean; };
 
@@ -89,6 +89,32 @@ const normalizeWargear = (wargear: unknown): WargearSelection[] => {
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
+
+// A RosterItem's enhancement is stored as an object ({ id, name, cost }) from the
+// datasheet, but older/imported rosters may store just a name string. The backend
+// /api/validate expects a plain string name, so normalize every read through these.
+const getEnhancementName = (enhancement: any | null): string | null => {
+  if (!enhancement) return null;
+  if (typeof enhancement === 'string') return enhancement;
+  if (isRecord(enhancement) && typeof enhancement.name === 'string') return enhancement.name;
+  return null;
+};
+
+const getEnhancementId = (enhancement: any | null): string | null => {
+  if (!enhancement) return null;
+  if (typeof enhancement === 'string') return enhancement;
+  if (isRecord(enhancement) && typeof enhancement.id === 'string') return enhancement.id;
+  return null;
+};
+
+// Dedup key that matches the backend: duplicate enhancements are compared by name.
+const getEnhancementKey = (enhancement: any | null): string | null =>
+  getEnhancementId(enhancement) ?? getEnhancementName(enhancement);
+
+const getEnhancementCost = (enhancement: any | null): number => {
+  if (!enhancement || typeof enhancement === 'string') return 0;
+  return Number(enhancement.cost) || 0;
+};
 
 type DetachmentDetails = {
   id?: string;
@@ -503,7 +529,7 @@ function RosterBuilder() {
         size: r.size,
         wargear: normalizeWargear(r.wargear),
         is_warlord: r.is_warlord,
-        enhancement: r.enhancement ? r.enhancement.name : null,
+        enhancement: getEnhancementName(r.enhancement),
         attached_to: r.attached_to ?? null,
         assigned_detachment: selectedDetachments.includes(r.assigned_detachment)
           ? r.assigned_detachment
@@ -576,6 +602,18 @@ function RosterBuilder() {
     const unitId = selectedUnitDetails.id;
     setSelectedUnitDetachment(detachmentId);
     setSelectedEnhancement(null);
+
+    // Recalculate the edited unit's points immediately when the detachment changes.
+    if (editingUnitId) {
+      const pointsTier = selectedUnitDetails.points_options.find(p => p.models === selectedSize);
+      const baseCost = pointsTier ? pointsTier.cost : selectedUnitDetails.points_options[0].cost;
+      setRoster(current => current.map(unit =>
+        unit.instanceId === editingUnitId
+          ? { ...unit, assigned_detachment: detachmentId, enhancement: null, points: baseCost }
+          : unit
+      ));
+    }
+
     fetchUnitDetails(unitId, detachmentId)
       .then(data => {
         setSelectedUnitDetails(current => (current && current.id === unitId
@@ -653,7 +691,13 @@ function RosterBuilder() {
           if (existingUnit) {
             setSelectedSize(existingUnit.size);
             setSelectedWargear(normalizeWargear(existingUnit.wargear));
-            setSelectedEnhancement(existingUnit.enhancement || null);
+            // Resolve a stored enhancement (object or plain name string) to the
+            // detachment's enhancement object so the modal's select reflects it.
+            const storedEnhancement = existingUnit.enhancement;
+            const enhancementObject = typeof storedEnhancement === 'string'
+              ? data.available_enhancements.find((e: any) => e.name === storedEnhancement) ?? null
+              : (storedEnhancement || null);
+            setSelectedEnhancement(enhancementObject);
           }
         } else {
           setSelectedWargear([]);
@@ -839,7 +883,7 @@ function RosterBuilder() {
         `${unit.size} model${unit.size === 1 ? '' : 's'}`,
         ...(showUnitDetachment ? [`Detachment: ${getDetachmentName(getUnitDetachment(unit))}`] : []),
         ...wargear.map(item => `${item.quantity > 1 ? `${item.quantity}x ` : ''}${item.name}`),
-        ...(unit.enhancement ? [`Enhancement: ${unit.enhancement.name}`] : []),
+        ...(getEnhancementName(unit.enhancement) ? [`Enhancement: ${getEnhancementName(unit.enhancement)}`] : []),
       ];
       return `<li>
         <div class="unit-heading"><strong>${escapeHtml(unit.name)}</strong><strong>${unit.points} pts</strong></div>
@@ -963,7 +1007,41 @@ function RosterBuilder() {
     if (!selectedUnitDetails) return;
     const pointsTier = selectedUnitDetails.points_options.find(p => p.models === selectedSize);
     const baseCost = pointsTier ? pointsTier.cost : selectedUnitDetails.points_options[0].cost;
-    const enhancementCost = selectedEnhancement ? selectedEnhancement.cost : 0;
+    const enhancementCost = getEnhancementCost(selectedEnhancement);
+
+    // Pre-validation: warn before saving a unit that would create a roster violation.
+    const problems: string[] = [];
+    const isCharacter = selectedUnitDetails.keywords.some(
+      keyword => keyword.toUpperCase() === 'CHARACTER'
+    );
+
+    if (!pointsTier) {
+      problems.push(
+        `"${selectedUnitDetails.name}" cannot be taken with ${selectedSize} models (invalid unit size).`
+      );
+    }
+    if (selectedEnhancement && !isCharacter) {
+      problems.push(
+        `"${selectedUnitDetails.name}" cannot take an enhancement (lacks the CHARACTER keyword).`
+      );
+    }
+    if (selectedEnhancement) {
+      const enhancementName = getEnhancementName(selectedEnhancement);
+      const alreadyTaken = roster.some(
+        r => r.instanceId !== editingUnitId && getEnhancementName(r.enhancement) === enhancementName
+      );
+      if (alreadyTaken) {
+        problems.push(`Enhancement "${enhancementName}" is already taken by another unit.`);
+      }
+    }
+
+    if (problems.length > 0) {
+      const proceed = window.confirm(
+        problems.join('\n') + '\n\nProceed anyway?'
+      );
+      if (!proceed) return;
+    }
+
     // With one detachment the unit is auto-assigned; with several the modal's choice is used.
     const unitDetachment = selectedDetachments.includes(selectedUnitDetachment)
       ? selectedUnitDetachment
@@ -1016,6 +1094,14 @@ function RosterBuilder() {
   const startSimulator = () => {
     if (!selectedFaction || roster.length === 0) return;
 
+    if (violations.length > 0) {
+      window.alert(
+        'Cannot start the simulator while the roster has violations:\n\n'
+        + violations.map(v => `${v.code}: ${v.message}`).join('\n')
+      );
+      return;
+    }
+
     const [factionId, subfaction] = selectedFaction.split("|", 2);
     const activeGameRoster = {
       faction_id: factionId,
@@ -1031,7 +1117,7 @@ function RosterBuilder() {
         points: unit.points,
         is_warlord: unit.is_warlord,
         wargear: unit.wargear,
-        enhancement: unit.enhancement ? unit.enhancement.name : null,
+        enhancement: getEnhancementName(unit.enhancement),
         attached_to: unit.attached_to ?? null,
         assigned_detachment: getUnitDetachment(unit),
       })),
@@ -1047,6 +1133,15 @@ function RosterBuilder() {
   };
 
   const setWarlord = (instanceId: string) => {
+    const unit = roster.find(r => r.instanceId === instanceId);
+    const isCharacter = unit?.keywords.some(keyword => keyword.toUpperCase() === 'CHARACTER') ?? false;
+    if (!isCharacter) {
+      window.alert(
+        'Only CHARACTER units can be Warlord.'
+        + (unit ? ` "${unit.name}" lacks the CHARACTER keyword.` : '')
+      );
+      return;
+    }
     const newRoster = roster.map(r => ({
       ...r,
       is_warlord: r.instanceId === instanceId
@@ -1108,9 +1203,21 @@ function RosterBuilder() {
   const currentLoadout = Array.from(new Set([...remainingBaseWeapons, ...newSelectedWeapons]));
   const takenEnhancementIds = roster
     .filter(r => r.instanceId !== editingUnitId)
-    .map(r => r.enhancement?.id)
-    .filter(id => id !== undefined);
+    .map(r => getEnhancementKey(r.enhancement))
+    .filter((key): key is string => key !== null);
   const isOverLimit = violations.some(v => v.code === "POINTS_EXCEEDED");
+
+  // Map backend violations (keyed by entry_id) to the roster unit they belong to,
+  // so each roster item can highlight its own violations.
+  const unitViolations = useMemo(() => {
+    const byUnit: Record<string, Violation[]> = {};
+    for (const violation of violations) {
+      if (violation.entry_id) {
+        byUnit[violation.entry_id] = [...(byUnit[violation.entry_id] ?? []), violation];
+      }
+    }
+    return byUnit;
+  }, [violations]);
 
   const handleFactionClick = async (f: Faction) => {
     setTempFaction(f);
@@ -1556,9 +1663,15 @@ function RosterBuilder() {
 
           {roster.length === 0 ? <p className="empty-text">Click a unit to view its datasheet.</p> : (
             <ul className="roster-list">
-              {roster.map((unit, index) => (
-                <li key={unit.instanceId} className={`roster-item ${unit.is_warlord ? 'warlord' : ''}`}>
-                  <div className="roster-item-top-row">
+              {roster.map((unit, index) => {
+                const unitVios = unitViolations[unit.instanceId];
+                return (
+                  <li
+                    key={unit.instanceId}
+                    className={`roster-item ${unit.is_warlord ? 'warlord' : ''}${unitVios?.length ? ' has-violations' : ''}`}
+                    style={{ borderLeftColor: unitVios?.length ? '#dc3545' : undefined }}
+                  >
+                    <div className="roster-item-top-row">
                     <div className="item-info clickable" onClick={() => openUnitModal(unit.id, unit.instanceId)}>
                       <span className="roster-unit-type">
                         {unit.is_warlord
@@ -1573,6 +1686,24 @@ function RosterBuilder() {
                         <span className="roster-unit-name">{unit.name}</span>
                         <span className="item-size">{unit.size} models</span>
                         {unit.is_warlord && <span className="warlord-badge">WARLORD</span>}
+                        {unitVios?.length && (
+                          <span
+                            style={{
+                              display: 'inline-block',
+                              marginLeft: '0.5rem',
+                              padding: '0.1rem 0.5rem',
+                              borderRadius: '999px',
+                              background: '#dc3545',
+                              color: '#fff',
+                              fontSize: '0.6rem',
+                              fontWeight: 'bold',
+                              lineHeight: 1,
+                            }}
+                            title={unitVios.map(v => `${v.code}: ${v.message}`).join(' · ')}
+                          >
+                            ⚠ {unitVios.length}
+                          </span>
+                        )}
                         {getUnitDetachment(unit) && (
                           <span className="roster-unit-detachment">
                             {getDetachmentName(getUnitDetachment(unit))}
@@ -1680,7 +1811,7 @@ function RosterBuilder() {
                               </ul>
                             )}
                             {unit.enhancement && (
-                              <p className="roster-enhancement">Enhancement: {unit.enhancement.name}</p>
+                              <p className="roster-enhancement">Enhancement: {getEnhancementName(unit.enhancement)}</p>
                             )}
                           </section>
                         </>
@@ -1723,7 +1854,8 @@ function RosterBuilder() {
                     </details>
                   </div>
                 </li>
-              ))}
+              );
+          })}
             </ul>
           )}
         </main>
@@ -2020,7 +2152,7 @@ function RosterBuilder() {
                     >
                       <option value="">None (0 pts)</option>
                       {selectedUnitDetails.available_enhancements
-                        .filter(enh => !takenEnhancementIds.includes(enh.id))
+                        .filter(enh => !takenEnhancementIds.includes(enh.id) && !takenEnhancementIds.includes(enh.name))
                         .map(enh => (
                           <option key={enh.id} value={enh.id}>{enh.name} (+{enh.cost} pts)</option>
                         ))}
@@ -2042,7 +2174,7 @@ function RosterBuilder() {
               <div className="dc-actions" style={{ marginLeft: 'auto' }}>
                 <button className="dc-cancel" onClick={() => setSelectedUnitDetails(null)}>Cancel</button>
                 <button className="dc-add" onClick={saveUnit}>
-                  {editingUnitId ? 'Save Changes' : 'Add to Roster'} ({(selectedUnitDetails.points_options.find(p => p.models === selectedSize)?.cost || 0) + (selectedEnhancement ? selectedEnhancement.cost : 0)} pts)
+                  {editingUnitId ? 'Save Changes' : 'Add to Roster'} ({(selectedUnitDetails.points_options.find(p => p.models === selectedSize)?.cost || 0) + (selectedEnhancement ? getEnhancementCost(selectedEnhancement) : 0)} pts)
                 </button>
               </div>
             </div>

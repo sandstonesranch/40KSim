@@ -64,6 +64,7 @@ Each active game has:
 - A six-character alphanumeric `join_code` used by Player 2.
 - A server-owned `state` dictionary containing the authoritative `GameState`.
 - A player-faction map.
+- A private bearer token for each assigned player, with only the recipient's token returned by game creation/join.
 - A Player 2 joined flag and WebSocket room keyed by `game_id`.
 - A lock for thread-safe action processing.
 - Pending combat state.
@@ -71,7 +72,7 @@ Each active game has:
 - At the end of Movement, the server offers Overwatch before entering Shooting when an opposing unit moved and a legal firing option exists.
 - A last-used timestamp and automatic idle eviction.
 
-The server uses this `GameStore` as an in-memory session store. `MAX_ACTIVE_GAMES` is 500 and idle games expire after six hours. Restarting the backend loses all active sessions.
+`GameStore` keeps sessions in memory for request handling and debounces mutations into background snapshots of the ignored `roster_creator/active_games.json` file. Each snapshot is written to a temporary file and atomically replaced; malformed JSON is logged and quarantined on startup. `MAX_ACTIVE_GAMES` is 500 and idle games expire after six hours. A single backend restart reloads unexpired sessions, including join codes, player tokens, pending combat, and turn-local tracking.
 
 The client follows this flow:
 
@@ -388,10 +389,12 @@ The CSS is responsive and has reduced-height rows for normal and mobile layouts.
 ### Multiplayer
 
 - The backend creates six-character join codes, lets Player 2 join a game, and maintains WebSocket connections in process-local rooms keyed by `game_id`.
-- Connected clients receive a state snapshot; successful action responses are broadcast to both players.
-- Actions still use HTTP. Player identity is not authenticated or enforced against actions, so the join code and `player_id` path are not secure authorization.
+- Player 1 receives a secure token when creating a game; Player 2 receives one when joining. HTTP game actions and snapshots require the matching Bearer token, and WebSockets authenticate the token against the player role in the URL.
+- Actor unit IDs are checked against the authenticated player's team. Player-specific responses and WebSocket broadcasts redact the opponent's secondary hand and omit the opponent's units in Reserves.
+- Browser clients persist their token in `localStorage`, restore the current game after refresh, and retry dropped WebSocket connections with a reconnecting banner.
+- Player 2's seat remains assigned while disconnected so the same token can reconnect; explicitly joining again with the room code can issue a replacement token.
 - `GameStore` and WebSocket rooms are process-local and are not shared across servers or workers.
-- There is no automatic client reconnect, persistent session storage, or server-side per-player state visibility.
+- Session data, display names, and tokens are stored in the local JSON snapshot; the file is git-ignored. The session pointer is tab-local.
 
 ### Rules completeness
 
@@ -406,8 +409,8 @@ The CSS is responsive and has reduced-height rows for normal and mobile layouts.
 
 ### Engine and deployment
 
-- Game state is lost on backend restart or process replacement.
-- Idle eviction limits sessions to memory.
+- The local JSON snapshot survives a single backend restart, but not deletion of its file or loss of ephemeral/container storage.
+- WebSocket rooms and locks are process-local; multiple workers or replicas require shared storage and coordination.
 - The Dockerfile in the repository currently builds and runs the separate `depot-mcp` package, not the 40Ksim FastAPI application.
 - There is no application-level Docker/Compose deployment file for 40Ksim yet.
 - No OVH production configuration, reverse proxy, TLS, or persistent session store is present in the current repository.
@@ -419,13 +422,10 @@ The CSS is responsive and has reduced-height rows for normal and mobile layouts.
 
 ### Phase 4: Multiplayer Follow-up
 
-1. Authenticate player identities and authorize every game action against the connected role.
-2. Add automatic client reconnect and snapshot recovery.
-3. Persist `GameSession` state and join-code mappings in Redis or PostgreSQL.
-4. Store pending combat, roll-off, turn tracking, and model movement origins in shared session storage.
-5. Add authoritative turn/active-player enforcement and hidden-state visibility rules.
-6. Add multi-worker-safe locks or database transaction/lease strategies.
-7. Expand multiplayer tests to cover concurrent actions, reconnects, and stale state.
+1. Move sessions from the local JSON snapshot to shared Redis/PostgreSQL for multi-worker or production hosting.
+2. Add authoritative turn/active-player enforcement for every reactive action.
+3. Add multi-worker-safe locks or database transaction/lease strategies.
+4. Expand multiplayer tests to cover concurrent actions and stale state.
 
 ### Prepare for OVH deployment
 

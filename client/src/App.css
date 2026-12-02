@@ -5032,6 +5032,9 @@ textarea:focus-visible {
 }
 
 .game-room-status {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.8rem;
   color: var(--border-gold);
   font-family: var(--font-mono);
   font-size: 0.72rem;
@@ -5039,6 +5042,34 @@ textarea:focus-visible {
 
 .game-room-status strong {
   letter-spacing: 0.18em;
+}
+
+/* Floats above everything but lets clicks through, so it never blocks play. */
+.game-reconnect-banner-region {
+  position: fixed;
+  z-index: 80;
+  top: 1rem;
+  left: 50%;
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+
+.game-reconnect-banner {
+  margin: 0;
+  padding: 0.5rem 1rem;
+  border: 1px solid #ffca76;
+  background: rgba(30, 22, 8, 0.92);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.55);
+  color: #ffca76;
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  letter-spacing: 0.08em;
+}
+
+.game-session-notice {
+  color: #ffca76;
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
 }
 
 .game-room-share-code {
@@ -5050,6 +5081,64 @@ textarea:focus-visible {
 .game-room-share-code strong {
   color: var(--border-gold);
   letter-spacing: 0.2em;
+}
+
+.game-room-share-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.7rem;
+}
+
+.game-room-share-row .game-room-share-code {
+  margin: 0;
+}
+
+.game-room-copy-code {
+  min-height: 36px;
+  padding: 0.45rem 0.7rem;
+  border: 1px solid var(--border-gold);
+  background: rgba(196, 160, 82, 0.14);
+  color: var(--border-gold);
+  cursor: pointer;
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  letter-spacing: 0.08em;
+}
+
+.game-room-copy-code:hover,
+.game-room-copy-code:focus-visible {
+  background: rgba(196, 160, 82, 0.28);
+}
+
+.game-room-copy-code:focus-visible {
+  outline: 2px solid var(--border-gold);
+  outline-offset: 2px;
+}
+
+.game-copy-join-code {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+/* Read by screen readers; hidden on screen, where the button's label already changes. */
+.game-copy-join-code-status:not(.failed) {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.game-copy-join-code-status.failed {
+  max-width: 22rem;
+  color: #ff9a9a;
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  text-align: center;
 }
 
 .game-room-wait-overlay {
@@ -5368,6 +5457,23 @@ textarea:focus-visible {
   color: #b7e7ff;
   font-family: var(--font-mono);
   letter-spacing: 0.05em;
+  pointer-events: none;
+  transform: translateX(-50%);
+}
+
+.game-lobby-toast {
+  position: fixed;
+  z-index: 1160;
+  top: 5.25rem;
+  left: 50%;
+  max-width: min(90vw, 42rem);
+  padding: 0.85rem 1.25rem;
+  border: 1px solid var(--border-gold);
+  background: rgba(28, 23, 12, 0.97);
+  box-shadow: 0 0 18px rgba(196, 160, 82, 0.3);
+  color: #f3d996;
+  font-family: var(--font-mono);
+  text-align: center;
   pointer-events: none;
   transform: translateX(-50%);
 }

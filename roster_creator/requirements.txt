@@ -5,3 +5,5 @@ websockets
 mcp
 pytest
 httpx
+redis>=5.0
+fakeredis

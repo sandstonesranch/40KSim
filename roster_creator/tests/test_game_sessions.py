@@ -1,5 +1,10 @@
-"""Server-authoritative games: the client sends a game_id and an action, never state."""
+"""Server-authoritative games: the client sends an authenticated action, never state."""
+import asyncio
+import json
+import os
+import time
 from dataclasses import asdict
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -18,6 +23,7 @@ from roster_creator.api import (
 )
 from roster_creator.engine.state import BoardUnit, SECONDARY_MISSION_DECK, Terrain
 from roster_creator.engine.state import floor_under_model, get_model_count, unit_is_coherent
+from roster_creator.game_sessions import PERSIST_DEBOUNCE_MS, GameStore, PendingCombat
 
 GUN = {"name": "Gun", "range": 24, "A": 4, "BS": 3, "S": 4, "AP": 0, "D": 1, "keywords": []}
 SWORD = {"name": "Sword", "range": "Melee", "A": 4, "WS": 3, "S": 4, "AP": 0, "D": 1, "keywords": []}
@@ -51,15 +57,43 @@ ENDPOINTS = {route.path: route.endpoint for route in app.routes if hasattr(route
 
 @pytest.fixture(autouse=True)
 def clear_games():
+    persistence_path = ACTIVE_GAMES.persistence_path
+    ACTIVE_GAMES.persistence_path = None
     ACTIVE_GAMES.clear()
     yield
     ACTIVE_GAMES.clear()
+    ACTIVE_GAMES.persistence_path = persistence_path
 
 
-def act(game_id: str, action: str, **action_data) -> dict:
+def act(game_id: str, action: str, *, player_id: int | None = None, **action_data) -> dict:
     """Call a route exactly as FastAPI would after parsing the JSON body."""
-    request = EngineActionRequest(game_id=game_id, action_data=action_data)
-    return ENDPOINTS[f"/api/engine/{action}"](request)
+    try:
+        session = ACTIVE_GAMES.get(game_id)
+    except api.GameNotFound:
+        request = EngineActionRequest(game_id=game_id, player_id=1, action_data=action_data)
+        api.authenticated_engine_action(request, "Bearer invalid")
+        raise AssertionError("Missing game should have raised an HTTP error.")
+    if player_id is None:
+        actor_ids = [
+            action_data[key]
+            for key in ("unit_id", "attacker_id", "shooter_id", "officer_id", "transport_id", "passenger_id")
+            if isinstance(action_data.get(key), str)
+        ]
+        actor_id = next(
+            (item for item in actor_ids if any(
+                unit.get("instance_id") == item for unit in [*session.state["player_1_units"], *session.state["player_2_units"]]
+            )),
+            None,
+        )
+        unit = next(
+            (unit for unit in [*session.state["player_1_units"], *session.state["player_2_units"]]
+             if unit.get("instance_id") == actor_id),
+            None,
+        )
+        player_id = int(unit["team"]) if unit is not None else int(session.state.get("active_player", 1))
+    request = EngineActionRequest(game_id=game_id, player_id=player_id, action_data=action_data)
+    authorized = api.authenticated_engine_action(request, f"Bearer {session.player_tokens[player_id]}")
+    return ENDPOINTS[f"/api/engine/{action}"](authorized)
 
 
 def rejected(game_id: str, action: str, **action_data) -> HTTPException:
@@ -92,7 +126,10 @@ def new_game(player_1=(), player_2=(), **overrides) -> str:
         "player_2_units": [asdict(unit) for unit in player_2],
         **overrides,
     }).model_dump()
-    return ACTIVE_GAMES.create(state, {1: "astra-militarum", 2: "orks"}).game_id
+    session = ACTIVE_GAMES.create(state, {1: "astra-militarum", 2: "orks"})
+    session.issue_player_token(2)
+    session.player_2_joined = True
+    return session.game_id
 
 
 def stored(game_id: str) -> dict:
@@ -132,10 +169,199 @@ class TestStartGame:
         assert len(body["join_code"]) == 6
         assert body["join_code"].isalnum()
         assert body["player_2_joined"] is False
+        assert body["player_token"] == ACTIVE_GAMES.get(body["game_id"]).player_tokens[1]
         assert stored(body["game_id"])["phase"] == body["game_state"]["phase"] == "Deployment"
+
+    def test_game_store_persists_and_restores_a_session(self, tmp_path):
+        path = tmp_path / "active_games.json"
+        store = GameStore(persistence_path=path)
+        session = store.create(
+            {"phase": "Shooting", "player_1_units": [], "player_2_units": []},
+            {1: "astra-militarum", 2: "orks"},
+            {1: "Blayde", 2: "Ork Player"},
+        )
+        assert path.is_file()
+
+        session.issue_player_token(2)
+        session.player_2_joined = True
+        session.game_configured = True
+        session.pending_combat = PendingCombat(
+            attacker_id="guard",
+            target_id="ork",
+            attacker_team=1,
+            target_team=2,
+            is_melee=False,
+            result={"hit_rolls": [6]},
+            revealed_stage="wound",
+            rerolled_stages={"hit"},
+        )
+        session.model_move_origins = {"guard": {"model-1": (10.0, 10.0, 0.0)}}
+        session.melee_attackers.add("ork")
+        store.persist()
+
+        restored = GameStore(persistence_path=path)
+        loaded = restored.get(session.game_id)
+
+        assert loaded.state == session.state
+        assert loaded.join_code == session.join_code
+        assert loaded.player_names == {1: "Blayde", 2: "Ork Player"}
+        assert loaded.player_tokens == session.player_tokens
+        assert loaded.player_2_joined is True
+        assert loaded.game_configured is True
+        assert loaded.pending_combat is not None
+        assert loaded.pending_combat.rerolled_stages == {"hit"}
+        assert loaded.model_move_origins["guard"]["model-1"] == (10.0, 10.0, 0.0)
+        assert "ork" in loaded.melee_attackers
+        assert restored.get_by_join_code(session.join_code).game_id == session.game_id
+
+    def test_partial_write_keeps_previous_json_and_uses_atomic_replace(self, tmp_path, monkeypatch):
+        path = tmp_path / "games.json"
+        store = GameStore(persistence_path=path)
+        session = store.create(
+            {"phase": "Deployment", "player_1_units": [], "player_2_units": []},
+            {1: "astra-militarum", 2: "orks"},
+        )
+        previous_file = path.read_bytes()
+        session.state["phase"] = "Movement"
+        replace_calls = []
+        real_replace = os.replace
+
+        def record_replace(source, destination):
+            replace_calls.append((Path(source), Path(destination)))
+            real_replace(source, destination)
+
+        def fail_mid_write(payload, file, **kwargs):
+            file.write('{"partial":')
+            file.flush()
+            raise OSError("simulated mid-write crash")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(json, "dump", fail_mid_write)
+            patch.setattr(os, "replace", record_replace)
+            with pytest.raises(OSError, match="simulated mid-write crash"):
+                store._persist_now()
+
+        assert path.read_bytes() == previous_file
+        assert json.loads(path.read_text(encoding="utf-8"))["sessions"][0]["state"]["phase"] == "Deployment"
+        assert replace_calls == []
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "replace", record_replace)
+            store._persist_now()
+        assert replace_calls == [(path.with_name("games.json.tmp"), path)]
+        assert json.loads(path.read_text(encoding="utf-8"))["sessions"][0]["state"]["phase"] == "Movement"
+
+    def test_persistence_runs_in_background_and_debounces_repeated_mutations(self, tmp_path):
+        store = GameStore(persistence_path=tmp_path / "games.json")
+        writes: list[float] = []
+        persist_now = store._persist_now
+
+        def record_write():
+            writes.append(time.monotonic())
+            persist_now()
+
+        store._persist_now = record_write
+
+        async def exercise_scheduler():
+            await store.start_persistence()
+            store.create(
+                {"phase": "Deployment", "player_1_units": [], "player_2_units": []},
+                {1: "astra-militarum", 2: "orks"},
+            )
+            store.persist()
+            store.persist()
+            await asyncio.sleep(PERSIST_DEBOUNCE_MS / 1000 * 1.5)
+            assert len(writes) == 1
+
+            store.persist()
+            await asyncio.sleep(PERSIST_DEBOUNCE_MS / 2000)
+            assert len(writes) == 1
+            await asyncio.sleep(PERSIST_DEBOUNCE_MS / 1000)
+            await store.stop_persistence()
+
+        asyncio.run(exercise_scheduler())
+        assert len(writes) == 2
+        assert writes[1] - writes[0] >= PERSIST_DEBOUNCE_MS / 1000
+
+    def test_game_store_discards_legacy_sessions_without_player_tokens(self, tmp_path, caplog):
+        path = tmp_path / "active_games.json"
+        store = GameStore(persistence_path=path)
+        session = store.create(
+            {"phase": "Deployment", "player_1_units": [], "player_2_units": []},
+            {1: "astra-militarum", 2: "orks"},
+        )
+        serialized = store._serialize_session(session)
+        serialized.pop("player_tokens")
+        path.write_text(json.dumps({"version": 1, "sessions": [serialized]}), encoding="utf-8")
+
+        caplog.set_level("WARNING", logger="roster_creator.game_sessions")
+        restored = GameStore(persistence_path=path)
+
+        assert len(restored) == 0
+        assert "without Player 1 credentials" in caplog.text
+        assert json.loads(path.read_text(encoding="utf-8"))["sessions"] == []
+
+    def test_corrupt_json_is_quarantined_and_app_still_boots(
+        self, tmp_path, caplog, monkeypatch
+    ):
+        path = tmp_path / "games.json"
+        path.write_text('{"sessions":[', encoding="utf-8")
+        caplog.set_level("ERROR", logger="roster_creator.game_sessions")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(ACTIVE_GAMES, "persistence_path", path)
+            assert ACTIVE_GAMES.load() == 0
+            with TestClient(app) as client:
+                response = client.get("/openapi.json")
+
+        quarantined_files = list(tmp_path.glob("games.corrupt.*.json"))
+        assert len(ACTIVE_GAMES) == 0
+        assert len(quarantined_files) == 1
+        assert not path.exists()
+        assert "Could not parse active game sessions" in caplog.text
+        assert response.status_code == 200
+
+    def test_start_and_join_http_responses_include_the_player_token(self):
+        with TestClient(app) as client:
+            response = client.post(
+                "/api/engine/start-game",
+                json={"roster_1": GUARD_ROSTER, "roster_2": GUARD_ROSTER},
+            )
+            assert response.status_code == 200
+            player_1 = response.json()
+
+            joined_response = client.post(
+                f"/api/engine/join-game/{player_1['join_code']}",
+                json={"display_name": "Ork Player"},
+            )
+            assert joined_response.status_code == 200
+            player_2 = joined_response.json()
+
+        assert player_1["player_id"] == 1
+        assert player_1["game_id"]
+        assert isinstance(player_1["player_token"], str) and player_1["player_token"]
+        assert player_2["player_id"] == 2
+        assert player_2["game_id"] == player_1["game_id"]
+        assert isinstance(player_2["player_token"], str) and player_2["player_token"]
+        assert player_2["player_token"] != player_1["player_token"]
 
     def test_each_game_gets_its_own_id(self):
         assert self.start()["game_id"] != self.start()["game_id"]
+
+    def test_player_names_are_saved_and_sent_when_each_player_joins(self):
+        created = api.start_engine_session(EngineStartGameRequest(
+            roster_1=GUARD_ROSTER,
+            roster_2=GUARD_ROSTER,
+            display_name="  Blayde  ",
+        ))
+
+        joined = api.join_engine_game(
+            created["join_code"],
+            api.EngineJoinGameRequest(display_name=" Ork Player "),
+        )
+
+        assert joined["player_names"] == {1: "Blayde", 2: "Ork Player"}
+        assert joined["game_state"]["display_names"] == {"1": "Blayde", "2": "Ork Player"}
 
     def test_join_code_assigns_player_two_and_returns_the_current_state(self):
         created = self.start()
@@ -146,6 +372,7 @@ class TestStartGame:
         assert joined["game_state"]["phase"] == created["game_state"]["phase"]
         assert joined["game_state"]["player_1_units"] == created["game_state"]["player_1_units"]
         assert joined["player_id"] == 2
+        assert joined["player_token"] == ACTIVE_GAMES.get(created["game_id"]).player_tokens[2]
         assert joined["player_2_joined"] is True
         assert ACTIVE_GAMES.get(created["game_id"]).player_2_joined is True
 
@@ -159,25 +386,35 @@ class TestStartGame:
         created = self.start()
 
         with TestClient(app) as client:
-            api.join_engine_game(created["join_code"])
-            with client.websocket_connect(f"/ws/game/{created['game_id']}/2") as player_2:
+            joined = api.join_engine_game(created["join_code"])
+            with client.websocket_connect(
+                f"/ws/game/{created['game_id']}/2?token={joined['player_token']}"
+            ) as player_2:
                 assert player_2.receive_json()["type"] == "snapshot"
                 with pytest.raises(HTTPException) as error:
                     api.join_engine_game(created["join_code"])
+            with client.websocket_connect(
+                f"/ws/game/{created['game_id']}/2?token={joined['player_token']}"
+            ) as reconnected_player_2:
+                assert reconnected_player_2.receive_json()["type"] == "snapshot"
 
         assert error.value.status_code == 409
 
     def test_configuring_game_keeps_the_existing_room_and_updates_its_state(self):
         created = self.start()
         request = api.EngineGameSetupRequest(
+            player_id=1,
             deployment_map="Hammer and Anvil",
             mission_mode="Matched Play",
         )
 
-        configured = api.configure_engine_game(created["game_id"], request)
+        configured = api.configure_engine_game(
+            created["game_id"],
+            request,
+            f"Bearer {ACTIVE_GAMES.get(created['game_id']).player_tokens[1]}",
+        )
 
         assert configured["game_id"] == created["game_id"]
-        assert configured["join_code"] == created["join_code"]
         assert configured["game_state"]["deployment_map"] == "Hammer and Anvil"
         assert stored(created["game_id"])["deployment_map"] == "Hammer and Anvil"
 
@@ -186,7 +423,9 @@ class TestStartGame:
         session = ACTIVE_GAMES.get(game_id)
 
         with TestClient(app) as client:
-            with client.websocket_connect(f"/ws/game/{game_id}/1") as player_1:
+            with client.websocket_connect(
+                f"/ws/game/{game_id}/1?token={session.player_tokens[1]}"
+            ) as player_1:
                 initial = player_1.receive_json()
                 assert initial["type"] == "snapshot"
                 assert initial["game_id"] == game_id
@@ -195,8 +434,13 @@ class TestStartGame:
                 joined = player_1.receive_json()
                 assert joined["type"] == "player_joined"
                 assert joined["player_2_joined"] is True
+                # Nobody gave a name, so Player 2 gets the default.
+                assert joined["player_names"]["2"] == "Player 2"
 
-                with client.websocket_connect(f"/ws/game/{game_id}/2") as player_2:
+                player_2_token = ACTIVE_GAMES.get(game_id).player_tokens[2]
+                with client.websocket_connect(
+                    f"/ws/game/{game_id}/2?token={player_2_token}"
+                ) as player_2:
                     assert player_2.receive_json()["type"] == "snapshot"
                     act(game_id, "start-charge")
 
@@ -206,8 +450,8 @@ class TestStartGame:
                     assert first_update["game_state"]["phase"] == "Charge"
                     assert second_update["game_state"]["phase"] == "Charge"
                 left = player_1.receive_json()
-                assert left["type"] == "player_left"
-                assert left["player_2_joined"] is False
+                assert left["type"] == "player_disconnected"
+                assert left["player_2_joined"] is True
 
     def test_editing_the_returned_state_does_not_change_the_server(self):
         body = self.start()
@@ -215,7 +459,12 @@ class TestStartGame:
         body["game_state"]["player_1_vp"] = 100
         body["game_state"]["player_2_units"].clear()
 
-        server = api.get_engine_game(body["game_id"])["game_state"]
+        session = ACTIVE_GAMES.get(body["game_id"])
+        server = api.get_engine_game(
+            body["game_id"],
+            player_id=1,
+            authorization=f"Bearer {session.player_tokens[1]}",
+        )["game_state"]
 
         assert server["player_1_cp"] == 0
         assert server["player_1_vp"] == 0
@@ -270,6 +519,150 @@ class TestStartGame:
         assert error.value.status_code == 422
 
 
+class TestDisplayNames:
+    def start(self, display_name: str | None = None) -> dict:
+        return api.start_engine_session(EngineStartGameRequest(
+            roster_1=GUARD_ROSTER,
+            roster_2=GUARD_ROSTER,
+            display_name=display_name,
+        ))
+
+    def join(self, created: dict, display_name: str | None = None) -> dict:
+        return api.join_engine_game(created["join_code"], api.EngineJoinGameRequest(display_name=display_name))
+
+    def rename(self, created: dict, player_id: int, display_name: str | None) -> dict:
+        token = ACTIVE_GAMES.get(created["game_id"]).player_tokens[player_id]
+        return api.update_engine_player_name(
+            created["game_id"],
+            api.EnginePlayerNameRequest(player_id=player_id, display_name=display_name),
+            f"Bearer {token}",
+        )
+
+    # --- Default naming -----------------------------------------------------
+
+    def test_players_without_a_name_are_called_player_1_and_player_2(self):
+        created = self.start()
+        joined = self.join(created)
+
+        assert created["player_names"][1] == "Player 1"
+        assert joined["player_names"] == {1: "Player 1", 2: "Player 2"}
+        assert joined["game_state"]["display_names"] == {"1": "Player 1", "2": "Player 2"}
+
+    @pytest.mark.parametrize("blank", ["", "   "])
+    def test_a_blank_name_counts_as_no_name(self, blank):
+        created = self.start(blank)
+
+        assert self.join(created, blank)["player_names"] == {1: "Player 1", 2: "Player 2"}
+
+    def test_names_are_stripped_and_saved_with_the_player(self):
+        created = self.start("  Blayde  ")
+        self.join(created, "\tWarboss Grukk ")
+
+        session = ACTIVE_GAMES.get(created["game_id"])
+        assert session.player_names == {1: "Blayde", 2: "Warboss Grukk"}
+        assert set(session.player_tokens) == {1, 2}
+
+    def test_names_longer_than_32_characters_are_refused(self):
+        with pytest.raises(ValidationError):
+            api.EngineJoinGameRequest(display_name="x" * 33)
+        # Whitespace is stripped before the length is checked.
+        assert api.EngineJoinGameRequest(display_name=f"  {'x' * 32}  ").display_name == "x" * 32
+
+    def test_renaming_to_nothing_restores_the_default(self):
+        created = self.start("Blayde")
+
+        assert self.rename(created, 1, None)["player_names"][1] == "Player 1"
+
+    # --- Duplicates ---------------------------------------------------------
+
+    def test_joining_with_the_hosts_name_is_refused_ignoring_case(self):
+        created = self.start("Blayde")
+
+        with pytest.raises(HTTPException) as error:
+            self.join(created, "  bLAYDE ")
+
+        assert error.value.status_code == 409
+        session = ACTIVE_GAMES.get(created["game_id"])
+        assert session.player_2_joined is False
+        assert 2 not in session.player_tokens
+
+    def test_renaming_to_the_other_players_name_is_refused(self):
+        created = self.start("Blayde")
+        self.join(created, "Warboss")
+
+        with pytest.raises(HTTPException) as error:
+            self.rename(created, 1, "WARBOSS")
+
+        assert error.value.status_code == 409
+        assert ACTIVE_GAMES.get(created["game_id"]).player_names[1] == "Blayde"
+
+    def test_configuring_the_game_with_a_taken_name_is_refused(self):
+        created = self.start("Blayde")
+        self.join(created, "Warboss")
+        token = ACTIVE_GAMES.get(created["game_id"]).player_tokens[1]
+
+        with pytest.raises(HTTPException) as error:
+            api.configure_engine_game(
+                created["game_id"],
+                api.EngineGameSetupRequest(
+                    player_id=1, display_name="warboss",
+                    deployment_map="Dawn of War", mission_mode="Matched Play",
+                ),
+                f"Bearer {token}",
+            )
+
+        assert error.value.status_code == 409
+
+    def test_a_player_may_keep_their_own_name_with_different_case(self):
+        created = self.start("Blayde")
+        self.join(created, "Warboss")
+
+        assert self.rename(created, 1, "BLAYDE")["player_names"][1] == "BLAYDE"
+
+    def test_the_duplicate_check_over_http_returns_409(self):
+        with TestClient(app) as client:
+            created = client.post(
+                "/api/engine/start-game",
+                json={"roster_1": GUARD_ROSTER, "roster_2": GUARD_ROSTER, "display_name": "Blayde"},
+            ).json()
+            response = client.post(
+                f"/api/engine/join-game/{created['join_code']}",
+                json={"display_name": "blayde"},
+            )
+
+        assert response.status_code == 409
+
+    # --- Broadcasts ---------------------------------------------------------
+
+    def test_both_names_are_in_the_game_state_every_client_receives(self):
+        created = self.start("Blayde")
+        game_id = created["game_id"]
+        session = ACTIVE_GAMES.get(game_id)
+        both = {"1": "Blayde", "2": "Warboss"}
+
+        with TestClient(app) as client:
+            with client.websocket_connect(f"/ws/game/{game_id}/1?token={session.player_tokens[1]}") as player_1:
+                assert player_1.receive_json()["game_state"]["display_names"] == {"1": "Blayde", "2": "Player 2"}
+
+                joined = self.join(created, "Warboss")
+                assert player_1.receive_json()["game_state"]["display_names"] == both
+
+                with client.websocket_connect(f"/ws/game/{game_id}/2?token={joined['player_token']}") as player_2:
+                    assert player_2.receive_json()["game_state"]["display_names"] == both
+
+                    self.rename(created, 2, "Warboss Grukk")
+                    renamed = {"1": "Blayde", "2": "Warboss Grukk"}
+                    for socket in (player_1, player_2):
+                        update = socket.receive_json()
+                        assert update["type"] == "state_update"
+                        assert update["game_state"]["display_names"] == renamed
+
+    def test_names_are_not_written_into_the_stored_rules_state(self):
+        created = self.start("Blayde")
+
+        assert "display_names" not in stored(created["game_id"])
+
+
 class TestPrimaryMissionGeneration:
     def test_open_play_draws_randomly_from_mission_table(self):
         mission_name = api.PRIMARY_MISSION_NAMES[0]
@@ -286,10 +679,10 @@ class TestPrimaryMissionGeneration:
         assert result["mission"]["desc"]
 
 
-class TestTheClientCannotSendState:
-    def test_request_body_only_accepts_a_game_id_and_action_data(self):
+class TestClientActionStateValidation:
+    def test_action_request_rejects_untrusted_game_state(self):
         with pytest.raises(ValidationError):
-            EngineActionRequest(game_id="x", action_data={}, game_state={"player_1_cp": 6})
+            EngineActionRequest(game_id="x", player_id=1, action_data={}, game_state={"player_1_cp": 6})
 
     def test_state_fields_in_action_data_are_rejected(self):
         game_id = shooting_game(phase="Deployment")
@@ -300,6 +693,92 @@ class TestTheClientCannotSendState:
         assert "player_1_cp" in error.detail
         assert stored(game_id)["player_1_cp"] == 0
 
+
+class TestMultiplayerSecurity:
+    def test_player_two_cannot_move_a_player_one_unit(self):
+        game_id = shooting_game(phase="Movement")
+        session = ACTIVE_GAMES.get(game_id)
+
+        with TestClient(app) as client:
+            response = client.post(
+                "/api/engine/move-unit",
+                headers={"Authorization": f"Bearer {session.player_tokens[2]}"},
+                json={
+                    "game_id": game_id,
+                    "player_id": 2,
+                    "action_data": {"unit_id": "shooter", "x": 12, "y": 10},
+                },
+            )
+
+        assert response.status_code == 403
+        assert stored_unit(game_id, "shooter")["x"] == 10
+
+    def test_actions_require_a_valid_player_token(self):
+        game_id = shooting_game()
+
+        with TestClient(app) as client:
+            response = client.post(
+                "/api/engine/start-charge",
+                json={"game_id": game_id, "player_id": 1, "action_data": {}},
+            )
+
+        assert response.status_code == 401
+
+    def test_websocket_broadcast_hides_opponent_cards_and_reserves(self):
+        game_id = new_game(
+            [make_unit("friendly", 1, x=10)],
+            [make_unit("reserve", 2, x=20, is_deployed=False, is_in_reserves=True)],
+        )
+        session = ACTIVE_GAMES.get(game_id)
+        player_1_secret = {
+            "id": "p1-secret",
+            "name": "Player One Secret",
+            "description": "p1",
+            "vp_value": 5,
+            "condition_type": "destroy_unit",
+        }
+        player_2_secret = {
+            "id": "p2-secret",
+            "name": "Player Two Secret",
+            "description": "p2",
+            "vp_value": 5,
+            "condition_type": "destroy_character",
+        }
+        session.state["player_1_secondary_hand"] = [player_1_secret]
+        session.state["player_2_secondary_hand"] = [player_2_secret]
+        session.state["secondary_hand"] = [player_1_secret]
+
+        with TestClient(app) as client:
+            with client.websocket_connect(
+                f"/ws/game/{game_id}/1?token={session.player_tokens[1]}"
+            ) as player_1:
+                with client.websocket_connect(
+                    f"/ws/game/{game_id}/2?token={session.player_tokens[2]}"
+                ) as player_2:
+                    player_1.receive_json()
+                    player_2.receive_json()
+                    api.respond(
+                        session,
+                        extras={"drawn_secondaries": [player_2_secret]},
+                        player_id=2,
+                        private_fields={"drawn_secondaries": 2},
+                    )
+                    player_1_update = player_1.receive_json()
+                    player_2_update = player_2.receive_json()
+
+        player_1_state = player_1_update["game_state"]
+        player_2_state = player_2_update["game_state"]
+        assert "Player Two Secret" not in str(player_1_update)
+        assert "drawn_secondaries" not in player_1_update
+        assert player_2_update["drawn_secondaries"][0]["id"] == "p2-secret"
+        assert player_1_state["player_2_secondary_hand"][0]["name"] == "[HIDDEN]"
+        assert player_1_state["player_2_units"] == []
+        assert player_1_state["player_1_secondary_hand"][0]["name"] == "Player One Secret"
+        assert player_2_state["player_2_secondary_hand"][0]["name"] == "Player Two Secret"
+        assert player_2_state["player_2_units"][0]["instance_id"] == "reserve"
+
+
+class TestTheClientCannotSendState:
     @pytest.mark.parametrize("field", ["phase", "active_player", "player_1_units", "winner"])
     def test_actions_without_parameters_reject_any_field(self, field):
         game_id = shooting_game()
@@ -483,7 +962,8 @@ class TestSecondaryMissions:
 
         next_player = act(game_id, "end-turn")["game_state"]
         assert next_player["active_player"] == 2
-        assert next_player["secondary_hand"] == []
+        assert next_player["secondary_hand"] == player_1_draw
+        assert next_player["player_2_secondary_hand"] == []
 
         player_2_draw = act(game_id, "draw-secondary-missions")["drawn_secondaries"]
 
@@ -520,7 +1000,7 @@ class TestSecondaryMissions:
         assert body["game_state"]["player_1_vp"] == 5
         assert body["game_state"]["player_1_secondary_hand"] == []
         assert body["game_state"]["secondary_hand"] == []
-        assert body["game_state"]["secondary_discard_pile"] == [card]
+        assert stored(game_id)["secondary_discard_pile"] == [card]
         assert body["secondary_objectives_completed"] == [{
             "id": "bring-it-down",
             "name": "Bring It Down",
@@ -782,7 +1262,7 @@ class TestTheClientCannotFakeDamage:
         assert body["target_destroyed"] is False
         assert stored_unit(game_id, "target")["current_wounds"] == 10
         returned = {key: value for key, value in body["game_state"].items() if key in api.STATE_FIELDS}
-        assert returned == stored(game_id)
+        assert returned == api.project_game_state(stored(game_id), 1)
 
     def test_forged_dice_cannot_be_sent_with_the_attack(self):
         game_id = shooting_game()
@@ -801,7 +1281,7 @@ class TestTheClientCannotFakeDamage:
         doctored = {**stored(game_id), "player_2_units": []}
 
         with pytest.raises(ValidationError):
-            EngineActionRequest(game_id=game_id, action_data={}, game_state=doctored)
+            EngineActionRequest(game_id=game_id, player_id=1, action_data={}, game_state=doctored)
         assert stored_unit(game_id, "target")["current_wounds"] == 10
 
     def test_damage_cannot_be_applied_twice(self):

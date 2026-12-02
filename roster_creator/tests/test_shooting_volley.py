@@ -5,6 +5,7 @@ from unittest.mock import patch
 import pytest
 from fastapi import HTTPException
 
+import roster_creator.api as api
 from roster_creator.api import (
     ACTIVE_GAMES,
     EngineActionRequest,
@@ -27,13 +28,26 @@ ENDPOINTS = {route.path: route.endpoint for route in app.routes if hasattr(route
 
 @pytest.fixture(autouse=True)
 def clear_games():
+    persistence_path = ACTIVE_GAMES.persistence_path
+    ACTIVE_GAMES.persistence_path = None
     ACTIVE_GAMES.clear()
     yield
     ACTIVE_GAMES.clear()
+    ACTIVE_GAMES.persistence_path = persistence_path
 
 
 def act(game_id: str, action: str, **action_data) -> dict:
-    return ENDPOINTS[f"/api/engine/{action}"](EngineActionRequest(game_id=game_id, action_data=action_data))
+    session = ACTIVE_GAMES.get(game_id)
+    actor_id = action_data.get("attacker_id") or action_data.get("unit_id")
+    actor = next(
+        (unit for unit in [*session.state["player_1_units"], *session.state["player_2_units"]]
+         if unit.get("instance_id") == actor_id),
+        None,
+    )
+    player_id = int(actor["team"]) if actor is not None else int(session.state.get("active_player", 1))
+    request = EngineActionRequest(game_id=game_id, player_id=player_id, action_data=action_data)
+    api.authenticated_engine_action(request, f"Bearer {session.player_tokens[player_id]}")
+    return ENDPOINTS[f"/api/engine/{action}"](request)
 
 
 def make_unit(instance_id: str, team: int, x: float, **overrides) -> BoardUnit:
@@ -69,7 +83,10 @@ def new_game(attacker: BoardUnit, target: BoardUnit | None = None, **overrides) 
         player_2_units=[asdict(target)],
         **overrides,
     ).model_dump()
-    return ACTIVE_GAMES.create(state, {1: "astra-militarum", 2: "orks"}).game_id
+    session = ACTIVE_GAMES.create(state, {1: "astra-militarum", 2: "orks"})
+    session.issue_player_token(2)
+    session.player_2_joined = True
+    return session.game_id
 
 
 def shoot(game_id: str, roll: int | None = None) -> dict:

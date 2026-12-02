@@ -19,6 +19,25 @@ import {
   UNIT_CENTER_OFFSET_PIXELS,
 } from '../constants/gameBoard';
 import { getClosestModelDistance, hasLineOfSight, isWithinEngagementRange } from '../utils/lineOfSight';
+import CopyJoinCodeButton from '../components/CopyJoinCodeButton';
+import {
+  ACTIVE_GAME_SESSION_KEY,
+  checkSavedSession,
+  isAbortError,
+  loadSavedGameSession,
+  saveGameSession,
+  type SavedGameSession,
+  type SessionStorages,
+} from '../utils/sessionResume';
+import {
+  RESYNC_TOAST,
+  StaleViewError,
+  acceptVersion,
+  applyServerMessage,
+  readStaleConflict,
+  readStateVersion,
+  resyncFromConflict,
+} from '../utils/stateVersion';
 
 const API_URL = import.meta.env.VITE_API_URL;
 const GameBoard3D = lazy(() => import('../components/GameBoard3D'));
@@ -294,6 +313,8 @@ export type GameState = {
   synaptic_imperative: string | null;
   aura_log?: Array<{ aura: string; unit_id: string; unit_name: string; healed: number; new_wounds: number }>;
   coherency_log?: string[];
+  // Both players' names, keyed "1" and "2". Added by the server to every state it sends.
+  display_names?: Record<string, string>;
   cult_ambush_log?: Array<{ unit_id: string; unit_name: string; roll: number }>;
   teleport_assault_available: boolean;
   miracle_dice_pool: number[];
@@ -411,8 +432,40 @@ type EngineResponse = {
   game_state: GameState;
   join_code?: string;
   player_id?: number;
+  player_token?: string;
   player_2_joined?: boolean;
+  game_configured?: boolean;
+  player_names?: Record<string, string>;
+  roll_off?: { p1: number; p2: number; winner: number | null } | null;
+  deployment_order_chosen?: boolean;
 };
+
+// The saved session lives in sessionStorage (pointer) and localStorage (token).
+const browserStorages = (): SessionStorages => ({
+  session: window.sessionStorage,
+  tokens: window.localStorage,
+});
+
+/**
+ * Swap this player's token for a fresh one. The server stops accepting the old token
+ * at once, so the caller must store the returned one (startSession does).
+ */
+async function requestTokenRotation(gameId: string, token: string, signal?: AbortSignal): Promise<string> {
+  const response = await fetch(
+    `${API_URL}/api/engine/games/${encodeURIComponent(gameId)}/rotate-token`,
+    { method: 'POST', headers: { Authorization: `Bearer ${token}` }, signal },
+  );
+  const body: unknown = await response.json().catch(() => null);
+  if (!response.ok || !isRecord(body) || typeof body.player_token !== 'string' || !body.player_token) {
+    throw new Error(getErrorDetail(body, `Token rotation failed with status ${response.status}.`));
+  }
+  return body.player_token;
+}
+
+// WebSocket close codes sent by the server.
+const WS_CLOSE_AUTH_FAILED = 4001;
+const WS_CLOSE_TOKEN_ROTATED = 4002;
+const WS_CLOSE_REPLACED = 4003;
 
 function isEngineResponse(value: unknown): value is EngineResponse {
   return typeof value === 'object'
@@ -426,6 +479,7 @@ function isEngineResponse(value: unknown): value is EngineResponse {
 function getErrorDetail(body: unknown, fallback: string) {
   if (typeof body !== 'object' || body === null || !('detail' in body)) return fallback;
   const { detail } = body as { detail: unknown };
+  if (isRecord(detail)) return typeof detail.message === 'string' ? detail.message : fallback;
   if (Array.isArray(detail)) {
     return detail
       .map(item => (typeof item === 'object' && item !== null && 'msg' in item ? String(item.msg) : String(item)))
@@ -700,6 +754,13 @@ function getEngagedEnemyIds(unit: EngagementUnit, allUnits: EngagementUnit[]) {
     .map(other => other.instance_id);
 }
 
+/** "BLAYDE (PLAYER 1)", or just "PLAYER 1" before names have arrived. */
+function playerLabel(state: { display_names?: Record<string, string> } | null, playerId: number | undefined) {
+  if (playerId === undefined) return 'PLAYER';
+  const name = state?.display_names?.[String(playerId)];
+  return name ? `${name.toUpperCase()} (PLAYER ${playerId})` : `PLAYER ${playerId}`;
+}
+
 function pluralize(count: number, singular: string) {
   const suffix = singular === singular.toUpperCase() ? 'S' : 's';
   return `${count} ${count === 1 ? singular : `${singular}${suffix}`}`;
@@ -718,26 +779,172 @@ export default function GameBoard() {
   const [gameState, setGameState] = useState<GameState | null>(null);
   const [gameId, setGameId] = useState<string | null>(null);
   const [playerId, setPlayerId] = useState<1 | 2>(1);
+  const [playerToken, setPlayerToken] = useState<string | null>(null);
+  const [displayName, setDisplayName] = useState(
+    () => localStorage.getItem('40ksim_display_name') ?? '',
+  );
+  const [playerNames, setPlayerNames] = useState<Record<1 | 2, string>>({
+    1: 'Player 1',
+    2: 'Player 2',
+  });
   const [joinCode, setJoinCode] = useState('');
   const [joinCodeInput, setJoinCodeInput] = useState('');
+  // Blank on purpose: someone joining in the host's browser should not reuse the host's name.
+  const [joinDisplayName, setJoinDisplayName] = useState('');
   const [player2Joined, setPlayer2Joined] = useState(false);
   const [isJoiningGame, setIsJoiningGame] = useState(false);
   const [joinError, setJoinError] = useState<string | null>(null);
-  const [webSocketStatus, setWebSocketStatus] = useState<'disconnected' | 'connecting' | 'connected'>('disconnected');
+  const [lobbyToast, setLobbyToast] = useState<string | null>(null);
+  const [webSocketStatus, setWebSocketStatus] = useState<'disconnected' | 'connecting' | 'connected' | 'reconnecting' | 'closed'>('disconnected');
+  // True from load until a saved session's WebSocket is open again.
+  const [isResuming, setIsResuming] = useState(() => {
+    try {
+      return window.sessionStorage.getItem(ACTIVE_GAME_SESSION_KEY) !== null;
+    } catch {
+      return false;
+    }
+  });
+  // Shown when a saved session turned out to be expired (401/404) and was cleared.
+  const [sessionNotice, setSessionNotice] = useState<string | null>(null);
   // Async handlers read the id from here so they never send an outdated one.
   const gameIdRef = useRef<string | null>(null);
+  const playerIdRef = useRef<1 | 2>(1);
+  const playerTokenRef = useRef<string | null>(null);
+  const player2JoinedRef = useRef(false);
   const gameSocketRef = useRef<WebSocket | null>(null);
+  // lastSeenVersion: the newest state_version applied. Server messages that are not
+  // newer are dropped, and every action is sent with it as client_view_version.
+  const lastSeenVersionRef = useRef(0);
 
-  function startSession(body: unknown, fallback: string) {
+  /**
+   * Apply a server message's game_state if its state_version is newer than what is
+   * shown (see utils/stateVersion). Returns false, and logs, if it was dropped.
+   */
+  function applyVersionedState(message: unknown, source: string): boolean {
+    const previous = lastSeenVersionRef.current;
+    const { accepted, view } = applyServerMessage<GameState>({ lastSeen: previous, state: null }, message);
+    if (!accepted) {
+      console.debug(`Dropped ${source} at state_version ${readStateVersion(message)}; already showing ${previous}.`);
+      return false;
+    }
+    lastSeenVersionRef.current = view.lastSeen;
+    if (view.state) setGameState(view.state);
+    return true;
+  }
+
+  /** Apply the player names and Player 2 status carried by a server message. */
+  function applyRoomInfo(body: { player_names?: unknown; player_2_joined?: unknown }) {
+    if (isRecord(body.player_names)) {
+      const names = body.player_names;
+      setPlayerNames({
+        1: typeof names['1'] === 'string' ? names['1'] : 'Player 1',
+        2: typeof names['2'] === 'string' ? names['2'] : 'Player 2',
+      });
+    }
+    if (typeof body.player_2_joined === 'boolean') {
+      player2JoinedRef.current = body.player_2_joined;
+      setPlayer2Joined(body.player_2_joined);
+    }
+  }
+
+  function startSession(
+    body: unknown,
+    fallback: string,
+    options: { token?: string; joinCode?: string; started?: boolean } = {},
+  ) {
     if (!isEngineResponse(body)) throw new Error(getErrorDetail(body, fallback));
+    if (body.player_id !== 1 && body.player_id !== 2) {
+      throw new Error('The server response did not identify this player. Reload the backend and try again.');
+    }
+    const resolvedPlayerId = body.player_id;
+    const responseToken = typeof body.player_token === 'string' && body.player_token.trim()
+      ? body.player_token
+      : undefined;
+    const token = responseToken ?? options.token;
+    if (!token) {
+      throw new Error('The server did not provide a player token. Reload the backend and try again.');
+    }
     gameIdRef.current = body.game_id;
+    playerIdRef.current = resolvedPlayerId;
+    playerTokenRef.current = token;
+    // A new or resumed session starts counting from the server's current version.
+    lastSeenVersionRef.current = readStateVersion(body) ?? 0;
     setGameId(body.game_id);
     setGameState(body.game_state);
-    if (typeof body.join_code === 'string') setJoinCode(body.join_code);
-    if (typeof body.player_id === 'number') setPlayerId(body.player_id === 2 ? 2 : 1);
-    if (typeof body.player_2_joined === 'boolean') setPlayer2Joined(body.player_2_joined);
+    setPlayerToken(token);
+    setPlayerId(resolvedPlayerId);
+    const resolvedNames: Record<1 | 2, string> = {
+      1: body.player_names?.['1'] ?? 'Player 1',
+      2: body.player_names?.['2'] ?? 'Player 2',
+    };
+    setPlayerNames(resolvedNames);
+    setDisplayName(resolvedNames[resolvedPlayerId]);
+    const resolvedJoinCode = body.join_code ?? options.joinCode ?? '';
+    setJoinCode(resolvedJoinCode);
+    if (typeof body.player_2_joined === 'boolean') {
+      player2JoinedRef.current = body.player_2_joined;
+      setPlayer2Joined(body.player_2_joined);
+    }
+    saveGameSession(browserStorages(), {
+      game_id: body.game_id,
+      player_id: resolvedPlayerId,
+      join_code: resolvedJoinCode,
+      token,
+      started: options.started ?? true,
+    });
     return body.game_state;
   }
+
+  async function saveDisplayName() {
+    // Blank means "no name": the server then uses "Player 1" / "Player 2".
+    const typedName = displayName.trim();
+    const currentName = playerNames[playerIdRef.current];
+    const currentGameId = gameIdRef.current;
+    const token = playerTokenRef.current;
+    if (!currentGameId || !token || (typedName || null) === currentName) {
+      setDisplayName(typedName || currentName);
+      return;
+    }
+
+    try {
+      const response = await fetch(
+        `${API_URL}/api/engine/player-name/${encodeURIComponent(currentGameId)}`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            player_id: playerIdRef.current,
+            display_name: typedName || null,
+          }),
+        },
+      );
+      const body: unknown = await response.json().catch(() => null);
+      if (!response.ok || !isEngineResponse(body)) {
+        throw new Error(getErrorDetail(body, `Name update failed with status ${response.status}.`));
+      }
+      const savedName = body.player_names?.[String(playerIdRef.current)] ?? typedName;
+      // Shown already if a newer broadcast got here first.
+      const decision = acceptVersion(lastSeenVersionRef.current, body);
+      lastSeenVersionRef.current = decision.lastSeen;
+      if (body.player_names && decision.accepted) {
+        setPlayerNames({
+          1: body.player_names['1'] ?? 'Player 1',
+          2: body.player_names['2'] ?? 'Player 2',
+        });
+      }
+      setDisplayName(savedName);
+      if (typedName) localStorage.setItem('40ksim_display_name', typedName);
+    } catch (requestError) {
+      console.error('Failed to update player display name', requestError);
+      // A refused name (for example, the other player's) leaves the old one in place.
+      setDisplayName(currentName);
+      if (!(requestError instanceof StaleViewError)) setError(requestError instanceof Error ? requestError.message : 'Could not update display name.');
+    }
+  }
+
 
   /** Ask the server to perform an action. The client never sends game state. */
   async function engineAction<Extra extends object = object>(
@@ -746,16 +953,41 @@ export default function GameBoard() {
   ): Promise<EngineResponse & Extra> {
     const currentGameId = gameIdRef.current;
     if (!currentGameId) throw new Error('No game is running. Reload the page to start a new game.');
+    const token = playerTokenRef.current;
+    if (!token) throw new Error('This game session has no player token. Rejoin the game to continue.');
     const response = await fetch(`${API_URL}/api/engine/${action}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ game_id: currentGameId, action_data: actionData }),
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        game_id: currentGameId,
+        player_id: playerIdRef.current,
+        action_data: actionData,
+        // The version this action was decided against; the server refuses it if stale.
+        client_view_version: lastSeenVersionRef.current,
+      }),
     });
     const body: unknown = await response.json().catch(() => null);
+    const stale = readStaleConflict(response.status, body);
+    if (stale) {
+      // Someone else changed the game first. Show the current state and let the player
+      // decide again rather than replaying an action chosen against the old board.
+      // (Throws, leaving everything as it was, if the 409 carries no state.)
+      const resynced = resyncFromConflict<GameState>({ lastSeen: lastSeenVersionRef.current, state: null }, body);
+      lastSeenVersionRef.current = resynced.lastSeen;
+      if (resynced.state) setGameState(resynced.state);
+      applyRoomInfo(stale);
+      setLobbyToast(RESYNC_TOAST);
+      // Callers stop here; they leave this error out of their error messages.
+      throw new StaleViewError();
+    }
     if (!response.ok || !isEngineResponse(body)) {
       throw new Error(getErrorDetail(body, `The ${action} action failed with status ${response.status}.`));
     }
-    setGameState(body.game_state);
+    // The same update may already have arrived over the WebSocket, or a newer one.
+    applyVersionedState(body, `${action} reply`);
     return body as EngineResponse & Extra;
   }
   const [showSetup, setShowSetup] = useState(true);
@@ -1082,7 +1314,7 @@ export default function GameBoard() {
         );
       }
     } catch (requestError) {
-      setSecondaryActionError(requestError instanceof Error ? requestError.message : 'Could not draw secondary missions.');
+      if (!(requestError instanceof StaleViewError)) setSecondaryActionError(requestError instanceof Error ? requestError.message : 'Could not draw secondary missions.');
     } finally {
       setIsDrawingSecondaries(false);
     }
@@ -1143,7 +1375,7 @@ export default function GameBoard() {
       if (missionId) setViewedBriefingItem({ type: 'mission', id: missionId });
     } catch (requestError) {
       console.error('Failed to generate primary mission', requestError);
-      setError(requestError instanceof Error ? requestError.message : 'Could not generate primary mission.');
+      if (!(requestError instanceof StaleViewError)) setError(requestError instanceof Error ? requestError.message : 'Could not generate primary mission.');
     } finally {
       setIsDrawingPrimaryMission(false);
     }
@@ -1161,12 +1393,19 @@ export default function GameBoard() {
     setError(null);
     try {
       const currentGameId = gameIdRef.current;
+      const currentToken = playerTokenRef.current;
+      if (!currentToken) throw new Error('This game session has no player token. Rejoin the game to continue.');
       const response = await fetch(
         `${API_URL}/api/engine/configure-game/${encodeURIComponent(currentGameId)}`,
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${currentToken}`,
+          },
           body: JSON.stringify({
+            player_id: playerIdRef.current,
+            display_name: displayName.trim() || null,
             deployment_map: selectedDeploymentMap,
             mission_mode: missionMode,
             primary_mission: missionMode === 'Open Play' ? selectedMission : null,
@@ -1178,16 +1417,29 @@ export default function GameBoard() {
         throw new Error(getErrorDetail(body, `Game setup failed with status ${response.status}.`));
       }
 
-      setGameState(body.game_state);
+      applyVersionedState(body, 'configure-game reply');
+      if (body.player_names) {
+        setPlayerNames({
+          1: body.player_names['1'] ?? 'Player 1',
+          2: body.player_names['2'] ?? 'Player 2',
+        });
+      }
       setRollOffState(null);
       setShowSetup(false);
       setShowRollOffModal(true);
+      saveGameSession(browserStorages(), {
+        game_id: currentGameId,
+        player_id: playerIdRef.current,
+        join_code: joinCode,
+        token: currentToken,
+        started: true,
+      });
       setDeploymentUnit(null);
       setActiveDoctrine(null);
       setHasUsedWaagh(false);
     } catch (requestError) {
       console.error('Failed to begin deployment', requestError);
-      setError(requestError instanceof Error ? requestError.message : 'Could not begin deployment.');
+      if (!(requestError instanceof StaleViewError)) setError(requestError instanceof Error ? requestError.message : 'Could not begin deployment.');
     } finally {
       setIsStartingDeployment(false);
     }
@@ -1202,15 +1454,23 @@ export default function GameBoard() {
     try {
       const response = await fetch(
         `${API_URL}/api/engine/join-game/${encodeURIComponent(code)}`,
-        { method: 'POST' },
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            display_name: joinDisplayName.trim() || null,
+          }),
+        },
       );
       const body: unknown = await response.json().catch(() => null);
       if (!response.ok || !isEngineResponse(body) || body.player_id !== 2) {
         throw new Error(getErrorDetail(body, `Could not join the game (status ${response.status}).`));
       }
 
-      const joinedState = startSession(body, 'Join game returned no game.');
-      setPlayerId(2);
+      const joinedState = startSession(body, 'Join game returned no game.', {
+        joinCode: code,
+        started: true,
+      });
       setPlayer2Joined(true);
       setSelectedMission(joinedState.primary_mission);
       setSelectedPlayer2Mission(joinedState.player_2_primary_mission);
@@ -1249,6 +1509,13 @@ export default function GameBoard() {
   }, [stratagemToast]);
 
   useEffect(() => {
+    if (!lobbyToast) return;
+    const timerId = window.setTimeout(() => setLobbyToast(null), 4200);
+    return () => window.clearTimeout(timerId);
+  }, [lobbyToast]);
+
+
+  useEffect(() => {
     if (!secondaryToast) return;
     const timerId = window.setTimeout(() => setSecondaryToast(null), 3200);
     return () => window.clearTimeout(timerId);
@@ -1257,8 +1524,12 @@ export default function GameBoard() {
   useEffect(() => {
     const controller = new AbortController();
     let playerRoster: EngineRosterPayload;
+    let savedSession: SavedGameSession | null;
+    let retryTimer: number | undefined;
+    let retryAttempt = 0;
 
     try {
+      savedSession = loadSavedGameSession(browserStorages());
       const savedRoster = localStorage.getItem('active_game_roster');
       if (savedRoster === null) {
         playerRoster = demoRoster1;
@@ -1274,129 +1545,270 @@ export default function GameBoard() {
       startTransition(() => {
         setError(loadError instanceof Error ? loadError.message : 'Could not load the active game roster.');
         setLoading(false);
+        setIsResuming(false);
       });
       return () => controller.abort();
     }
 
     startTransition(() => setPlayerRoster(playerRoster));
-    Promise.all([
-      fetch(`${API_URL}/api/engine/start-game`, {
+
+    /** The server could not be reached; try again later without forgetting anything. */
+    class TransientLoadError extends Error {}
+
+    const fetchGame = async (): Promise<Response> => {
+      if (savedSession) {
+        // 1. Is the saved session still good? Only a 401 or 404 clears it.
+        const check = await checkSavedSession(savedSession, {
+          apiUrl: API_URL,
+          storages: browserStorages(),
+          fetch: (input, init) => fetch(input, init),
+          signal: controller.signal,
+        });
+        if (check.kind === 'unreachable') {
+          throw new TransientLoadError('Could not reach the game server.', { cause: check.error });
+        }
+        if (check.kind === 'expired') {
+          // The saved session is gone: start a fresh game so the join form is right here.
+          setSessionNotice(check.message);
+          setIsResuming(false);
+          savedSession = null;
+        } else {
+          savedSession = { ...savedSession, player_id: check.me.player_id, join_code: check.me.join_code };
+        }
+      }
+      if (savedSession) {
+        // 2. Load the game the session belongs to.
+        return fetch(
+          `${API_URL}/api/engine/games/${encodeURIComponent(savedSession.game_id)}`
+            + `?player_id=${savedSession.player_id}`,
+          { headers: { Authorization: `Bearer ${savedSession.token}` }, signal: controller.signal },
+        );
+      }
+      return fetch(`${API_URL}/api/engine/start-game`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           roster_1: playerRoster,
           roster_2: PRESET_ORK_ROSTER,
+          display_name: displayName.trim() || null,
           mission_mode: 'Matched Play',
         }),
         signal: controller.signal,
-      }),
-      fetch(`${API_URL}/api/engine/mission-data`, {
-        signal: controller.signal,
-      }),
-      fetch(`${API_URL}/api/engine/faction-rules`, {
-        signal: controller.signal,
-      }),
-    ])
-      .then(async ([gameResponse, missionResponse, factionRulesResponse]) => {
-        const gameBody: unknown = await gameResponse.json().catch(() => null);
-        if (!gameResponse.ok) {
-          throw new Error(getErrorDetail(gameBody, `Game setup failed with status ${gameResponse.status}.`));
-        }
-        if (!missionResponse.ok) {
-          throw new Error(`Mission data failed to load with status ${missionResponse.status}.`);
-        }
-        if (!factionRulesResponse.ok) {
-          throw new Error(`Faction rules failed to load with status ${factionRulesResponse.status}.`);
-        }
-
-        const [loadedMissionData, loadedFactionRules] = await Promise.all([
-          missionResponse.json() as Promise<MissionData>,
-          factionRulesResponse.json() as Promise<Record<string, FactionRule>>,
-        ]);
-        if (!isEngineResponse(gameBody)) throw new Error('Game setup returned no game.');
-        const initialState = gameBody.game_state;
-        gameIdRef.current = gameBody.game_id;
-        setGameId(gameBody.game_id);
-        setGameState(initialState);
-        setJoinCode(gameBody.join_code ?? '');
-        setPlayerId(1);
-        setPlayer2Joined(gameBody.player_2_joined === true);
-        setMissionData(loadedMissionData);
-        setFactionRules(loadedFactionRules);
-        setSelectedMission(initialState.primary_mission);
-        setSelectedPlayer2Mission(initialState.player_2_primary_mission);
-        setMissionMode(initialState.mission_mode);
-        setSelectedDeploymentMap(initialState.deployment_map);
-        const selectedMissionId = Object.entries(loadedMissionData.primary)
-          .find(([, mission]) => mission.name === initialState.primary_mission)?.[0];
-        if (selectedMissionId) {
-          setViewedBriefingItem({ type: 'mission', id: selectedMissionId });
-        }
-      })
-      .catch(fetchError => {
-        if (fetchError instanceof DOMException && fetchError.name === 'AbortError') return;
-        console.error('Failed to initialize game board', fetchError);
-        setError(fetchError instanceof Error ? fetchError.message : 'Could not initialize the game board.');
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setLoading(false);
       });
+    };
 
-    return () => controller.abort();
+    const load = async () => {
+      const resuming = savedSession !== null;
+      let responses: [Response, Response, Response];
+      try {
+        responses = await Promise.all([
+          fetchGame(),
+          fetch(`${API_URL}/api/engine/mission-data`, { signal: controller.signal }),
+          fetch(`${API_URL}/api/engine/faction-rules`, { signal: controller.signal }),
+        ]);
+      } catch (error) {
+        // fetch rejects (TypeError) only when the request never got an answer.
+        if (resuming && error instanceof TypeError) {
+          throw new TransientLoadError('Could not reach the game server.', { cause: error });
+        }
+        throw error;
+      }
+      const [gameResponse, missionResponse, factionRulesResponse] = responses;
+      const gameBody: unknown = await gameResponse.json().catch(() => null);
+      if (!gameResponse.ok) {
+        if (savedSession && gameResponse.status >= 500) {
+          throw new TransientLoadError(`The game server answered ${gameResponse.status}.`);
+        }
+        throw new Error(getErrorDetail(gameBody, `Game setup failed with status ${gameResponse.status}.`));
+      }
+      if (!missionResponse.ok) {
+        throw new Error(`Mission data failed to load with status ${missionResponse.status}.`);
+      }
+      if (!factionRulesResponse.ok) {
+        throw new Error(`Faction rules failed to load with status ${factionRulesResponse.status}.`);
+      }
+
+      const [loadedMissionData, loadedFactionRules] = await Promise.all([
+        missionResponse.json() as Promise<MissionData>,
+        factionRulesResponse.json() as Promise<Record<string, FactionRule>>,
+      ]);
+      if (!isEngineResponse(gameBody)) throw new Error('Game setup returned no game.');
+      const initialState = gameBody.game_state;
+      // A resumed game swaps the stored token for a fresh one, so a token copied out
+      // of localStorage stops working once the page is reloaded.
+      let resumedToken = savedSession?.token;
+      if (savedSession) {
+        try {
+          resumedToken = await requestTokenRotation(savedSession.game_id, savedSession.token, controller.signal);
+        } catch (rotationError) {
+          if (isAbortError(rotationError)) throw rotationError;
+          // The old token is still valid if rotation failed, so carry on with it.
+          console.warn('Could not rotate the player token; keeping the current one.', rotationError);
+        }
+      }
+      startSession(gameBody, 'Game setup returned no game.', {
+        token: resumedToken,
+        joinCode: savedSession?.join_code,
+        started: savedSession?.started ?? false,
+      });
+      // A resumed player goes straight to the board, unless the host had not finished setup.
+      setShowSetup(savedSession ? savedSession.player_id === 1 && !savedSession.started : true);
+      setRollOffState(gameBody.roll_off ?? null);
+      setShowRollOffModal(
+        savedSession !== null
+        && gameBody.game_configured === true
+        && gameBody.deployment_order_chosen !== true,
+      );
+      setPlayer2Joined(gameBody.player_2_joined === true);
+      setMissionData(loadedMissionData);
+      setFactionRules(loadedFactionRules);
+      setSelectedMission(initialState.primary_mission);
+      setSelectedPlayer2Mission(initialState.player_2_primary_mission);
+      setMissionMode(initialState.mission_mode);
+      setSelectedDeploymentMap(initialState.deployment_map);
+      const selectedMissionId = Object.entries(loadedMissionData.primary)
+        .find(([, mission]) => mission.name === initialState.primary_mission)?.[0];
+      if (selectedMissionId) {
+        setViewedBriefingItem({ type: 'mission', id: selectedMissionId });
+      }
+      // The "Reconnecting…" banner stays up until the WebSocket opens.
+    };
+
+    const attempt = () => {
+      load()
+        .then(() => {
+          if (!controller.signal.aborted) setLoading(false);
+        })
+        .catch(loadError => {
+          if (isAbortError(loadError) || controller.signal.aborted) return;
+          if (loadError instanceof TransientLoadError) {
+            // Keep the saved session and the banner; try again with a growing delay.
+            console.warn('Resuming the saved game failed; retrying.', loadError);
+            retryAttempt += 1;
+            retryTimer = window.setTimeout(attempt, Math.min(1000 * (2 ** retryAttempt), 15000));
+            return;
+          }
+          console.error('Failed to initialize game board', loadError);
+          setError(loadError instanceof Error ? loadError.message : 'Could not initialize the game board.');
+          setIsResuming(false);
+          setLoading(false);
+        });
+    };
+    attempt();
+
+    return () => {
+      controller.abort();
+      if (retryTimer !== undefined) window.clearTimeout(retryTimer);
+    };
   }, []);
 
   useEffect(() => {
-    if (!gameId) return;
+    if (!gameId || !playerToken) return;
 
-    let socket: WebSocket;
-    try {
-      const base = new URL(API_URL || 'http://localhost:8000', window.location.href);
-      base.protocol = base.protocol === 'https:' ? 'wss:' : 'ws:';
-      socket = new WebSocket(
-        new URL(
+    let socket: WebSocket | null = null;
+    let reconnectTimer: number | undefined;
+    let reconnectAttempt = 0;
+    let disposed = false;
+    const connect = () => {
+      if (disposed) return;
+      setWebSocketStatus(reconnectAttempt === 0 ? 'connecting' : 'reconnecting');
+      try {
+        const base = new URL(API_URL || 'http://localhost:8000', window.location.href);
+        base.protocol = base.protocol === 'https:' ? 'wss:' : 'ws:';
+        const socketUrl = new URL(
           `/ws/game/${encodeURIComponent(gameId)}/${playerId}`,
           base,
-        ),
-      );
-    } catch (socketError) {
-      console.error('Could not create the game WebSocket connection.', socketError);
-      setWebSocketStatus('disconnected');
-      return;
-    }
-
-    gameSocketRef.current = socket;
-    setWebSocketStatus('connecting');
-    socket.onopen = () => {
-      if (gameSocketRef.current === socket) setWebSocketStatus('connected');
-    };
-    socket.onmessage = event => {
-      let message: unknown;
-      try {
-        message = JSON.parse(String(event.data));
-      } catch (parseError) {
-        console.error('Received an invalid WebSocket game update.', parseError);
+        );
+        // Read the latest token: it may have been rotated since this effect ran.
+        socketUrl.searchParams.set('token', playerTokenRef.current ?? playerToken);
+        socket = new WebSocket(socketUrl);
+      } catch (socketError) {
+        console.error('Could not create the game WebSocket connection.', socketError);
+        setWebSocketStatus('reconnecting');
+        reconnectAttempt += 1;
+        reconnectTimer = window.setTimeout(connect, Math.min(1000 * (2 ** reconnectAttempt), 10000));
         return;
       }
-      if (!isRecord(message)) return;
-      if (typeof message.player_2_joined === 'boolean') {
-        setPlayer2Joined(message.player_2_joined);
-      }
-      if (isEngineResponse(message)) setGameState(message.game_state);
-    };
-    socket.onerror = event => {
-      console.error('The game WebSocket connection failed.', event);
-    };
-    socket.onclose = () => {
-      if (gameSocketRef.current === socket) setWebSocketStatus('disconnected');
+
+      const currentSocket = socket;
+      gameSocketRef.current = currentSocket;
+      currentSocket.onopen = () => {
+        if (gameSocketRef.current === currentSocket) {
+          reconnectAttempt = 0;
+          setWebSocketStatus('connected');
+          setIsResuming(false);
+        }
+      };
+      currentSocket.onmessage = event => {
+        let message: unknown;
+        try {
+          message = JSON.parse(String(event.data));
+        } catch (parseError) {
+          console.error('Received an invalid WebSocket game update.', parseError);
+          return;
+        }
+        if (!isRecord(message)) return;
+        // Out of order or already applied (e.g. our own action's HTTP reply won the
+        // race). A snapshot on connect sets lastSeenVersion unless it is older.
+        if (!applyVersionedState(message, `${String(message.type)} message`)) return;
+        if (message.player_2_joined === true && !player2JoinedRef.current) {
+          const names = isRecord(message.player_names) ? message.player_names : {};
+          const player2Name = typeof names['2'] === 'string' ? names['2'] : 'Player 2';
+          setLobbyToast(`Player 2 (${player2Name}) has joined the battle!`);
+        }
+        applyRoomInfo(message);
+      };
+      currentSocket.onerror = event => {
+        console.error('The game WebSocket connection failed.', event);
+      };
+      currentSocket.onclose = event => {
+        if (disposed) return;
+        if (gameSocketRef.current === currentSocket) gameSocketRef.current = null;
+        if (event.code === WS_CLOSE_AUTH_FAILED) {
+          // Retrying with the same token would fail the same way.
+          setWebSocketStatus('closed');
+          setIsResuming(false);
+          setError('This player token is no longer valid. Rejoin the game with its room code.');
+          return;
+        }
+        if (event.code === WS_CLOSE_REPLACED) {
+          // Reconnecting would knock the other window off in turn.
+          setWebSocketStatus('closed');
+          setIsResuming(false);
+          setError('This seat was opened in another window. Continue the game there.');
+          return;
+        }
+        if (event.code === WS_CLOSE_TOKEN_ROTATED) {
+          // The new token is stored as soon as the rotation response arrives; reconnect
+          // promptly with whatever token is current then.
+          reconnectTimer = window.setTimeout(connect, 250);
+          return;
+        }
+        reconnectAttempt += 1;
+        setWebSocketStatus('reconnecting');
+        reconnectTimer = window.setTimeout(
+          connect,
+          Math.min(1000 * (2 ** (reconnectAttempt - 1)), 10000),
+        );
+      };
     };
 
+    connect();
     return () => {
+      disposed = true;
+      if (reconnectTimer !== undefined) window.clearTimeout(reconnectTimer);
       if (gameSocketRef.current === socket) gameSocketRef.current = null;
-      socket.close();
+      socket?.close();
     };
-  }, [gameId, playerId]);
+  }, [gameId, playerId, playerToken]);
 
   const units = gameState ? [...gameState.player_1_units, ...gameState.player_2_units] : [];
+  // The server puts both names in every game_state it sends; fall back to the last
+  // names it reported in a response.
+  const shownNames: Record<1 | 2, string> = {
+    1: gameState?.display_names?.['1'] ?? playerNames[1],
+    2: gameState?.display_names?.['2'] ?? playerNames[2],
+  };
   const selectedTransportPassengers = selectedUnit
     ? units.filter(unit =>
       selectedUnit.embarked_units.includes(unit.instance_id)
@@ -1485,7 +1897,7 @@ export default function GameBoard() {
       }
     } catch (requestError) {
       console.error(`Failed to start the ${nextPhase} phase`, requestError);
-      setError(requestError instanceof Error ? requestError.message : `Could not start the ${nextPhase} phase.`);
+      if (!(requestError instanceof StaleViewError)) setError(requestError instanceof Error ? requestError.message : `Could not start the ${nextPhase} phase.`);
       return;
     }
     setSelectedUnit(null);
@@ -1513,11 +1925,11 @@ export default function GameBoard() {
       setDeploymentUnit(null);
       setTargetingWarning(null);
       setHandoffMessage(updatedState.phase === 'Deployment'
-        ? `PLAYER ${updatedState.active_player} DEPLOYMENT`
-        : `PLAYER ${updatedState.active_player} COMMAND PHASE`);
+        ? `${playerLabel(updatedState, updatedState.active_player)} DEPLOYMENT`
+        : `${playerLabel(updatedState, updatedState.active_player)} COMMAND PHASE`);
     } catch (requestError) {
       console.error('Failed to finish deployment', requestError);
-      setError(requestError instanceof Error ? requestError.message : 'Could not finish deployment.');
+      if (!(requestError instanceof StaleViewError)) setError(requestError instanceof Error ? requestError.message : 'Could not finish deployment.');
     } finally {
       setIsFinishingDeployment(false);
     }
@@ -1556,10 +1968,10 @@ export default function GameBoard() {
       setTargetUnit(null);
       setCombatResult(null);
       setCombatError(null);
-      setHandoffMessage(`PLAYER ${nextState.active_player} TURN`);
+      setHandoffMessage(`${playerLabel(nextState, nextState.active_player)} TURN`);
     } catch (requestError) {
       console.error('Failed to hand off the turn', requestError);
-      setError(requestError instanceof Error ? requestError.message : 'Could not hand off the turn.');
+      if (!(requestError instanceof StaleViewError)) setError(requestError instanceof Error ? requestError.message : 'Could not hand off the turn.');
     } finally {
       setIsEndingTurn(false);
     }
@@ -1575,7 +1987,7 @@ export default function GameBoard() {
       setReanimationLog(result.reanimation_log);
     } catch (requestError) {
       console.error('Failed to trigger Reanimation Protocols', requestError);
-      setError(requestError instanceof Error ? requestError.message : 'Could not trigger Reanimation Protocols.');
+      if (!(requestError instanceof StaleViewError)) setError(requestError instanceof Error ? requestError.message : 'Could not trigger Reanimation Protocols.');
     } finally {
       setIsTriggeringReanimation(false);
     }
@@ -1603,7 +2015,7 @@ export default function GameBoard() {
         setShowFactionRuleModal(true);
       } catch (requestError) {
         console.error('Failed to activate WAAAGH!', requestError);
-        setError(requestError instanceof Error ? requestError.message : 'Could not activate WAAAGH!.');
+        if (!(requestError instanceof StaleViewError)) setError(requestError instanceof Error ? requestError.message : 'Could not activate WAAAGH!.');
       } finally {
         setIsActivatingArmyRule(false);
       }
@@ -1632,7 +2044,7 @@ export default function GameBoard() {
       setShowDoctrineModal(false);
     } catch (requestError) {
       console.error('Failed to select Army Rule', requestError);
-      setError(requestError instanceof Error ? requestError.message : 'Could not select the Army Rule.');
+      if (!(requestError instanceof StaleViewError)) setError(requestError instanceof Error ? requestError.message : 'Could not select the Army Rule.');
     } finally {
       setIsActivatingArmyRule(false);
     }
@@ -1643,7 +2055,7 @@ export default function GameBoard() {
       const result = await engineAction<{ roll_off: { p1: number; p2: number; winner: number | null } }>('roll-off');
       setRollOffState(result.roll_off);
     } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : 'Could not roll off.');
+      if (!(requestError instanceof StaleViewError)) setError(requestError instanceof Error ? requestError.message : 'Could not roll off.');
     }
   }
 
@@ -1653,7 +2065,7 @@ export default function GameBoard() {
       setShowRollOffModal(false);
       setRollOffState(null);
     } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : 'Could not set the deployment order.');
+      if (!(requestError instanceof StaleViewError)) setError(requestError instanceof Error ? requestError.message : 'Could not set the deployment order.');
     }
   }
 
@@ -1664,7 +2076,7 @@ export default function GameBoard() {
       setSelectedUnit(null);
       setTargetingWarning(null);
     } catch (requestError) {
-      setTargetingWarning(requestError instanceof Error ? requestError.message : 'Could not hold that unit in place.');
+      if (!(requestError instanceof StaleViewError)) setTargetingWarning(requestError instanceof Error ? requestError.message : 'Could not hold that unit in place.');
     }
   }
 
@@ -1695,7 +2107,7 @@ export default function GameBoard() {
           + `Movement: ${result.movement_allowance}".`,
       );
     } catch (requestError) {
-      setTargetingWarning(requestError instanceof Error ? requestError.message : 'Could not Advance.');
+      if (!(requestError instanceof StaleViewError)) setTargetingWarning(requestError instanceof Error ? requestError.message : 'Could not Advance.');
     }
   }
 
@@ -1738,7 +2150,7 @@ export default function GameBoard() {
         });
     } catch (requestError) {
       console.error('Failed to use Teleport Assault', requestError);
-      setError(requestError instanceof Error ? requestError.message : 'Could not use Teleport Assault.');
+      if (!(requestError instanceof StaleViewError)) setError(requestError instanceof Error ? requestError.message : 'Could not use Teleport Assault.');
     } finally {
       setIsUsingTeleportAssault(false);
     }
@@ -1899,7 +2311,7 @@ export default function GameBoard() {
       setTargetingWarning(null);
       appendCombatLog('Movement', `${passenger.name} embarked aboard ${transport.name}.`);
     } catch (requestError) {
-      setTargetingWarning(requestError instanceof Error ? requestError.message : 'Could not embark that unit.');
+      if (!(requestError instanceof StaleViewError)) setTargetingWarning(requestError instanceof Error ? requestError.message : 'Could not embark that unit.');
     }
   }
 
@@ -1977,7 +2389,7 @@ export default function GameBoard() {
         );
       }
     } catch (requestError) {
-      setTargetingWarning(requestError instanceof Error ? requestError.message : 'Could not disembark that unit.');
+      if (!(requestError instanceof StaleViewError)) setTargetingWarning(requestError instanceof Error ? requestError.message : 'Could not disembark that unit.');
       return;
     }
     setTargetingWarning(null);
@@ -2119,7 +2531,7 @@ export default function GameBoard() {
         setTargetingWarning(requestError.message);
         window.alert(requestError.message);
       } else {
-        setError(requestError instanceof Error ? requestError.message : 'Could not deploy the unit.');
+        if (!(requestError instanceof StaleViewError)) setError(requestError instanceof Error ? requestError.message : 'Could not deploy the unit.');
       }
     }
   }
@@ -2224,7 +2636,7 @@ export default function GameBoard() {
         setFightMoveUnit(null);
         setFightMovePhase(null);
       } catch (requestError) {
-        setTargetingWarning(requestError instanceof Error ? requestError.message : 'Could not skip Pile-In moves.');
+        if (!(requestError instanceof StaleViewError)) setTargetingWarning(requestError instanceof Error ? requestError.message : 'Could not skip Pile-In moves.');
       }
       return;
     }
@@ -2377,7 +2789,7 @@ export default function GameBoard() {
       setChargeUnit(null);
     } catch (requestError) {
       console.error('Failed to resolve charge', requestError);
-      setError(requestError instanceof Error ? requestError.message : 'Could not resolve the charge.');
+      if (!(requestError instanceof StaleViewError)) setError(requestError instanceof Error ? requestError.message : 'Could not resolve the charge.');
     } finally {
       setIsResolvingCharge(false);
     }
@@ -2448,7 +2860,7 @@ export default function GameBoard() {
       });
     } catch (requestError) {
       console.error('Failed to resolve Movement-phase Overwatch', requestError);
-      setError(requestError instanceof Error ? requestError.message : 'Could not resolve Overwatch.');
+      if (!(requestError instanceof StaleViewError)) setError(requestError instanceof Error ? requestError.message : 'Could not resolve Overwatch.');
     } finally {
       setIsResolvingOverwatch(false);
     }
@@ -2544,7 +2956,7 @@ export default function GameBoard() {
       );
       window.alert(`Charge Roll: ${rolls[0]} + ${rolls[1]} = ${rolls[0] + rolls[1]}`);
     } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : 'Could not roll the charge.');
+      if (!(requestError instanceof StaleViewError)) setError(requestError instanceof Error ? requestError.message : 'Could not roll the charge.');
     }
   }
 
@@ -2612,7 +3024,7 @@ export default function GameBoard() {
       setCombatRerollsUsed({ hit: false, wound: false, save: false });
     } catch (requestError) {
       console.error('Failed to resolve the attack', requestError);
-      setCombatError(requestError instanceof Error ? requestError.message : 'Could not resolve the attack.');
+      if (!(requestError instanceof StaleViewError)) setCombatError(requestError instanceof Error ? requestError.message : 'Could not resolve the attack.');
     } finally {
       setIsRolling(false);
     }
@@ -2629,7 +3041,7 @@ export default function GameBoard() {
       setMiracleRoll(null);
       setCombatStep(nextStep);
     } catch (requestError) {
-      setCombatError(requestError instanceof Error ? requestError.message : 'Could not reveal the next rolls.');
+      if (!(requestError instanceof StaleViewError)) setCombatError(requestError instanceof Error ? requestError.message : 'Could not reveal the next rolls.');
     } finally {
       setIsRerollingDice(false);
     }
@@ -2709,7 +3121,7 @@ export default function GameBoard() {
       appendCombatLog('Army Rule', `Act of Faith: ${actingUnit.name} replaced a ${step} roll with a ${body.value}.`);
     } catch (requestError) {
       console.error('Failed to spend a Miracle Die', requestError);
-      setCombatError(requestError instanceof Error ? requestError.message : 'Could not spend that Miracle Die.');
+      if (!(requestError instanceof StaleViewError)) setCombatError(requestError instanceof Error ? requestError.message : 'Could not spend that Miracle Die.');
     } finally {
       setIsRerollingDice(false);
     }
@@ -2868,7 +3280,7 @@ export default function GameBoard() {
       setStratagemToast('Command Re-roll used!');
     } catch (requestError) {
       console.error(`Failed to re-roll ${step} dice`, requestError);
-      setCombatError(requestError instanceof Error ? requestError.message : 'Could not re-roll the combat dice.');
+      if (!(requestError instanceof StaleViewError)) setCombatError(requestError instanceof Error ? requestError.message : 'Could not re-roll the combat dice.');
     } finally {
       setIsRerollingDice(false);
     }
@@ -2937,7 +3349,7 @@ export default function GameBoard() {
       setFateDieForCharge(body.value);
       appendCombatLog('Army Rule', `Act of Faith: ${chargeUnit.name} will use a ${body.value} on its charge roll.`);
     } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : 'Could not spend a Miracle Die.');
+      if (!(requestError instanceof StaleViewError)) setError(requestError instanceof Error ? requestError.message : 'Could not spend a Miracle Die.');
     } finally {
       setIsSpendingResource(false);
     }
@@ -2955,7 +3367,7 @@ export default function GameBoard() {
       );
       appendCombatLog('Army Rule', `Power from Pain: ${selectedUnit.name} was Empowered.`);
     } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : 'Could not spend Pain Tokens.');
+      if (!(requestError instanceof StaleViewError)) setError(requestError instanceof Error ? requestError.message : 'Could not spend Pain Tokens.');
     } finally {
       setIsSpendingResource(false);
     }
@@ -2976,7 +3388,7 @@ export default function GameBoard() {
       setOrderTargetId(null);
       appendCombatLog('Army Rule', `${orderOfficer.name} ordered ${orderTarget.name}: ${order}`);
     } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : 'Could not issue that Order.');
+      if (!(requestError instanceof StaleViewError)) setError(requestError instanceof Error ? requestError.message : 'Could not issue that Order.');
     } finally {
       setIsSpendingResource(false);
     }
@@ -2989,7 +3401,7 @@ export default function GameBoard() {
       const body = await engineAction<{ value: number }>('spend-fate-die', { die_index: dieIndex, roll_type: 'charge' });
       setFateDieForCharge(body.value);
     } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : 'Could not spend a Fate Die.');
+      if (!(requestError instanceof StaleViewError)) setError(requestError instanceof Error ? requestError.message : 'Could not spend a Fate Die.');
     } finally {
       setIsSpendingResource(false);
     }
@@ -3001,7 +3413,7 @@ export default function GameBoard() {
     try {
       await engineAction('spend-blood-tithe', { buff });
     } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : 'Could not spend Blood Tithe points.');
+      if (!(requestError instanceof StaleViewError)) setError(requestError instanceof Error ? requestError.message : 'Could not spend Blood Tithe points.');
     } finally {
       setIsSpendingResource(false);
     }
@@ -3030,7 +3442,7 @@ export default function GameBoard() {
     } catch (requestError) {
       console.error('Failed to apply damage', requestError);
       setCombatStep(previousStep);
-      setCombatError(requestError instanceof Error ? requestError.message : 'Could not apply damage.');
+      if (!(requestError instanceof StaleViewError)) setCombatError(requestError instanceof Error ? requestError.message : 'Could not apply damage.');
       return;
     }
     const updatedState = outcome.game_state;
@@ -3134,12 +3546,23 @@ export default function GameBoard() {
       </header>
 
       <div className="game-board-status" aria-live="polite">
-        {loading && <p>INITIALIZING BATTLEFIELD DATA...</p>}
+        {loading && !isResuming && <p>INITIALIZING BATTLEFIELD DATA...</p>}
         {error && <p role="alert">COGITATOR ERROR: {error}</p>}
+        {sessionNotice && <p className="game-session-notice" role="alert">{sessionNotice}</p>}
         {gameId && !showSetup && joinCode && (
           <p className="game-room-status">
-            ROOM <strong>{joinCode}</strong> · PLAYER {playerId} · {webSocketStatus.toUpperCase()}
+            <span>ROOM <strong>{joinCode}</strong></span>
+            <span>PLAYER 1: {shownNames[1]}</span>
+            <span>PLAYER 2: {shownNames[2]}</span>
+            <span>{webSocketStatus.toUpperCase()}</span>
           </p>
+        )}
+      </div>
+
+      {/* Non-blocking: fixed in a corner and ignores the pointer, so play can continue. */}
+      <div className="game-reconnect-banner-region" role="status" aria-live="polite">
+        {(isResuming || (gameId && webSocketStatus === 'reconnecting')) && (
+          <p className="game-reconnect-banner">Reconnecting…</p>
         )}
       </div>
 
@@ -3147,8 +3570,9 @@ export default function GameBoard() {
         <div className="game-room-wait-overlay" role="status" aria-live="polite">
           <section className="game-room-wait-card">
             <h2>Waiting for Player 2 to join...</h2>
-            <p>Share this game code with your opponent:</p>
+            <p>{shownNames[1]}, share this game code with your opponent:</p>
             <strong>{joinCode}</strong>
+            <CopyJoinCodeButton joinCode={joinCode} />
           </section>
         </div>
       )}
@@ -3168,6 +3592,18 @@ export default function GameBoard() {
               Force Dispositions in the mission dataset. Open Play draws from the primary mission cards.
               Secondary missions are drawn during each Command phase.
             </p>
+
+            <label className="game-deployment-map-select">
+              <span>YOUR DISPLAY NAME</span>
+              <input
+                autoComplete="nickname"
+                maxLength={32}
+                placeholder={playerId === 1 ? 'Player 1' : 'Player 2'}
+                value={displayName}
+                onChange={event => setDisplayName(event.currentTarget.value)}
+                onBlur={() => void saveDisplayName()}
+              />
+            </label>
 
             <label className="game-deployment-map-select">
               <span>DEPLOYMENT MAP</span>
@@ -3206,10 +3642,15 @@ export default function GameBoard() {
                     {' · '}Player 2: {gameState?.player_2_force_disposition}
                   </p>
                   {joinCode && (
-                    <p className="game-room-share-code">
-                      {player2Joined ? 'Player 2 has joined.' : 'Share room code with Player 2:'}
-                      {!player2Joined && <> <strong>{joinCode}</strong></>}
-                    </p>
+                    <div className="game-room-share-row">
+                      <p className="game-room-share-code">
+                        {player2Joined
+                          ? `Player 2 (${shownNames[2]}) has joined.`
+                          : 'Share room code with Player 2:'}
+                        {' '}<strong>{joinCode}</strong>
+                      </p>
+                      {playerId === 1 && <CopyJoinCodeButton joinCode={joinCode} />}
+                    </div>
                   )}
                   {missionMode === 'Open Play' && (
                     <button
@@ -3232,6 +3673,7 @@ export default function GameBoard() {
 
                 <section className="game-briefing-file-section" aria-labelledby="join-game-heading">
                   <h3 id="join-game-heading">JOIN AN EXISTING GAME</h3>
+                  {sessionNotice && <p className="game-session-notice">{sessionNotice}</p>}
                   <form className="game-room-join-form" onSubmit={event => void joinExistingGame(event)}>
                     <label className="game-deployment-map-select">
                       <span>6-CHARACTER JOIN CODE</span>
@@ -3242,6 +3684,16 @@ export default function GameBoard() {
                         required
                         value={joinCodeInput}
                         onChange={event => setJoinCodeInput(event.currentTarget.value)}
+                      />
+                    </label>
+                    <label className="game-deployment-map-select">
+                      <span>YOUR DISPLAY NAME</span>
+                      <input
+                        autoComplete="nickname"
+                        maxLength={32}
+                        placeholder="Player 2"
+                        value={joinDisplayName}
+                        onChange={event => setJoinDisplayName(event.currentTarget.value)}
                       />
                     </label>
                     <button className="game-draw-mission" type="submit" disabled={isJoiningGame}>
@@ -3430,8 +3882,8 @@ export default function GameBoard() {
               {gameState.phase === 'Fight'
                 ? fightQueueEmpty
                   ? 'NO FIGHT ACTIVATIONS REMAIN'
-                  : `PLAYER ${actionPlayer}: SELECT A UNIT TO FIGHT`
-                : `PLAYER ${actionPlayer}: ${getFactionDisplayName(
+                  : `${playerLabel(gameState, actionPlayer)}: SELECT A UNIT TO FIGHT`
+                : `${playerLabel(gameState, actionPlayer)}: ${getFactionDisplayName(
                   actionPlayer === 1
                     ? playerRoster?.faction_id ?? demoRoster1.faction_id
                     : PRESET_ORK_ROSTER.faction_id
@@ -4899,6 +5351,11 @@ export default function GameBoard() {
       {stratagemToast && (
         <div className="game-stratagem-toast" role="status">
           {stratagemToast}
+        </div>
+      )}
+      {lobbyToast && (
+        <div className="game-lobby-toast" role="status" aria-live="polite">
+          {lobbyToast}
         </div>
       )}
       {secondaryToast && (

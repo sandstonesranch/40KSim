@@ -1,19 +1,21 @@
 import asyncio
 import copy
+import hmac
 import json
 import logging
 import math
 import random
 import re
 import threading
+from contextlib import asynccontextmanager
 from dataclasses import asdict as dataclass_asdict
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Callable, List, Literal, Optional
+from typing import Annotated, Any, Callable, List, Literal, Optional
 
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 from .mathhammer import Context, Target, expected_damage, profile_from_dataset
 from .validator import (
     Roster,
@@ -103,9 +105,12 @@ from .game_sessions import (
     COMBAT_STAGES,
     GameNotFound,
     GameSession,
-    GameStore,
+    SessionStore,
+    create_session_store,
+    DuplicateDisplayName,
     PendingCombat,
     redact_combat_result,
+    token_prefix,
 )
 
 
@@ -185,7 +190,16 @@ WEAPON_ABILITIES = {
 }
 
 
-app = FastAPI(title="40Ksim Validator API")
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    await ACTIVE_GAMES.start_persistence()
+    try:
+        yield
+    finally:
+        await ACTIVE_GAMES.stop_persistence()
+
+
+app = FastAPI(title="40Ksim Validator API", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -197,6 +211,39 @@ app.add_middleware(
 
 ds = MISSION_DATASET
 logger = logging.getLogger(__name__)
+
+# WebSocket close codes the client acts on.
+WS_CLOSE_AUTH_FAILED = 4001     # Missing, invalid or someone else's token: do not retry.
+WS_CLOSE_TOKEN_ROTATED = 4002   # The token this socket used was rotated: reconnect with the new one.
+WS_CLOSE_REPLACED = 4003        # The same player connected again elsewhere: do not retry.
+
+_TOKEN_IN_URL = re.compile(r"(token=)([^&\s\"']*)")
+
+
+def redact_url_tokens(text: str) -> str:
+    """Cut ?token=... down to its first few characters."""
+    return _TOKEN_IN_URL.sub(lambda match: match.group(1) + token_prefix(match.group(2)), text)
+
+
+class RedactPlayerTokens(logging.Filter):
+    """Uvicorn logs each WebSocket handshake with its full query string, which carries
+    the player token. Rewrite those lines so only the token's prefix is kept."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            message = record.getMessage()
+        except (TypeError, ValueError):
+            return True
+        if "token=" in message:
+            record.msg = redact_url_tokens(message)
+            record.args = ()
+        return True
+
+
+for _logger_name in ("uvicorn.error", "uvicorn.access"):
+    _uvicorn_logger = logging.getLogger(_logger_name)
+    if not any(isinstance(item, RedactPlayerTokens) for item in _uvicorn_logger.filters):
+        _uvicorn_logger.addFilter(RedactPlayerTokens())
 
 
 class ConnectionManager:
@@ -215,9 +262,23 @@ class ConnectionManager:
             players[player_id] = (websocket, loop)
         if previous is not None:
             try:
-                await previous[0].close(code=4001, reason="Player reconnected.")
+                await previous[0].close(code=WS_CLOSE_REPLACED, reason="Player reconnected elsewhere.")
             except (OSError, RuntimeError, WebSocketDisconnect):
                 logger.debug("Previous WebSocket for game %s player %s was already closed", game_id, player_id)
+
+    def close_player(self, game_id: str, player_id: int, code: int, reason: str) -> None:
+        """Close a player's socket from any thread, e.g. after their token is rotated."""
+        with self._lock:
+            connection = self.active_connections.get(game_id, {}).get(player_id)
+        if connection is None:
+            return
+        websocket, loop = connection
+        if not loop.is_running():
+            return
+        try:
+            asyncio.run_coroutine_threadsafe(websocket.close(code=code, reason=reason), loop)
+        except RuntimeError:
+            logger.warning("Could not close the WebSocket for game %s player %s", game_id, player_id, exc_info=True)
 
     def disconnect(self, game_id: str, player_id: int, websocket: WebSocket) -> bool:
         with self._lock:
@@ -241,8 +302,17 @@ class ConnectionManager:
             if not loop.is_running():
                 continue
             try:
+                player_message = copy.deepcopy(message)
+                private_fields = player_message.pop("_private_fields", {})
+                if isinstance(private_fields, dict):
+                    for field, owner_id in private_fields.items():
+                        if owner_id != player_id:
+                            player_message.pop(field, None)
+                state = player_message.get("game_state")
+                if isinstance(state, dict):
+                    player_message["game_state"] = project_game_state(state, player_id)
                 future = asyncio.run_coroutine_threadsafe(
-                    websocket.send_json(message),
+                    websocket.send_json(player_message),
                     loop,
                 )
             except RuntimeError:
@@ -720,9 +790,23 @@ class MathhammerRequest(BaseModel):
     context: MathhammerContext = Field(default_factory=MathhammerContext)
 
 
+def _blank_to_none(value: str) -> str | None:
+    return value or None
+
+
+# A player's display name: whitespace stripped, at most 32 characters, and blank
+# counts as not given (the server then uses "Player 1" / "Player 2").
+DisplayName = Annotated[
+    Annotated[str, StringConstraints(strip_whitespace=True, max_length=32), AfterValidator(_blank_to_none)]
+    | None,
+    Field(default=None),
+]
+
+
 class EngineStartGameRequest(BaseModel):
     roster_1: dict[str, Any]
     roster_2: dict[str, Any]
+    display_name: DisplayName = None
     deployment_map: Literal[
         "Dawn of War",
         "Hammer and Anvil",
@@ -734,6 +818,8 @@ class EngineStartGameRequest(BaseModel):
 
 
 class EngineGameSetupRequest(BaseModel):
+    player_id: int = Field(ge=1, le=2)
+    display_name: DisplayName = None
     deployment_map: Literal[
         "Dawn of War",
         "Hammer and Anvil",
@@ -741,6 +827,15 @@ class EngineGameSetupRequest(BaseModel):
     ]
     mission_mode: Literal["Matched Play", "Open Play"]
     primary_mission: str | None = None
+
+
+class EngineJoinGameRequest(BaseModel):
+    display_name: DisplayName = None
+
+
+class EnginePlayerNameRequest(BaseModel):
+    player_id: int = Field(ge=1, le=2)
+    display_name: DisplayName = None
 
 
 class PrimaryMissionRequest(BaseModel):
@@ -3787,7 +3882,9 @@ def get_advice(roster_data: RosterData):
 # with the rules functions above, stores the result and returns it.
 # ---------------------------------------------------------------------------
 
-ACTIVE_GAMES = GameStore()
+ACTIVE_GAMES_FILE = Path(__file__).resolve().parents[2] / "active_games.json"
+# SESSION_BACKEND=json (default; saves to ACTIVE_GAMES_FILE) or redis (REDIS_URL).
+ACTIVE_GAMES: SessionStore = create_session_store(json_path=ACTIVE_GAMES_FILE)
 
 # These are the GameState fields that survive between requests. Anything else
 # in a rules result (aura_log, cult_ambush_log) only describes that one action.
@@ -3826,7 +3923,12 @@ class EngineActionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     game_id: str = Field(min_length=1, max_length=64)
+    player_id: int = Field(ge=1, le=2)
     action_data: dict[str, Any] = Field(default_factory=dict)
+    # The state_version the client was looking at when it acted. If the game has moved
+    # on since, the action is refused with 409 and the current state. Leaving it out
+    # skips the check (scripts and older clients).
+    client_view_version: int | None = Field(default=None, ge=0)
 
 
 class EngineActionData(BaseModel):
@@ -3899,6 +4001,131 @@ def get_session(game_id: str) -> GameSession:
         raise HTTPException(status_code=404, detail="Game not found. Start a new game.") from error
 
 
+def token_from_authorization(authorization: str | None) -> str:
+    if authorization is None:
+        raise HTTPException(status_code=401, detail="A player token is required.")
+    scheme, separator, token = authorization.partition(" ")
+    if not separator or scheme.casefold() != "bearer" or not token.strip():
+        raise HTTPException(status_code=401, detail="A valid Bearer player token is required.")
+    return token.strip()
+
+
+def name_player(session: GameSession, player_id: int, display_name: str | None) -> str:
+    """Set a seat's display name, or its default if none is given; 409 on a clash."""
+    try:
+        return session.set_player_display_name(player_id, display_name)
+    except DuplicateDisplayName as error:
+        raise HTTPException(
+            status_code=409,
+            detail=f'The other player is already called "{error}". Choose a different display name.',
+        ) from error
+
+
+def with_display_names(session: GameSession, state: dict[str, Any]) -> dict[str, Any]:
+    """Add both players' display names to a game_state sent to a client. They are not
+    part of the stored rules state."""
+    return {**state, "display_names": session.display_names()}
+
+
+def authenticate_player_token(
+    session: GameSession,
+    token: str,
+    player_id: int | None = None,
+) -> int:
+    with session.lock:
+        authenticated_player = next(
+            (
+                candidate
+                for candidate, expected in session.player_tokens.items()
+                if hmac.compare_digest(token, expected)
+            ),
+            None,
+        )
+        if authenticated_player is None:
+            logger.info("Rejected unknown player token %s for game %s", token_prefix(token), session.game_id)
+            raise HTTPException(status_code=401, detail="Invalid or expired player token.")
+        if player_id is not None and authenticated_player != player_id:
+            logger.info(
+                "Rejected player token %s for game %s: it belongs to player %s, not %s",
+                token_prefix(token), session.game_id, authenticated_player, player_id,
+            )
+            raise HTTPException(status_code=403, detail="Player token does not match the requested player.")
+        if authenticated_player == 2 and not session.player_2_joined:
+            raise HTTPException(status_code=403, detail="Player 2 has not joined this game.")
+        return authenticated_player
+
+
+def authenticated_engine_action(
+    request: EngineActionRequest,
+    authorization: str | None = Header(default=None),
+) -> EngineActionRequest:
+    session = get_session(request.game_id)
+    token = token_from_authorization(authorization)
+    with session.lock:
+        authenticate_player_token(session, token, request.player_id)
+        actor_fields = (
+            "unit_id",
+            "attacker_id",
+            "shooter_id",
+            "officer_id",
+            "transport_id",
+            "passenger_id",
+            "destroyer_id",
+            "character_id",
+        )
+        actor_ids = [
+            request.action_data[field]
+            for field in actor_fields
+            if isinstance(request.action_data.get(field), str)
+        ]
+        for field in ("unit_ids", "instance_ids"):
+            values = request.action_data.get(field)
+            if isinstance(values, list):
+                actor_ids.extend(value for value in values if isinstance(value, str))
+        for actor_id in actor_ids:
+            unit = next(
+                (unit for unit in all_units(session.state) if unit.get("instance_id") == actor_id),
+                None,
+            )
+            if unit is not None and unit.get("team") != request.player_id:
+                raise HTTPException(status_code=403, detail="You can only act with your own units.")
+    return request
+
+
+def project_game_state(state: dict[str, Any], player_id: int) -> dict[str, Any]:
+    projected = copy.deepcopy(state)
+    opponent_id = 3 - player_id
+    opponent_units_key = f"player_{opponent_id}_units"
+    if isinstance(projected.get(opponent_units_key), list):
+        projected[opponent_units_key] = [
+            unit
+            for unit in projected[opponent_units_key]
+            if not unit.get("is_in_reserves", False)
+        ]
+
+    hidden_card = {
+        "id": "hidden-secondary",
+        "name": "[HIDDEN]",
+        "description": "Hidden from opponent",
+        "vp_value": 0,
+        "condition_type": "hidden",
+    }
+    opponent_hand_key = f"player_{opponent_id}_secondary_hand"
+    if projected.get(opponent_hand_key):
+        projected[opponent_hand_key] = [hidden_card]
+    else:
+        projected[opponent_hand_key] = []
+    opponent_selection_key = f"player_{opponent_id}_secondaries"
+    if projected.get(opponent_selection_key):
+        projected[opponent_selection_key] = ["[HIDDEN]"]
+    projected["secondary_hand"] = copy.deepcopy(
+        projected.get(f"player_{player_id}_secondary_hand", [])
+    )
+    projected["secondary_deck"] = []
+    projected["secondary_discard_pile"] = []
+    return projected
+
+
 def store_state(session: GameSession, state: dict[str, Any]) -> None:
     session.state = copy.deepcopy({key: value for key, value in state.items() if key in STATE_FIELDS})
 
@@ -3908,22 +4135,52 @@ def respond(
     state: dict[str, Any] | None = None,
     extras: dict[str, Any] | None = None,
     broadcast: bool = True,
+    player_id: int = 1,
+    private_fields: dict[str, int] | None = None,
 ) -> dict[str, Any]:
+    authoritative_state = with_display_names(
+        session,
+        copy.deepcopy(state) if state is not None else session.state_copy(),
+    )
+    with session.lock:
+        # A broadcast is a new version; a private reply reports the current one.
+        state_version = session.next_state_version() if broadcast else session.state_version
     body: dict[str, Any] = {
         "game_id": session.game_id,
-        "game_state": copy.deepcopy(state) if state is not None else session.state_copy(),
-        "join_code": session.join_code,
+        "state_version": state_version,
+        "game_state": project_game_state(authoritative_state, player_id),
         "player_2_joined": session.player_2_joined,
+        "game_configured": session.game_configured,
+        "player_names": dict(session.player_names),
+        "player_id": player_id,
     }
     if extras:
         body.update(extras)
+    private_owners = dict(private_fields or {})
+    if extras:
+        for field in ("drawn_secondaries", "secondary_objectives_completed"):
+            if field in extras:
+                private_owners.setdefault(field, player_id)
+    if private_owners:
+        for field, owner_id in private_owners.items():
+            if owner_id != player_id:
+                body.pop(field, None)
     if broadcast:
-        manager.broadcast_to_game(session.game_id, {
+        ACTIVE_GAMES.persist(session.game_id)
+        message: dict[str, Any] = {
             "type": "state_update",
             "game_id": session.game_id,
-            "game_state": body["game_state"],
+            "state_version": state_version,
+            "game_state": authoritative_state,
             "player_2_joined": session.player_2_joined,
-        })
+            "game_configured": session.game_configured,
+            "player_names": dict(session.player_names),
+        }
+        if extras:
+            message.update(extras)
+        if private_owners:
+            message["_private_fields"] = private_owners
+        manager.broadcast_to_game(session.game_id, message)
     return body
 
 
@@ -3983,7 +4240,44 @@ def run_state_action(
     return state, extras
 
 
-def begin_action(session: GameSession, commit_combat: bool = True) -> None:
+STALE_STATE_MESSAGE = "The game changed before your action arrived. Your view has been refreshed; try again."
+
+
+def require_current_view(session: GameSession, request: EngineActionRequest) -> None:
+    """Refuse an action made against an old view of the game. Runs under the session
+    lock, so no other action can change the version between this check and the action.
+
+    The 409 carries the player's current state (filtered for that player, as in any
+    reply) and its state_version, so the client can resync without another request."""
+    seen = request.client_view_version
+    if seen is None or seen == session.state_version:
+        return
+    logger.info(
+        "Refused stale action for game %s player %s: client saw version %s, current is %s",
+        session.game_id, request.player_id, seen, session.state_version,
+    )
+    current = respond(session, broadcast=False, player_id=request.player_id)
+    raise HTTPException(
+        status_code=409,
+        detail={
+            "detail": "stale",
+            "game_state": current["game_state"],
+            "state_version": current["state_version"],
+            # Extra context for the client: the room may have changed too.
+            "player_names": current["player_names"],
+            "player_2_joined": current["player_2_joined"],
+            "client_view_version": seen,
+            "message": STALE_STATE_MESSAGE,
+        },
+    )
+
+
+def begin_action(
+    session: GameSession,
+    request: EngineActionRequest,
+    commit_combat: bool = True,
+) -> None:
+    require_current_view(session, request)
     if session.state.get("winner"):
         raise HTTPException(status_code=409, detail="The game is over.")
     if commit_combat:
@@ -4393,12 +4687,21 @@ def start_engine_session(request: EngineStartGameRequest):
             1: str(sanitized.roster_1.get("faction_id", "")),
             2: str(sanitized.roster_2.get("faction_id", "")),
         },
+        # No name given: the store falls back to "Player 1".
+        player_names={1: sanitized.display_name} if sanitized.display_name else None,
     )
-    return respond(session, state)
+    return {
+        **respond(session, state, broadcast=False, player_id=1),
+        "join_code": session.join_code,
+        "player_token": session.player_tokens[1],
+    }
 
 
 @app.post("/api/engine/join-game/{join_code}")
-def join_engine_game(join_code: str):
+def join_engine_game(
+    join_code: str,
+    request: EngineJoinGameRequest | None = None,
+):
     try:
         session = ACTIVE_GAMES.get_by_join_code(join_code)
     except GameNotFound as error:
@@ -4407,22 +4710,55 @@ def join_engine_game(join_code: str):
     with session.lock:
         if session.player_2_joined and manager.is_connected(session.game_id, 2):
             raise HTTPException(status_code=409, detail="Player 2 has already joined this game.")
+        # Name first: a clash with Player 1 is refused before any token is issued.
+        name_player(session, 2, request.display_name if request is not None else None)
+        player_token = session.issue_player_token(2)
         session.player_2_joined = True
-        response = respond(session, broadcast=False)
+        # The join is broadcast below, so it gets a new version; the joiner's reply carries it.
+        joined_version = session.next_state_version()
+        response = respond(session, broadcast=False, player_id=2)
+        joined_state = with_display_names(session, session.state_copy())
+        ACTIVE_GAMES.persist(session.game_id)
     manager.broadcast_to_game(session.game_id, {
         "type": "player_joined",
         "player_id": 2,
         "game_id": session.game_id,
-        "game_state": response["game_state"],
+        "state_version": joined_version,
+        "game_state": joined_state,
         "player_2_joined": True,
+        "player_names": dict(session.player_names),
     })
-    return {**response, "player_id": 2}
+    return {**response, "player_token": player_token}
+
+
+@app.post("/api/engine/player-name/{game_id}")
+def update_engine_player_name(
+    game_id: str,
+    request: EnginePlayerNameRequest,
+    authorization: str | None = Header(default=None),
+):
+    session = get_session(game_id)
+    token = token_from_authorization(authorization)
+    authenticate_player_token(session, token, request.player_id)
+    with session.lock:
+        name_player(session, request.player_id, request.display_name)
+        return respond(session, player_id=request.player_id)
 
 
 @app.post("/api/engine/configure-game/{game_id}")
-def configure_engine_game(game_id: str, request: EngineGameSetupRequest):
+def configure_engine_game(
+    game_id: str,
+    request: EngineGameSetupRequest,
+    authorization: str | None = Header(default=None),
+):
     session = get_session(game_id)
+    token = token_from_authorization(authorization)
+    authenticate_player_token(session, token, request.player_id)
+    if request.player_id != 1:
+        raise HTTPException(status_code=403, detail="Only Player 1 can configure the game.")
     with session.lock:
+        if request.display_name is not None:
+            name_player(session, 1, request.display_name)
         state = session.state
         missions = resolve_primary_missions(
             request.mission_mode,
@@ -4441,29 +4777,57 @@ def configure_engine_game(game_id: str, request: EngineGameSetupRequest):
             "objectives": get_objectives_for_map(request.deployment_map),
         })
         store_state(session, state)
-        return respond(session)
+        session.game_configured = True
+        return respond(session, player_id=request.player_id)
 
 
 @app.websocket("/ws/game/{game_id}/{player_id}")
-async def game_room_socket(websocket: WebSocket, game_id: str, player_id: int):
+async def game_room_socket(
+    websocket: WebSocket,
+    game_id: str,
+    player_id: int,
+    token: str | None = Query(default=None),
+):
+    async def reject(code: int, reason: str) -> None:
+        # Accept first: a socket closed during the handshake reaches the browser as a
+        # plain failed connection (1006), and the client could not tell why.
+        await websocket.accept()
+        await websocket.close(code=code, reason=reason)
+
     if player_id not in (1, 2):
-        await websocket.close(code=4400, reason="Invalid player id.")
+        await reject(4400, "Invalid player id.")
         return
     try:
         session = ACTIVE_GAMES.get(game_id)
     except GameNotFound:
-        await websocket.close(code=4404, reason="Game not found.")
+        await reject(4404, "Game not found.")
+        return
+    if not token:
+        logger.info("Rejected WebSocket for game %s player %s: no player token", game_id, player_id)
+        await reject(WS_CLOSE_AUTH_FAILED, "A player token is required.")
         return
 
     with session.lock:
-        if player_id == 2 and not session.player_2_joined:
-            await websocket.close(code=4403, reason="Join the game before connecting.")
-            return
+        player_2_waiting = player_id == 2 and not session.player_2_joined
+        if not player_2_waiting:
+            try:
+                authenticate_player_token(session, token, player_id)
+            except HTTPException as error:
+                auth_error: str | None = str(error.detail)
+            else:
+                auth_error = None
+    if player_2_waiting:
+        await reject(4403, "Join the game before connecting.")
+        return
+    if auth_error is not None:
+        # Unknown, rotated and other players' tokens are all refused the same way.
+        await reject(WS_CLOSE_AUTH_FAILED, auth_error)
+        return
 
     await manager.connect(websocket, game_id, player_id)
     try:
         with session.lock:
-            snapshot = respond(session, broadcast=False)
+            snapshot = respond(session, broadcast=False, player_id=player_id)
         await websocket.send_json({
             "type": "snapshot",
             **snapshot,
@@ -4482,27 +4846,78 @@ async def game_room_socket(websocket: WebSocket, game_id: str, player_id: int):
                 session = None
             if session is not None:
                 with session.lock:
-                    session.player_2_joined = False
-                    snapshot = respond(session, broadcast=False)
+                    current_state = with_display_names(session, session.state_copy())
+                    disconnected_version = session.next_state_version()
+                ACTIVE_GAMES.persist(game_id)
                 manager.broadcast_to_game(game_id, {
-                    "type": "player_left",
+                    "type": "player_disconnected",
                     "player_id": 2,
                     "game_id": game_id,
-                    "game_state": snapshot["game_state"],
-                    "player_2_joined": False,
+                    "state_version": disconnected_version,
+                    "game_state": current_state,
+                    "player_2_joined": True,
                 })
 
 
 @app.get("/api/engine/games/{game_id}")
-def get_engine_game(game_id: str):
+def get_engine_game(
+    game_id: str,
+    player_id: int = Query(..., ge=1, le=2),
+    authorization: str | None = Header(default=None),
+):
     session = get_session(game_id)
+    token = token_from_authorization(authorization)
+    authenticate_player_token(session, token, player_id)
     with session.lock:
         extras = (
             {"combat_result": redact_combat_result(session.pending_combat)}
             if session.pending_combat is not None
             else {}
         )
-        return respond(session, None, extras, broadcast=False)
+        extras.update({
+            "roll_off": copy.deepcopy(session.roll_off),
+            "deployment_order_chosen": session.deployment_order_chosen,
+        })
+        return respond(session, None, extras, broadcast=False, player_id=player_id)
+
+
+@app.get("/api/engine/games/{game_id}/me")
+def get_engine_game_player(
+    game_id: str,
+    authorization: str | None = Header(default=None),
+):
+    """Who the caller's token belongs to. A cheap check for a client resuming a saved
+    session: 404 means the game no longer exists, 401 means the token is not (or no
+    longer) valid. Either way the client should forget the session."""
+    session = get_session(game_id)
+    token = token_from_authorization(authorization)
+    with session.lock:
+        player_id = authenticate_player_token(session, token)
+        return {
+            "game_id": session.game_id,
+            "player_id": player_id,
+            "display_name": session.player_names.get(player_id),
+            "join_code": session.join_code,
+            "player_2_joined": session.player_2_joined,
+            "game_configured": session.game_configured,
+        }
+
+
+@app.post("/api/engine/games/{game_id}/rotate-token")
+def rotate_player_token(
+    game_id: str,
+    authorization: str | None = Header(default=None),
+):
+    """Swap the caller's player token for a fresh one. The old token stops working for
+    HTTP at once, and a WebSocket opened with it is closed with code 4002."""
+    session = get_session(game_id)
+    old_token = token_from_authorization(authorization)
+    with session.lock:
+        player_id = authenticate_player_token(session, old_token)
+        new_token = session.rotate_player_token(player_id)
+    ACTIVE_GAMES.persist(game_id)
+    manager.close_player(game_id, player_id, WS_CLOSE_TOKEN_ROTATED, "Player token rotated.")
+    return {"game_id": game_id, "player_id": player_id, "player_token": new_token}
 
 
 SIMPLE_STATE_ACTIONS: dict[str, tuple[type[BaseModel], Callable[[Any], Any]]] = {
@@ -4531,12 +4946,12 @@ def register_simple_state_action(
     model: type[BaseModel],
     handler: Callable[[Any], Any],
 ) -> None:
-    def endpoint(request: EngineActionRequest):
+    def endpoint(request: EngineActionRequest = Depends(authenticated_engine_action)):
         session = get_session(request.game_id)
         with session.lock:
-            begin_action(session)
+            begin_action(session, request)
             state, extras = run_state_action(session, model, handler, request.action_data)
-            return respond(session, state, extras)
+            return respond(session, state, extras, player_id=request.player_id)
 
     endpoint.__name__ = f"engine_{action.replace('-', '_')}"
     app.post(f"/api/engine/{action}")(endpoint)
@@ -4547,10 +4962,10 @@ for _action, (_model, _handler) in SIMPLE_STATE_ACTIONS.items():
 
 
 @app.post("/api/engine/roll-off")
-def engine_roll_off(request: EngineActionRequest):
+def engine_roll_off(request: EngineActionRequest = Depends(authenticated_engine_action)):
     session = get_session(request.game_id)
     with session.lock:
-        begin_action(session)
+        begin_action(session, request)
         parse_model(EmptyActionData, request.action_data)
         state = session.state
         require_phase(state, "Deployment", "The roll-off happens before deployment.")
@@ -4562,14 +4977,14 @@ def engine_roll_off(request: EngineActionRequest):
             "p2": second,
             "winner": None if first == second else (1 if first > second else 2),
         }
-        return respond(session, None, {"roll_off": dict(session.roll_off)})
+        return respond(session, None, {"roll_off": dict(session.roll_off)}, player_id=request.player_id)
 
 
 @app.post("/api/engine/choose-deployment-order")
-def engine_choose_deployment_order(request: EngineActionRequest):
+def engine_choose_deployment_order(request: EngineActionRequest = Depends(authenticated_engine_action)):
     session = get_session(request.game_id)
     with session.lock:
-        begin_action(session)
+        begin_action(session, request)
         action = parse_model(DeploymentOrderActionData, request.action_data)
         state = session.state
         require_phase(state, "Deployment", "The deployment order is chosen before deployment.")
@@ -4583,15 +4998,15 @@ def engine_choose_deployment_order(request: EngineActionRequest):
         state["defender_id"] = 3 - attacker
         state["active_player"] = attacker
         session.deployment_order_chosen = True
-        return respond(session)
+        return respond(session, player_id=request.player_id)
 
 
 @app.post("/api/engine/declare-advance")
-def engine_declare_advance(request: EngineActionRequest):
+def engine_declare_advance(request: EngineActionRequest = Depends(authenticated_engine_action)):
     """Roll a unit's Advance on the server, once, before it moves."""
     session = get_session(request.game_id)
     with session.lock:
-        begin_action(session)
+        begin_action(session, request)
         action = parse_model(UnitActionData, request.action_data)
         state = session.state
         require_phase(state, "Movement", "Units can only Advance during the Movement phase.")
@@ -4620,7 +5035,7 @@ def engine_declare_advance(request: EngineActionRequest):
             "advance_bonus": bonus,
             "movement_allowance": unit["advance_movement"],
             "has_advanced": True,
-        })
+        }, player_id=request.player_id)
 
 
 FRIENDLY_SPACING_INCHES = 1.5
@@ -4726,10 +5141,10 @@ def check_move_path(state: dict[str, Any], unit_id: str, x: float, y: float) -> 
 
 
 @app.post("/api/engine/move-unit")
-def engine_move_unit(request: EngineActionRequest):
+def engine_move_unit(request: EngineActionRequest = Depends(authenticated_engine_action)):
     session = get_session(request.game_id)
     with session.lock:
-        begin_action(session)
+        begin_action(session, request)
         data = request.action_data
         unit_id, x, y = data.get("unit_id"), data.get("x"), data.get("y")
         if isinstance(unit_id, str) and isinstance(x, (int, float)) and isinstance(y, (int, float)):
@@ -4747,14 +5162,14 @@ def engine_move_unit(request: EngineActionRequest):
             data,
             server_values={"movement_bonus": bonus},
         )
-        return respond(session, state, extras)
+        return respond(session, state, extras, player_id=request.player_id)
 
 
 @app.post("/api/engine/move-model")
-def engine_move_model(request: EngineActionRequest):
+def engine_move_model(request: EngineActionRequest = Depends(authenticated_engine_action)):
     session = get_session(request.game_id)
     with session.lock:
-        begin_action(session)
+        begin_action(session, request)
         action = parse_model(EngineModelMoveAction, request.action_data)
         state = session.state
         require_phase(state, "Movement", "Models can only move during the Movement phase.")
@@ -4868,14 +5283,14 @@ def engine_move_model(request: EngineActionRequest):
         unit["model_count"] = get_model_count(hydrated_unit)
         session.model_move_origins[action.unit_id] = origins
         store_state(session, state)
-        return respond(session)
+        return respond(session, player_id=request.player_id)
 
 
 @app.post("/api/engine/remain-stationary")
-def engine_remain_stationary(request: EngineActionRequest):
+def engine_remain_stationary(request: EngineActionRequest = Depends(authenticated_engine_action)):
     session = get_session(request.game_id)
     with session.lock:
-        begin_action(session)
+        begin_action(session, request)
         action = parse_model(UnitActionData, request.action_data)
         state = session.state
         require_phase(state, "Movement", "Units can only remain stationary during the Movement phase.")
@@ -4888,14 +5303,14 @@ def engine_remain_stationary(request: EngineActionRequest):
             raise HTTPException(status_code=409, detail="This unit has already chosen to Advance this turn.")
         unit["has_moved"] = True
         unit["remained_stationary"] = True
-        return respond(session)
+        return respond(session, player_id=request.player_id)
 
 
 @app.post("/api/engine/embark")
-def engine_embark(request: EngineActionRequest):
+def engine_embark(request: EngineActionRequest = Depends(authenticated_engine_action)):
     session = get_session(request.game_id)
     with session.lock:
-        begin_action(session)
+        begin_action(session, request)
         action = parse_model(EmbarkActionData, request.action_data)
         state = session.state
         require_phase(state, "Movement", "Units can only embark during the Movement phase.")
@@ -4923,14 +5338,14 @@ def engine_embark(request: EngineActionRequest):
             "x": transport.get("x", 0.0),
             "y": transport.get("y", 0.0),
         })
-        return respond(session)
+        return respond(session, player_id=request.player_id)
 
 
 @app.post("/api/engine/disembark")
-def engine_disembark(request: EngineActionRequest):
+def engine_disembark(request: EngineActionRequest = Depends(authenticated_engine_action)):
     session = get_session(request.game_id)
     with session.lock:
-        begin_action(session)
+        begin_action(session, request)
         action = parse_model(DisembarkActionData, request.action_data)
         state = session.state
         require_phase(state, "Movement", "Units can only disembark during the Movement phase.")
@@ -4964,53 +5379,55 @@ def engine_disembark(request: EngineActionRequest):
         transport["embarked_units"] = [
             unit_id for unit_id in transport.get("embarked_units", []) if unit_id != action.passenger_id
         ]
-        return respond(session, None, {"transport_moved": transport_moved})
+        return respond(session, None, {"transport_moved": transport_moved}, player_id=request.player_id)
 
 
 @app.post("/api/engine/start-charge")
-def engine_start_charge(request: EngineActionRequest):
+def engine_start_charge(request: EngineActionRequest = Depends(authenticated_engine_action)):
     session = get_session(request.game_id)
     with session.lock:
-        begin_action(session)
+        begin_action(session, request)
         parse_model(EmptyActionData, request.action_data)
         require_phase(session.state, "Shooting", "The Charge phase follows the Shooting phase.")
         session.state["phase"] = "Charge"
-        return respond(session)
+        return respond(session, player_id=request.player_id)
 
 
 @app.post("/api/engine/start-fight")
-def engine_start_fight(request: EngineActionRequest):
+def engine_start_fight(request: EngineActionRequest = Depends(authenticated_engine_action)):
     session = get_session(request.game_id)
     with session.lock:
-        begin_action(session)
+        begin_action(session, request)
         parse_model(EmptyActionData, request.action_data)
         require_phase(session.state, "Charge", "The Fight phase follows the Charge phase.")
         state, extras = run_state_action(session, EngineEndTurnRequest, start_engine_fight, {})
-        return respond(session, state, extras)
+        return respond(session, state, extras, player_id=request.player_id)
 
 
 @app.post("/api/engine/end-turn")
-def engine_end_turn(request: EngineActionRequest):
+def engine_end_turn(request: EngineActionRequest = Depends(authenticated_engine_action)):
     session = get_session(request.game_id)
     with session.lock:
-        begin_action(session)
+        begin_action(session, request)
         parse_model(EmptyActionData, request.action_data)
         if session.state.get("phase") == "Deployment":
             raise HTTPException(status_code=409, detail="Finish deployment before ending a turn.")
         state, extras = run_state_action(session, EngineEndTurnRequest, end_engine_turn, {})
         session.reset_turn_tracking()
-        return respond(session, state, extras)
+        return respond(session, state, extras, player_id=request.player_id)
 
 
 @app.post("/api/engine/draw-secondary-missions")
-def engine_draw_secondary_missions(request: EngineActionRequest):
+def engine_draw_secondary_missions(request: EngineActionRequest = Depends(authenticated_engine_action)):
     session = get_session(request.game_id)
     with session.lock:
-        begin_action(session)
+        begin_action(session, request)
         parse_model(EmptyActionData, request.action_data)
         state = session.state
         require_phase(state, "Command", "Secondary missions can only be drawn during the Command phase.")
         active_player = int(state["active_player"])
+        if request.player_id != active_player:
+            raise HTTPException(status_code=403, detail="Only the active player can draw secondary missions.")
         drawn_turn_key = f"player_{active_player}_secondary_drawn_turn"
         if int(state[drawn_turn_key]) == int(state["turn"]):
             raise HTTPException(
@@ -5036,14 +5453,19 @@ def engine_draw_secondary_missions(request: EngineActionRequest):
 
         state["secondary_hand"] = hand.copy()
         state[drawn_turn_key] = int(state["turn"])
-        return respond(session, extras={"drawn_secondaries": drawn})
+        return respond(
+            session,
+            extras={"drawn_secondaries": drawn},
+            player_id=request.player_id,
+            private_fields={"drawn_secondaries": request.player_id},
+        )
 
 
 @app.post("/api/engine/charge")
-def engine_charge(request: EngineActionRequest):
+def engine_charge(request: EngineActionRequest = Depends(authenticated_engine_action)):
     session = get_session(request.game_id)
     with session.lock:
-        begin_action(session)
+        begin_action(session, request)
         action = parse_model(ChargeActionData, request.action_data)
         state = session.state
         attacker = find_unit(state, action.attacker_id)
@@ -5076,14 +5498,14 @@ def engine_charge(request: EngineActionRequest):
         if extras.get("charge_result"):
             session.charged_units.add(action.attacker_id)
             session.charge_rolls.pop(action.attacker_id, None)
-        return respond(session, state_after, extras)
+        return respond(session, state_after, extras, player_id=request.player_id)
 
 
 @app.post("/api/engine/declare-charge")
-def engine_declare_charge(request: EngineActionRequest):
+def engine_declare_charge(request: EngineActionRequest = Depends(authenticated_engine_action)):
     session = get_session(request.game_id)
     with session.lock:
-        begin_action(session)
+        begin_action(session, request)
         action = parse_model(DeclareChargeActionData, request.action_data)
         require_phase(session.state, "Charge", "Charges can only be declared during the Charge phase.")
         attacker = find_unit(session.state, action.attacker_id)
@@ -5119,14 +5541,18 @@ def engine_declare_charge(request: EngineActionRequest):
             raise HTTPException(status_code=409, detail="This unit has already rolled to charge.")
         rolls = [random.randint(1, 6), random.randint(1, 6)]
         session.charge_rolls[action.attacker_id] = rolls
-        return respond(session, extras={"charge_rolls": rolls, "charge_total": sum(rolls)})
+        return respond(
+            session,
+            extras={"charge_rolls": rolls, "charge_total": sum(rolls)},
+            player_id=request.player_id,
+        )
 
 
 @app.post("/api/engine/heroic-intervention")
-def engine_heroic_intervention(request: EngineActionRequest):
+def engine_heroic_intervention(request: EngineActionRequest = Depends(authenticated_engine_action)):
     session = get_session(request.game_id)
     with session.lock:
-        begin_action(session)
+        begin_action(session, request)
         charging_unit_id = request.action_data.get("charging_unit_id")
         if charging_unit_id in session.heroic_interventions:
             raise HTTPException(status_code=409, detail="A Heroic Intervention was already made against this charge.")
@@ -5137,15 +5563,15 @@ def engine_heroic_intervention(request: EngineActionRequest):
             request.action_data,
         )
         session.heroic_interventions.add(str(charging_unit_id))
-        return respond(session, state, extras)
+        return respond(session, state, extras, player_id=request.player_id)
 
 
 @app.post("/api/engine/shoot")
-def engine_shoot(request: EngineActionRequest):
+def engine_shoot(request: EngineActionRequest = Depends(authenticated_engine_action)):
     """Roll an attack. Damage is applied by apply-damage once every die is revealed."""
     session = get_session(request.game_id)
     with session.lock:
-        begin_action(session)
+        begin_action(session, request)
         action = parse_model(ShootActionData, request.action_data)
         shoot_request, is_melee = build_shoot_request(session, action)
         result = shoot_engine_attack(shoot_request)
@@ -5169,15 +5595,20 @@ def engine_shoot(request: EngineActionRequest):
             result=copy.deepcopy(result),
             revealed_stage="save" if auto_resolved else "hit",
         )
-        return respond(session, None, {"combat_result": redact_combat_result(session.pending_combat)})
+        return respond(
+            session,
+            None,
+            {"combat_result": redact_combat_result(session.pending_combat)},
+            player_id=request.player_id,
+        )
 
 
 @app.post("/api/engine/combat-step")
-def engine_combat_step(request: EngineActionRequest):
+def engine_combat_step(request: EngineActionRequest = Depends(authenticated_engine_action)):
     """Reveal the next stage of dice for the attack in progress."""
     session = get_session(request.game_id)
     with session.lock:
-        begin_action(session, commit_combat=False)
+        begin_action(session, request, commit_combat=False)
         parse_model(EmptyActionData, request.action_data)
         pending = session.pending_combat
         if pending is None:
@@ -5186,14 +5617,19 @@ def engine_combat_step(request: EngineActionRequest):
         if index == len(COMBAT_STAGES) - 1:
             raise HTTPException(status_code=409, detail="Every roll has already been revealed.")
         pending.revealed_stage = COMBAT_STAGES[index + 1]
-        return respond(session, None, {"combat_result": redact_combat_result(pending)})
+        return respond(
+            session,
+            None,
+            {"combat_result": redact_combat_result(pending)},
+            player_id=request.player_id,
+        )
 
 
 @app.post("/api/engine/combat-reroll")
-def engine_combat_reroll(request: EngineActionRequest):
+def engine_combat_reroll(request: EngineActionRequest = Depends(authenticated_engine_action)):
     session = get_session(request.game_id)
     with session.lock:
-        begin_action(session, commit_combat=False)
+        begin_action(session, request, commit_combat=False)
         action = parse_model(CombatStageActionData, request.action_data)
         pending = require_pending_stage(session, action.stage)
         if action.stage in pending.rerolled_stages:
@@ -5226,14 +5662,19 @@ def engine_combat_reroll(request: EngineActionRequest):
         )
         session.state[cp_field] = int(session.state[cp_field]) - 1
         pending.rerolled_stages.add(action.stage)
-        return respond(session, None, {"combat_result": redact_combat_result(pending)})
+        return respond(
+            session,
+            None,
+            {"combat_result": redact_combat_result(pending)},
+            player_id=request.player_id,
+        )
 
 
 @app.post("/api/engine/miracle-combat-roll")
-def engine_miracle_combat_roll(request: EngineActionRequest):
+def engine_miracle_combat_roll(request: EngineActionRequest = Depends(authenticated_engine_action)):
     session = get_session(request.game_id)
     with session.lock:
-        begin_action(session, commit_combat=False)
+        begin_action(session, request, commit_combat=False)
         action = parse_model(MiracleCombatActionData, request.action_data)
         pending = require_pending_stage(session, action.stage)
         # roll_index counts across every weapon's dice; find the weapon that rolled it.
@@ -5265,20 +5706,27 @@ def engine_miracle_combat_roll(request: EngineActionRequest):
         return respond(session, legacy["game_state"], {
             "combat_result": redact_combat_result(pending),
             "value": legacy["value"],
-        })
+        }, player_id=request.player_id)
 
 
 @app.post("/api/engine/apply-damage")
-def engine_apply_damage(request: EngineActionRequest):
+def engine_apply_damage(request: EngineActionRequest = Depends(authenticated_engine_action)):
     session = get_session(request.game_id)
     with session.lock:
-        begin_action(session, commit_combat=False)
+        begin_action(session, request, commit_combat=False)
         parse_model(EmptyActionData, request.action_data)
         pending = session.pending_combat
         if pending is None:
             raise HTTPException(status_code=409, detail="There is no attack in progress.")
         if pending.revealed_stage != COMBAT_STAGES[-1]:
             raise HTTPException(status_code=409, detail="Reveal every roll before applying damage.")
+        scoring_player = pending.attacker_team
         outcome = commit_pending_combat(session) or {}
         state = outcome.pop("game_state", None)
-        return respond(session, state, outcome)
+        return respond(
+            session,
+            state,
+            outcome,
+            player_id=request.player_id,
+            private_fields={"secondary_objectives_completed": scoring_player},
+        )

@@ -8,6 +8,7 @@ from dataclasses import asdict
 import pytest
 from fastapi import HTTPException
 
+import roster_creator.api as api
 from roster_creator.api import ACTIVE_GAMES, EngineActionRequest, EngineEndTurnRequest, app
 from roster_creator.engine.state import BoardUnit
 
@@ -22,9 +23,12 @@ ENDPOINTS = {route.path: route.endpoint for route in app.routes if hasattr(route
 
 @pytest.fixture(autouse=True)
 def clear_games():
+    persistence_path = ACTIVE_GAMES.persistence_path
+    ACTIVE_GAMES.persistence_path = None
     ACTIVE_GAMES.clear()
     yield
     ACTIVE_GAMES.clear()
+    ACTIVE_GAMES.persistence_path = persistence_path
 
 
 def unit(instance_id: str, team: int, x: float, y: float = 10.0, weapons=(), **overrides) -> BoardUnit:
@@ -52,11 +56,25 @@ def new_game(player_1: list[BoardUnit], player_2: list[BoardUnit]) -> str:
         player_1_units=[asdict(item) for item in player_1],
         player_2_units=[asdict(item) for item in player_2],
     ).model_dump()
-    return ACTIVE_GAMES.create(state, {1: "astra-militarum", 2: "orks"}).game_id
+    session = ACTIVE_GAMES.create(state, {1: "astra-militarum", 2: "orks"})
+    session.issue_player_token(2)
+    session.player_2_joined = True
+    return session.game_id
 
 
 def shoot(game_id: str, attacker_id: str, target_id: str) -> dict:
-    request = EngineActionRequest(game_id=game_id, action_data={"attacker_id": attacker_id, "target_id": target_id})
+    session = ACTIVE_GAMES.get(game_id)
+    attacker = next(
+        unit for unit in [*session.state["player_1_units"], *session.state["player_2_units"]]
+        if unit.get("instance_id") == attacker_id
+    )
+    player_id = int(attacker["team"])
+    request = EngineActionRequest(
+        game_id=game_id,
+        player_id=player_id,
+        action_data={"attacker_id": attacker_id, "target_id": target_id},
+    )
+    api.authenticated_engine_action(request, f"Bearer {session.player_tokens[player_id]}")
     return ENDPOINTS["/api/engine/shoot"](request)["combat_result"]
 
 

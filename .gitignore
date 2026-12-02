@@ -10,5 +10,7 @@ __pycache__/
 
 # Ignore databases and local data
 data-schema/factions/
+roster_creator/active_games.json
+roster_creator/active_games.json.tmp
 
 .env

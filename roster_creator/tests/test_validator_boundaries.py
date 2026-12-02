@@ -80,12 +80,12 @@ def test_exact_fill_is_legal_and_one_point_less_is_not(ds, squads):
     assert "POINTS_EXCEEDED" in codes(roster(total - 1, *entries), ds)
 
 
-def test_BUG_invalid_size_does_not_silently_count_as_zero_points(ds):
-    # compute_points() adds nothing for an out-of-tier size, so a roster full of
-    # size-4 Intercessors "costs" 0 pts. INVALID_UNIT_SIZE fires, but the points
-    # readout shown to the user is wrong while it does.
+def test_invalid_size_prices_as_zero_points(ds):
+    # An out-of-tier size must not be priced at the nearest tier: it contributes
+    # 0 pts here, and validate() reports INVALID_UNIT_SIZE for the entry.
     r = roster(2000, E("a", "intercessor-squad", 4))
-    assert compute_points(r, ds) != 0
+    assert compute_points(r, ds) == 0
+    assert "INVALID_UNIT_SIZE" in codes(r, ds)
 
 
 def test_BUG_unit_count_tiers_are_ignored(ds):
@@ -123,12 +123,12 @@ def test_warlord_on_epic_hero_is_fine(ds):
     assert validate(r, ds) == []
 
 
-def test_two_warlords_hides_character_check(ds):
-    # Documents current behaviour: with >1 warlord the CHARACTER check is skipped,
-    # so the user fixes one error and a *new* one appears. Consider reporting both.
+def test_warlord_character_check_applies_to_each_warlord(ds):
+    # With multiple Warlords, MULTIPLE_WARLORDS is reported and every nominated
+    # Warlord is still checked for the CHARACTER keyword at the point of entry.
     r = roster(2000, E("a", "captain", is_warlord=True),
                E("b", "intercessor-squad", 5, is_warlord=True))
-    assert codes(r, ds) == ["MULTIPLE_WARLORDS"]
+    assert codes(r, ds) == ["MULTIPLE_WARLORDS", "WARLORD_NOT_CHARACTER"]
 
 
 # ───────────── 3. Rule of Three ─────────────

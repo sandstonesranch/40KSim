@@ -221,8 +221,11 @@ def compute_points(roster: Roster, ds: Dataset) -> int:
         if unit is None:
             continue
         tier = _tier_for(unit, entry.size, copies[entry.datasheet_id])
-        if tier is None:   # invalid size: price at the nearest tier so the readout isn't 0
-            tier = min(unit.points, key=lambda t: abs(t["models"] - entry.size))
+        if tier is None:
+            # Invalid unit size: do not price it from the nearest tier.
+            # validate() reports INVALID_UNIT_SIZE for this entry instead, and
+            # pricing it here would hide that violation from the points readout.
+            continue
         if tier:
             total += tier["cost"]
         total += _enhancement_cost(roster, entry, ds)
@@ -258,8 +261,18 @@ def validate(roster: Roster, ds: Dataset) -> list[Violation]:
             message=f"Roster must have exactly one Warlord, but {len(warlords)} were nominated",
             entry_id=warlords[1].instance_id,
         ))
-    elif len(warlords) == 1:
-        warlord_entry = warlords[0]
+    elif len(warlords) > 1:
+        violations.append(Violation(
+            code="MULTIPLE_WARLORDS",
+            severity=Severity.ERROR,
+            message=f"Roster must have exactly one Warlord, but {len(warlords)} were nominated",
+            entry_id=warlords[1].instance_id,
+        ))
+
+    # A Warlord must be a CHARACTER: check at the point of entry for every
+    # nominated Warlord, so the violation is reported even when the roster
+    # nominates more than one (the count errors above do not suppress it).
+    for warlord_entry in warlords:
         unit = ds.units.find(warlord_entry.datasheet_id)
         if unit:
             keywords = [k.upper() for k in unit.keywords]
