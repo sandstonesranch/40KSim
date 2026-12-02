@@ -8,13 +8,13 @@
 :root {
   color-scheme: dark;
   /* Dark cohesive palette — slate / deep gray / dark navy, no white */
-  --bg-main: #0a0b10;
-  --bg-panel: #111319;
-  --surface-card: #161a22;
-  --surface-raised: #1e232c;
-  --surface-inset: #0d0f14;
-  --border-metal: #333842;
-  --border-gold: #b9975b;
+  --bg-main: #0a0505;
+  --bg-panel: #1a0b0b;
+  --surface-card: #1f1212;
+  --surface-raised: #2a1616;
+  --surface-inset: #080303;
+  --border-metal: #4a2a2a;
+  --border-gold: #c4a052;
   --border-gold-strong: #d4b87e;
   --text-main: #e8e8ea;
   --text-muted: #8a8f9a;
