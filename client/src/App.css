@@ -1018,32 +1018,32 @@ p {
 .dc-stats-row {
   display: grid;
   grid-template-columns: repeat(6, minmax(0, 1fr));
-  gap: 0.5rem;
-  padding: 1rem 1.5rem;
-  border-bottom: 1px solid #3a3a3a;
-  background: #292929;
+  gap: 1rem;
+  padding: 1.25rem 1.75rem;
+  border-bottom: 1px solid var(--border-metal);
+  background: var(--surface-raised);
 }
 
 .dc-stat-box {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 0.25rem;
-  padding: 0.55rem 0.25rem;
-  border: 1px solid #46413a;
-  border-radius: 0;
-  background: #1d1d1d;
+  gap: 0.5rem;
+  padding: 0.75rem 0.5rem;
+  border: 1px solid var(--border-metal);
+  border-radius: var(--radius-md);
+  background: var(--surface-card);
 }
 
 .dc-stat-box span {
-  color: #b9aa8d;
-  font-size: 0.75rem;
+  color: var(--text-main);
+  font-size: 0.85rem;
   font-weight: 700;
 }
 
 .dc-stat-box strong {
-  color: #f3ead9;
-  font-size: 1.15rem;
+  color: var(--accent-green-bright);
+  font-size: 1.25rem;
 }
 
 .dc-scroll-area {
@@ -1067,6 +1067,9 @@ p {
 
 .dc-weapon-table {
   width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  white-space: normal;
   border-collapse: collapse;
   font-size: 0.85rem;
 }
