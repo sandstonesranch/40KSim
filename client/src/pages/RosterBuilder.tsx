@@ -1,5 +1,5 @@
 import { startTransition, useState, useEffect, useRef, useMemo, type ChangeEvent } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { useNavigate } from 'react-router-dom';
 import '../App.css';
 
 const API_URL = import.meta.env.VITE_API_URL;
@@ -1167,15 +1167,6 @@ function RosterBuilder() {
   const totalPoints = roster.reduce((sum, unit) => sum + unit.points, 0);
   const remainingPoints = Math.max(pointsLimit - totalPoints, 0);
   const rosterModelCount = roster.reduce((sum, unit) => sum + unit.size, 0);
-  const rosterCharacterCount = roster.filter(unit =>
-    unit.keywords.some(keyword => keyword.toUpperCase() === 'CHARACTER')
-  ).length;
-  const rosterBattlelineCount = roster.filter(unit =>
-    unit.keywords.some(keyword => keyword.toUpperCase() === 'BATTLELINE')
-  ).length;
-  const rosterVehicleCount = roster.filter(unit =>
-    unit.keywords.some(keyword => keyword.toUpperCase() === 'VEHICLE')
-  ).length;
   const rosterProgress = pointsLimit > 0 ? Math.min((totalPoints / pointsLimit) * 100, 100) : 0;
   // Calculate the live loadout preview for the Datacard
   // 1. Find all weapons that are part of the options (the ones you can swap to)
@@ -1373,194 +1364,167 @@ function RosterBuilder() {
     );
   }
 
+  const handleChangeForce = () => {
+    if (roster.length > 0 && !window.confirm("Changing factions will clear your current roster. Are you sure?")) return;
+    setRoster([]);
+    setSelectedFaction("");
+    setSelectedDetachments([]);
+    setSelectionStep('grid');
+  };
+
+
   return (
     <div className="app-container roster-screen">
+      {/* ==================== HEADER ==================== */}
       <header className="top-bar">
-        <div className="header-left">
-          <div className="roster-terminal-brand">
-            <span className="roster-terminal-kicker">TACTICAL COGITATOR // ARRAY 01</span>
-            <h1>40Ksim Roster Builder</h1>
-          </div>
-
-          {/* SELECT FORCE zone */}
-          <div className="hud-zone">
-            <span className="hud-kicker">SELECT FORCE</span>
-            <div className="selected-faction-display" style={{ fontSize: '1.2rem', fontWeight: 'bold', color: 'var(--text-main)', marginRight: '1rem', display: 'flex', alignItems: 'center' }}>
-              {selectedFaction.includes('|') ? (
-                <>
-                  {selectedFactionDetails?.name || selectedFactionId}
-                  <span style={{ color: 'var(--border-gold)', margin: '0 0.5rem' }}>›</span>
-                  {selectedSubfaction}
-                </>
-              ) : (
-                selectedFactionDetails?.name || selectedFaction
-              )}
-            </div>
-            <button
-              className="danger info-btn"
-              onClick={() => {
-                if (roster.length > 0 && !window.confirm("Changing factions will clear your current roster. Are you sure?")) return;
-                setRoster([]);
-                setSelectedFaction("");
-                setSelectedDetachments([]);
-                setSelectionStep('grid');
-              }}
-            >
-              Change Force
-            </button>
-          </div>
-
-          {/* COMMAND CONSOLE zone */}
-          <div className="hud-zone">
-            <span className="hud-kicker">COMMAND CONSOLE</span>
-            <div className="detachment-group detachment-tags" aria-label="Selected detachments">
-              {selectedDetachments.length === 0 && (
-                <span className="detachment-tag-empty">No detachment</span>
-              )}
-              {selectedDetachments.map(id => (
-                <span className="detachment-tag" key={id}>
-                  <button
-                    type="button"
-                    className="detachment-tag-name"
-                    onClick={() => openDetachmentDetails(id)}
-                    title="Read detachment rules"
-                  >
-                    {getDetachmentName(id)}
-                  </button>
-                  <span className="detachment-tag-dp">{getDetachmentDP(id)} DP</span>
-                  <button
-                    type="button"
-                    className="detachment-tag-remove"
-                    aria-label={`Remove ${getDetachmentName(id)}`}
-                    onClick={() => removeDetachment(id)}
-                  >
-                    ×
-                  </button>
-                </span>
-              ))}
-              <button
-                type="button"
-                className="info-btn add-detachment-btn"
-                onClick={() => setIsDetachmentPickerOpen(true)}
-                disabled={detachments.length === selectedDetachments.length}
-              >
-                + Add Detachment
-              </button>
-            </div>
-
-            <select className="points-select" value={pointsLimit} onChange={(e) => setPointsLimit(Number(e.target.value))}>
-              <option value={500}>500 pts</option>
-              <option value={1000}>1000 pts</option>
-              <option value={2000}>2000 pts</option>
-              <option value={3000}>3000 pts</option>
-            </select>
-            <label className="force-disposition-picker">
-              <span>FORCE DISPOSITION</span>
-              <select
-                value={forceDisposition}
-                disabled={forceDispositions.length === 0}
-                onChange={event => setForceDisposition(event.currentTarget.value)}
-              >
-                {forceDispositions.map(disposition => (
-                  <option key={disposition} value={disposition}>{disposition}</option>
-                ))}
-              </select>
-              {forceDispositionError && <p role="alert">{forceDispositionError}</p>}
-            </label>
-          </div>
+        <div className="brand-zone">
+          <span className="roster-terminal-kicker">TACTICAL COGITATOR // ARRAY 01</span>
+          <h1>40Ksim Roster Builder</h1>
         </div>
 
-        <div className="header-right">
-          <div className="hud-zone telemetry-zone">
-            <span className="hud-kicker">TELEMETRY</span>
-            <div className={`points-display ${isOverLimit ? 'points-error' : ''}`}>
-              Total: <strong>{totalPoints}</strong> / {pointsLimit} pts
-            </div>
-            <div
-              className={`points-display dp-tracker ${isOverDetachmentLimit ? 'dp-over-limit' : ''}`}
-              title={`Detachment Points: ${pointsLimit} pts allows ${detachmentPointLimit} DP`}
-              role="status"
-            >
-              DP: <strong>{usedDetachmentPoints}</strong> / {detachmentPointLimit}
-            </div>
+        {/* SELECT FORCE */}
+        <div className="force-zone">
+          <span className="zone-kicker">FORCE</span>
+          <div className="force-display">
+            {selectedFaction.includes('|') ? (
+              <>
+                {selectedFactionDetails?.name || selectedFactionId}
+                <span className="force-sep">&#8250;</span>
+                {selectedSubfaction}
+              </>
+            ) : (
+              selectedFactionDetails?.name || selectedFaction
+            )}
           </div>
-
-          <div className="hud-zone action-zone">
-            <span className="hud-kicker">ACTIONS</span>
-            <input
-              type="file"
-              accept=".json"
-              ref={fileInputRef}
-              onChange={handleImport}
-              style={{ display: 'none' }}
-            />
-            <button className="import-btn" onClick={() => fileInputRef.current?.click()}>
-              Import List
-            </button>
-            <button className="export-btn" onClick={exportRoster} disabled={roster.length === 0}>
-              Save List
-            </button>
-            <button className="export-btn" onClick={printRoster} disabled={roster.length === 0}>
-              🖨️ Print List
-            </button>
+          <div className="detachment-chips">
+            {selectedDetachments.length === 0 && (
+              <span className="detachment-tag-empty">No detachment</span>
+            )}
+            {selectedDetachments.map(id => (
+              <span className="detachment-tag" key={id}>
+                <button
+                  type="button"
+                  className="detachment-tag-name"
+                  onClick={() => openDetachmentDetails(id)}
+                  title="Read detachment rules"
+                >
+                  {getDetachmentName(id)}
+                </button>
+                <span className="detachment-tag-dp">{getDetachmentDP(id)} DP</span>
+                <button
+                  type="button"
+                  className="detachment-tag-remove"
+                  aria-label={`Remove ${getDetachmentName(id)}`}
+                  onClick={() => removeDetachment(id)}
+                >
+                  &#215;
+                </button>
+              </span>
+            ))}
             <button
-              className="start-simulator-btn"
-              onClick={startSimulator}
-              disabled={!selectedFaction || roster.length === 0}
+              type="button"
+              className="info-btn add-detachment-btn"
+              onClick={() => setIsDetachmentPickerOpen(true)}
+              disabled={detachments.length === selectedDetachments.length}
             >
-              START SIMULATOR
+              + Add Detachment
             </button>
+          </div>
+          <select
+            className="points-select"
+            value={pointsLimit}
+            onChange={(e) => setPointsLimit(Number(e.target.value))}
+          >
+            <option value={500}>500 pts</option>
+            <option value={1000}>1000 pts</option>
+            <option value={2000}>2000 pts</option>
+            <option value={3000}>3000 pts</option>
+          </select>
+          <label className="force-disposition-picker">
+            <span>FORCE DISPOSITION</span>
+            <select
+              value={forceDisposition}
+              disabled={forceDispositions.length === 0}
+              onChange={event => setForceDisposition(event.currentTarget.value)}
+            >
+              {forceDispositions.map(disposition => (
+                <option key={disposition} value={disposition}>{disposition}</option>
+              ))}
+            </select>
+            {forceDispositionError && <p role="alert">{forceDispositionError}</p>}
+          </label>
+          <button className="btn danger" onClick={handleChangeForce}>
+            Change Force
+          </button>
+        </div>
+
+        {/* TELEMETRY */}
+        <div className="telemetry-zone">
+          <span className="zone-kicker">TELEMETRY</span>
+          <div className="telemetry-block points">
+            <span>TOTAL</span>
+            <strong className={isOverLimit ? 'points-error' : ''}>
+              {totalPoints} / {pointsLimit} pts
+            </strong>
+          </div>
+          <div className="telemetry-block dp">
+            <span>DETACHMENT POINTS</span>
+            <strong className={isOverDetachmentLimit ? 'dp-over-limit' : ''}>
+              {usedDetachmentPoints} / {detachmentPointLimit} DP
+            </strong>
+          </div>
+          <div className="telemetry-block models">
+            <span>MODELS</span>
+            <strong>{rosterModelCount}</strong>
+          </div>
+          <div className="telemetry-block validation">
+            <span>VALIDATION</span>
+            <strong className={violations.length === 0 ? 'valid' : 'invalid'}>
+              {violations.length === 0 ? 'CLEAR' : `${violations.length} omissions`}
+            </strong>
           </div>
         </div>
       </header>
 
-      <div className="main-content">
-        <nav className="roster-rail" aria-label="Roster console">
-          <span className="roster-rail-heading">TACTICAL CONSOLE</span>
-          <a className="roster-rail-link active" href="#current-roster">
-            <span aria-hidden="true">▤</span>
-            <span>Muster Roster</span>
-          </a>
-          <a className="roster-rail-link" href="#datasheet-list">
-            <span aria-hidden="true">⌕</span>
-            <span>Holy Datasheets</span>
-          </a>
-          <Link className="roster-rail-link" to="/codex">
-            <span aria-hidden="true">✣</span>
-            <span>Stratagems &amp; Liturgies</span>
-          </Link>
-          <a className="roster-rail-link" href="#validation-diagnostics">
-            <span aria-hidden="true">⚠</span>
-            <span>Validation Diagnostics</span>
-          </a>
-          <a className="roster-rail-link" href="#points-overview">
-            <span aria-hidden="true">◉</span>
-            <span>Cogitator Telemetry</span>
-          </a>
-          <Link className="roster-rail-link" to="/">
-            <span aria-hidden="true">⌂</span>
-            <span>Main Terminal</span>
-          </Link>
-          <Link className="roster-rail-link" to="/game">
-            <span aria-hidden="true">⚔</span>
-            <span>Battle Simulator</span>
-          </Link>
-          <Link className="roster-rail-link" to="/profile">
-            <span aria-hidden="true">◉</span>
-            <span>Operative Profile</span>
-          </Link>
-          <div className="roster-rail-footer">
-            <span>DOCTRINA DIRECTIVES</span>
-            <span>COGITATOR ONLINE</span>
+      {/* ==================== TELEMETRY STRIP ==================== */}
+      <div className="telemetry-strip">
+        <div className="strip-block points">
+          <span className="strip-label">FORCE QUOTA</span>
+          <div className="strip-bar">
+            <span style={{ width: `${rosterProgress}%` }} />
           </div>
-        </nav>
+          <span className="strip-value">
+            {totalPoints.toLocaleString()} / {pointsLimit.toLocaleString()} pts&#160;&#8212;&#160;{remainingPoints.toLocaleString()} pts surplus
+          </span>
+        </div>
+        <div className="strip-block dp">
+          <span className="strip-label">DETACHMENT BUDGET</span>
+          <div className="strip-bar">
+            <span style={{ width: `${Math.min((usedDetachmentPoints / Math.max(detachmentPointLimit, 1)) * 100, 100)}%` }} />
+          </div>
+          <span className="strip-value">
+            {usedDetachmentPoints} / {detachmentPointLimit} DP&#160;&#8212;&#160;{Math.max(0, detachmentPointLimit - usedDetachmentPoints)} DP remaining
+          </span>
+        </div>
+      </div>
 
-        <aside className="left-pane">
-          <div className="datasheet-browser-header" id="datasheet-list">
-            <span>LEX TACTICA IMPERIALIS</span>
-            <span>{Object.values(groupedUnits).reduce((count, units) => count + units.length, 0)} RECORDS</span>
+      {/* ==================== WORK AREA ==================== */}
+      <div className="work-area">
+        {/* LEFT — UNIT BROWSER */}
+        <aside className="unit-browser" id="datasheet-list">
+          <div className="pane-header">
+            <span>LEX TACTICA</span>
+            <span className="record-count">
+              {Object.values(groupedUnits).reduce((count, units) => count + units.length, 0)} RECORDS
+            </span>
           </div>
-          <input type="text" placeholder="Search datasheets..." value={search} onChange={(e) => setSearch(e.target.value)} className="search-input" />
+          <input
+            type="text"
+            placeholder="Search datasheets..."
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            className="search-input"
+          />
           <div className="unit-category-filters" aria-label="Filter datasheets">
             {[
               { id: 'all', label: 'ALL' },
@@ -1613,51 +1577,20 @@ function RosterBuilder() {
           </div>
         </aside>
 
-        <main className="right-pane" id="current-roster">
-          <section className="roster-command-overview" id="points-overview">
-            <div className="roster-overview-heading">
-              <div>
-                <span className="roster-overview-kicker">IMPERIAL ORDER OF BATTLE // STRIKE FORCE</span>
-                <h2>Active Muster Roster</h2>
-                <span className="roster-overview-subtitle">
-                  {selectedFaction.includes('|') ? selectedFaction.split('|')[1] : factions.find(f => f.id === selectedFaction)?.name}
-                  {selectedDetachments.length > 0 && ` · ${selectedDetachments.map(getDetachmentName).join(' + ')}`}
-                </span>
-              </div>
-              {roster.length > 0 && (
-                <div className={`validation-status ${validationError || violations.length > 0 ? 'invalid' : 'valid'}`}>
-                  {validationError ? '⚠ VALIDATION UNAVAILABLE' : violations.length === 0 ? '✓ LEX VALIDATED' : `✕ ${violations.length} OMISSIONS`}
-                </div>
-              )}
+        {/* CENTER — ACTIVE ROSTER */}
+        <main className="active-roster" id="current-roster">
+          <div className="roster-header">
+            <div>
+              <span className="roster-kicker">ACTIVE MUSTER ROSTER</span>
+              <h2>Order of Battle</h2>
+              <span className="roster-subtitle">
+                {selectedFaction.includes('|') ? selectedFaction.split('|')[1] : factions.find(f => f.id === selectedFaction)?.name}
+                {selectedDetachments.length > 0 && ` &#183; ${selectedDetachments.map(getDetachmentName).join(' + ')}`}
+              </span>
             </div>
-
-            <div className="roster-force-readout">
-              <span>FORCE QUOTA</span>
-              <strong>{totalPoints.toLocaleString()} <small>/ {pointsLimit.toLocaleString()} PTS</small></strong>
-              <div
-                className="roster-force-progress"
-                role="progressbar"
-                aria-label="Points limit used"
-                aria-valuemin={0}
-                aria-valuemax={pointsLimit}
-                aria-valuenow={Math.min(totalPoints, pointsLimit)}
-              >
-                <span style={{ width: `${rosterProgress}%` }} />
-              </div>
-              <span>{remainingPoints.toLocaleString()} PTS SURPLUS</span>
+            <div className={`validation-badge ${validationError || violations.length > 0 ? 'invalid' : 'valid'}`}>
+              {validationError ? '&#9888; VALIDATION UNAVAILABLE' : violations.length === 0 ? '&#10003; LEX VALIDATED' : `&#10007; ${violations.length} omissions`}
             </div>
-
-            <div className="roster-metrics-grid">
-              <div className="roster-metric"><span>COMMAND</span><strong>{rosterCharacterCount} UNIT{rosterCharacterCount === 1 ? '' : 'S'}</strong></div>
-              <div className="roster-metric"><span>BATTLELINE CORE</span><strong>{rosterBattlelineCount} UNIT{rosterBattlelineCount === 1 ? '' : 'S'}</strong></div>
-              <div className="roster-metric"><span>ARMORED ASSETS</span><strong>{rosterVehicleCount} UNIT{rosterVehicleCount === 1 ? '' : 'S'}</strong></div>
-              <div className="roster-metric"><span>FORCE STRENGTH</span><strong>{rosterModelCount} MODEL{rosterModelCount === 1 ? '' : 'S'}</strong></div>
-            </div>
-          </section>
-
-          <div className="right-pane-header" id="validation-diagnostics">
-            <h2>Current Roster</h2>
-            <span className="roster-record-count">{roster.length} SELECTED RECORDS</span>
           </div>
 
           {validationError && <p role="alert">{validationError}</p>}
@@ -1672,7 +1605,13 @@ function RosterBuilder() {
             </div>
           )}
 
-          {roster.length === 0 ? <p className="empty-text">Click a unit to view its datasheet.</p> : (
+          {roster.length === 0 ? (
+            <div className="empty-state">
+              <span className="empty-icon">&#10005;</span>
+              <h3>No units mustered yet</h3>
+              <p>Select a datasheet from the Lexica on the left to add it to the roster.</p>
+            </div>
+          ) : (
             <ul className="roster-list">
               {roster.map((unit, index) => {
                 const unitVios = unitViolations[unit.instanceId];
@@ -1682,34 +1621,35 @@ function RosterBuilder() {
                     className={`roster-item ${unit.is_warlord ? 'warlord' : ''}${unitVios?.length ? ' has-violations' : ''}`}
                   >
                     <div className="roster-item-top-row">
-                    <div className="item-info clickable" onClick={() => openUnitModal(unit.id, unit.instanceId)}>
-                      <span className="roster-unit-type">
-                        {unit.is_warlord
-                          ? 'SUPREME WARLORD'
-                          : unit.keywords.some(keyword => keyword.toUpperCase() === 'CHARACTER')
-                            ? 'CHARACTER'
-                            : unit.keywords.some(keyword => keyword.toUpperCase() === 'BATTLELINE')
-                              ? 'BATTLELINE'
-                              : 'FIELD FORMATION'}
-                      </span>
-                      <span className="roster-unit-name">{unit.name}</span>
-                      <div className="roster-unit-title-line">
-                        <span className="item-size">{unit.size} models</span>
-                        {unit.is_warlord && <span className="warlord-badge">WARLORD</span>}
-                        {unitVios?.length && (
-                          <span
-                            className="roster-unit-violation"
-                            title={unitVios.map(v => `${v.code}: ${v.message}`).join(' · ')}
-                          >
-                            ⚠ {unitVios.length}
-                          </span>
-                        )}
-                        {getUnitDetachment(unit) && (
-                          <span className="roster-unit-detachment">
-                            {getDetachmentName(getUnitDetachment(unit))}
-                          </span>
-                        )}
-                        <span className="item-pts">{unit.points} PTS</span>
+                      <div className="item-info clickable" onClick={() => openUnitModal(unit.id, unit.instanceId)}>
+                        <span className="roster-unit-type">
+                          {unit.is_warlord
+                            ? 'SUPREME WARLORD'
+                            : unit.keywords.some(keyword => keyword.toUpperCase() === 'CHARACTER')
+                              ? 'CHARACTER'
+                              : unit.keywords.some(keyword => keyword.toUpperCase() === 'BATTLELINE')
+                                ? 'BATTLELINE'
+                                : 'FIELD FORMATION'}
+                        </span>
+                        <span className="roster-unit-name">{unit.name}</span>
+                        <div className="roster-unit-title-line">
+                          <span className="item-size">{unit.size} models</span>
+                          {unit.is_warlord && <span className="warlord-badge">WARLORD</span>}
+                          {unitVios?.length && (
+                            <span
+                              className="roster-unit-violation"
+                              title={unitVios.map(v => `${v.code}: ${v.message}`).join(' · ')}
+                            >
+                              &#9888; {unitVios.length}
+                            </span>
+                          )}
+                          {getUnitDetachment(unit) && (
+                            <span className="roster-unit-detachment">
+                              {getDetachmentName(getUnitDetachment(unit))}
+                            </span>
+                          )}
+                          <span className="item-pts">{unit.points} PTS</span>
+                        </div>
                       </div>
                     </div>
                     <div className="item-actions roster-item-actions">
@@ -1720,7 +1660,7 @@ function RosterBuilder() {
                           aria-label={`Set ${unit.name} as Warlord`}
                           onClick={() => setWarlord(unit.instanceId)}
                         >
-                          👑
+                          &#127985;
                         </button>
                       )}
                       <button
@@ -1729,10 +1669,9 @@ function RosterBuilder() {
                         aria-label={`Remove ${unit.name}`}
                         onClick={() => removeUnit(index)}
                       >
-                        X
+                        &#215;
                       </button>
                     </div>
-                  </div>
                   {unit.keywords.some(keyword => keyword.toUpperCase() === 'CHARACTER')
                     && !unit.keywords.some(keyword => ['VEHICLE', 'MONSTER'].includes(keyword.toUpperCase())) && (
                     <div className="roster-item-bottom-row">
@@ -1855,333 +1794,352 @@ function RosterBuilder() {
                   </div>
                 </li>
               );
-          })}
+            })}
             </ul>
+          )}
+
+          {/* AI ADVISOR */}
+          {suggestions.length > 0 && (
+            <section className="ai-advisor">
+              <div className="ai-header">
+                <h2>&#129302; AI Advisor</h2>
+                <p className="ai-sub">Based on your Gunline playstyle, here is what you are missing:</p>
+              </div>
+              <div className="suggestion-list">
+                {suggestions.map((s, i) => (
+                  <div key={i} className="suggestion-card">
+                    <div className="suggestion-header">
+                      <strong>{s.suggested_unit_name}</strong>
+                      <span>{s.points} pts</span>
+                    </div>
+                    <p className="suggestion-reason">{s.reason}</p>
+                    <button className="advisor-add-btn" onClick={() => openUnitModal(s.suggested_unit_id)}>
+                      + View Datacard
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </section>
           )}
         </main>
 
-        {/* AI ADVISOR PANEL */}
-        {suggestions.length > 0 && (
-          <aside className="advisor-pane">
-            <h2>🤖 AI Advisor</h2>
-            <p className="advisor-sub">Based on your Gunline playstyle, here is what you are missing:</p>
-            {suggestions.map((s, i) => (
-              <div key={i} className="suggestion-card">
-                <div className="suggestion-header">
-                  <strong>{s.suggested_unit_name}</strong>
-                  <span>{s.points} pts</span>
+        {/* RIGHT — DATACARD PANEL (docked; replaces the datacard modal) */}
+        <aside className={`datacard-panel${selectedUnitDetails ? '' : ' datacard-panel-empty'}`}>
+          <div className="datacard-panel-header">
+            <span className="datacard-panel-kicker">UNIT DATACARD</span>
+            <button className="dc-close" onClick={() => setSelectedUnitDetails(null)} title="Close datasheet">&#215;</button>
+          </div>
+          <div className="datacard-panel-body">
+            {selectedUnitDetails ? (
+              <>
+                <div className="datacard-panel-title">
+                  <h1>{selectedUnitDetails.name}</h1>
+                  <div className="dc-keywords">{selectedUnitDetails.keywords.slice(0, 4).join(' &#183; ')}</div>
                 </div>
-                <p className="suggestion-reason">{s.reason}</p>
-                <button className="advisor-add-btn" onClick={() => openUnitModal(s.suggested_unit_id)}>
-                  + View Datacard
-                </button>
-              </div>
-            ))}
-          </aside>
-        )}
-      </div>
-
-      {/* DATACARD MODAL (Same as before, omitted for brevity but keep it in your file) */}
-      {selectedUnitDetails && (
-        // ... Keep your existing Datacard modal code here ...
-        <div className="modal-overlay">
-          <div className="datacard">
-            <div className="dc-header">
-              <div className="dc-title">
-                <h1>{selectedUnitDetails.name}</h1>
-                <div className="dc-keywords">{selectedUnitDetails.keywords.slice(0, 4).join(' · ')}</div>
-              </div>
-              <button className="dc-close" onClick={() => setSelectedUnitDetails(null)}>×</button>
-            </div>
-
-            <div className="dc-stats-row">
-              <div className="dc-stat-box"><span>M</span><strong>{selectedUnitDetails.stats.M}"</strong></div>
-              <div className="dc-stat-box"><span>T</span><strong>{selectedUnitDetails.stats.T}</strong></div>
-              <div className="dc-stat-box"><span>SV</span><strong>{selectedUnitDetails.stats.SV}+</strong></div>
-              <div className="dc-stat-box"><span>W</span><strong>{selectedUnitDetails.stats.W}</strong></div>
-              <div className="dc-stat-box"><span>LD</span><strong>{selectedUnitDetails.stats.LD}+</strong></div>
-              <div className="dc-stat-box"><span>OC</span><strong>{selectedUnitDetails.stats.OC}</strong></div>
-            </div>
-
-            <div className="dc-scroll-area">
-              {/* RANGED WEAPONS */}
-              <div className="dc-weapon-section">
-                <h3>RANGED WEAPONS</h3>
-                <table className="dc-weapon-table">
-                  <thead>
-                    <tr><th>WEAPON</th><th>RANGE</th><th>A</th><th>BS</th><th>S</th><th>AP</th><th>D</th><th>KEYWORDS</th></tr>
-                  </thead>
-                  <tbody>
-                    {selectedUnitDetails.weapons.filter(w => !w.is_melee).map((w, i) => (
-                      <tr key={i}>
-                        <td className="w-name">{w.name}</td>
-                        <td>{w.stats?.Range || '-'}</td>
-                        <td>{w.stats?.A || '-'}</td>
-                        <td>{w.stats?.BS || '-'}</td>
-                        <td>{w.stats?.S || '-'}</td>
-                        <td>{w.stats?.AP || '-'}</td>
-                        <td>{w.stats?.D || '-'}</td>
-                        <td style={{ fontSize: '0.75rem', color: 'var(--accent-green-bright)', maxWidth: '150px' }}>
-                          {w.keywords && w.keywords.length > 0 ? (
-                            w.keywords.map((kw, idx) => (
-                              <span
-                                key={idx}
-                                onClick={() => showKeywordDefinition(kw)}
-                                style={{
-                                  cursor: 'pointer',
-                                  textDecoration: 'underline',
-                                  marginRight: '4px',
-                                  display: 'inline-block'
-                                }}
-                                title="Click to read rule"
-                              >
-                                {kw}
-                              </span>
-                            ))
-                          ) : '-'}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-
-              {/* MELEE WEAPONS */}
-              {selectedUnitDetails.weapons.some(w => w.is_melee) && (
-                <div className="dc-weapon-section">
-                  <h3>MELEE WEAPONS</h3>
-                  <table className="dc-weapon-table">
-                    <thead>
-                      <tr><th>WEAPON</th><th>RANGE</th><th>A</th><th>WS</th><th>S</th><th>AP</th><th>D</th><th>KEYWORDS</th></tr>
-                    </thead>
-                    <tbody>
-                      {selectedUnitDetails.weapons.filter(w => w.is_melee).map((w, i) => (
-                        <tr key={i}>
-                          <td className="w-name">{w.name}</td>
-                          <td>Melee</td>
-                          <td>{w.stats?.A || '-'}</td>
-                          <td>{w.stats?.BS || '-'}</td>
-                          <td>{w.stats?.S || '-'}</td>
-                          <td>{w.stats?.AP || '-'}</td>
-                          <td>{w.stats?.D || '-'}</td>
-                          <td style={{ fontSize: '0.75rem', color: 'var(--accent-green-bright)', maxWidth: '150px' }}>
-                            {w.keywords && w.keywords.length > 0 ? (
-                              w.keywords.map((kw, idx) => (
-                                <span
-                                  key={idx}
-                                  onClick={() => showKeywordDefinition(kw)}
-                                  style={{
-                                    cursor: 'pointer',
-                                    textDecoration: 'underline',
-                                    marginRight: '4px',
-                                    display: 'inline-block'
-                                  }}
-                                  title="Click to read rule"
-                                >
-                                  {kw}
-                                </span>
-                              ))
-                            ) : '-'}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                <div className="dc-stats-row">
+                  <div className="dc-stat-box"><span>M</span><strong>{selectedUnitDetails.stats.M}&quot;</strong></div>
+                  <div className="dc-stat-box"><span>T</span><strong>{selectedUnitDetails.stats.T}</strong></div>
+                  <div className="dc-stat-box"><span>SV</span><strong>{selectedUnitDetails.stats.SV}+</strong></div>
+                  <div className="dc-stat-box"><span>W</span><strong>{selectedUnitDetails.stats.W}</strong></div>
+                  <div className="dc-stat-box"><span>LD</span><strong>{selectedUnitDetails.stats.LD}+</strong></div>
+                  <div className="dc-stat-box"><span>OC</span><strong>{selectedUnitDetails.stats.OC}</strong></div>
                 </div>
-              )}
-
-              <div className="dc-weapon-section">
-                <h3>CURRENT LOADOUT</h3>
-                <p>{currentLoadout.length > 0 ? currentLoadout.join(', ') : '-'}</p>
-              </div>
-
-              <div className="dc-abilities-section" style={{ marginTop: '1.5rem' }}>
-                <h3>DATASHEET RULES &amp; ABILITIES</h3>
-
-                {unitRulesText.length === 0 ? (
-                  <p className="dc-empty">No abilities found or loading...</p>
-                ) : (
-                  <div className="dc-ability-grid">
-                    {unitRulesText.map((ability, index) => (
-                      <div key={index} className="dc-ability-card" style={{ borderLeftColor: 'var(--accent-green)', background: 'var(--surface-card)' }}>
-                        <strong style={{ fontSize: '1rem', color: 'var(--text-main)' }}>{ability.name}</strong>
-                        <p style={{ whiteSpace: 'pre-wrap', lineHeight: '1.6', marginTop: '0.5rem', fontSize: '0.9rem' }}>
-                          {ability.text}
-                        </p>
-                      </div>
-                    ))}
+                <div className="datacard-scroll">
+                  {/* RANGED WEAPONS */}
+                  <div className="dc-weapon-section">
+                    <h3>RANGED WEAPONS</h3>
+                    <table className="dc-weapon-table">
+                      <thead>
+                        <tr><th>WEAPON</th><th>RANGE</th><th>A</th><th>BS</th><th>S</th><th>AP</th><th>D</th><th>KEYWORDS</th></tr>
+                      </thead>
+                      <tbody>
+                        {selectedUnitDetails.weapons.filter(w => !w.is_melee).map((w, i) => (
+                          <tr key={i}>
+                            <td className="w-name">{w.name}</td>
+                            <td>{w.stats?.Range || '-'}</td>
+                            <td>{w.stats?.A || '-'}</td>
+                            <td>{w.stats?.BS || '-'}</td>
+                            <td>{w.stats?.S || '-'}</td>
+                            <td>{w.stats?.AP || '-'}</td>
+                            <td>{w.stats?.D || '-'}</td>
+                            <td style={{ fontSize: '0.75rem', color: 'var(--accent-green-bright)', maxWidth: '150px' }}>
+                              {w.keywords && w.keywords.length > 0 ? (
+                                w.keywords.map((kw, idx) => (
+                                  <span
+                                    key={idx}
+                                    onClick={() => showKeywordDefinition(kw)}
+                                    style={{
+                                      cursor: 'pointer',
+                                      textDecoration: 'underline',
+                                      marginRight: '4px',
+                                      display: 'inline-block'
+                                    }}
+                                    title="Click to read rule"
+                                  >
+                                    {kw}
+                                  </span>
+                                ))
+                              ) : '-'}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
                   </div>
-                )}
-              </div>
 
-              {canLeadUnits.length > 0 && (
-                <div className="dc-abilities-section" style={{ marginTop: '1.5rem' }}>
-                  <h3>CAN LEAD (ATTACHMENTS)</h3>
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
-                    {canLeadUnits.map(unitName => (
-                      <span
-                        key={unitName}
-                        style={{
-                          background: 'var(--surface-inset)',
-                          color: 'var(--text-muted)',
-                          padding: '0.25rem 0.6rem',
-                          borderRadius: '4px',
-                        }}
-                      >
-                        {unitName}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {selectedUnitDetails.wargear_options && selectedUnitDetails.wargear_options.length > 0 && (
-                <div className="dc-abilities-section" style={{ marginTop: '1.5rem' }}>
-                  <h3>WARGEAR OPTIONS</h3>
-                  <div style={{ background: 'var(--surface-inset)', padding: '1rem', borderRadius: '0', marginBottom: '1rem', border: '1px solid var(--border-metal)' }}>
-                    <strong style={{ color: 'var(--text-main)', fontSize: '0.9rem', display: 'block', marginBottom: '0.5rem' }}>Current Loadout:</strong>
-                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
-                      {currentLoadout.map((weapon, index) => (
-                        <span key={index} style={{ background: 'var(--surface-raised)', color: 'var(--border-gold)', padding: '0.2rem 0.6rem', borderRadius: '0', fontSize: '0.8rem' }}>
-                          {weapon}
-                        </span>
-                      ))}
+                  {/* MELEE WEAPONS */}
+                  {selectedUnitDetails.weapons.some(w => w.is_melee) && (
+                    <div className="dc-weapon-section">
+                      <h3>MELEE WEAPONS</h3>
+                      <table className="dc-weapon-table">
+                        <thead>
+                          <tr><th>WEAPON</th><th>RANGE</th><th>A</th><th>WS</th><th>S</th><th>AP</th><th>D</th><th>KEYWORDS</th></tr>
+                        </thead>
+                        <tbody>
+                          {selectedUnitDetails.weapons.filter(w => w.is_melee).map((w, i) => (
+                            <tr key={i}>
+                              <td className="w-name">{w.name}</td>
+                              <td>Melee</td>
+                              <td>{w.stats?.A || '-'}</td>
+                              <td>{w.stats?.BS || '-'}</td>
+                              <td>{w.stats?.S || '-'}</td>
+                              <td>{w.stats?.AP || '-'}</td>
+                              <td>{w.stats?.D || '-'}</td>
+                              <td style={{ fontSize: '0.75rem', color: 'var(--accent-green-bright)', maxWidth: '150px' }}>
+                                {w.keywords && w.keywords.length > 0 ? (
+                                  w.keywords.map((kw, idx) => (
+                                    <span
+                                      key={idx}
+                                      onClick={() => showKeywordDefinition(kw)}
+                                      style={{
+                                        cursor: 'pointer',
+                                        textDecoration: 'underline',
+                                        marginRight: '4px',
+                                        display: 'inline-block'
+                                      }}
+                                      title="Click to read rule"
+                                    >
+                                      {kw}
+                                    </span>
+                                  ))
+                                ) : '-'}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
                     </div>
+                  )}
+
+                  <div className="dc-weapon-section">
+                    <h3>CURRENT LOADOUT</h3>
+                    <p>{currentLoadout.length > 0 ? currentLoadout.join(', ') : '-'}</p>
                   </div>
-                  <div className="dc-ability-grid">
-                    {selectedUnitDetails.wargear_options.map((opt, i) => (
-                      <div key={i} className="dc-ability-card" style={{ borderLeftColor: 'var(--border-gold)' }}>
-                        <p style={{ margin: 0, color: 'var(--text-main)', fontSize: '0.9rem' }}>
-                          Replace <strong>{opt.replaces.join(', ')}</strong> with:
-                        </p>
-                        {(() => {
-                          const selectedChoice = getSelectedOptionChoice(opt.choices);
-                          return (
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', marginTop: '0.5rem' }}>
-                              <select
-                                aria-label={`Replacement for ${opt.replaces.join(', ')}`}
-                                value={selectedChoice?.name ?? ''}
-                                onChange={event => selectWargearChoice(
-                                  opt.choices,
-                                  opt.replaces,
-                                  event.target.value,
-                                  1,
-                                )}
-                                style={{ flex: 1 }}
-                              >
-                                <option value="">Select replacement</option>
-                                {opt.choices.map(choice => (
-                                  <option key={choice} value={choice}>{choice}</option>
-                                ))}
-                              </select>
-                              <select
-                                aria-label={`Replacement quantity for ${opt.replaces.join(', ')}`}
-                                value={selectedChoice?.quantity ?? 1}
-                                disabled={!selectedChoice}
-                                onChange={event => selectedChoice && setWargearQuantity(
-                                  selectedChoice.name,
-                                  Number(event.target.value),
-                                )}
-                              >
-                                {Array.from({ length: selectedSize }, (_, index) => index + 1).map(quantity => (
-                                  <option key={quantity} value={quantity}>{quantity}</option>
-                                ))}
-                              </select>
-                            </div>
-                          );
-                        })()}
+
+                  <div className="dc-abilities-section" style={{ marginTop: '1.5rem' }}>
+                    <h3>DATASHEET RULES &amp; ABILITIES</h3>
+                    {unitRulesText.length === 0 ? (
+                      <p className="dc-empty">No abilities found or loading...</p>
+                    ) : (
+                      <div className="dc-ability-grid">
+                        {unitRulesText.map((ability, index) => (
+                          <div key={index} className="dc-ability-card" style={{ borderLeftColor: 'var(--accent-green)', background: 'var(--surface-card)' }}>
+                            <strong style={{ fontSize: '1rem', color: 'var(--text-main)' }}>{ability.name}</strong>
+                            <p style={{ whiteSpace: 'pre-wrap', lineHeight: '1.6', marginTop: '0.5rem', fontSize: '0.9rem' }}>
+                              {ability.text}
+                            </p>
+                          </div>
+                        ))}
                       </div>
-                    ))}
+                    )}
                   </div>
+
+                  {canLeadUnits.length > 0 && (
+                    <div className="dc-abilities-section" style={{ marginTop: '1.5rem' }}>
+                      <h3>CAN LEAD (ATTACHMENTS)</h3>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
+                        {canLeadUnits.map(unitName => (
+                          <span
+                            key={unitName}
+                            style={{
+                              background: 'var(--surface-inset)',
+                              color: 'var(--text-muted)',
+                              padding: '0.25rem 0.6rem',
+                              borderRadius: '4px',
+                            }}
+                          >
+                            {unitName}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {selectedUnitDetails.wargear_options && selectedUnitDetails.wargear_options.length > 0 && (
+                    <div className="dc-abilities-section" style={{ marginTop: '1.5rem' }}>
+                      <h3>WARGEAR OPTIONS</h3>
+                      <div style={{ background: 'var(--surface-inset)', padding: '1rem', borderRadius: '0', marginBottom: '1rem', border: '1px solid var(--border-metal)' }}>
+                        <strong style={{ color: 'var(--text-main)', fontSize: '0.9rem', display: 'block', marginBottom: '0.5rem' }}>Current Loadout:</strong>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
+                          {currentLoadout.map((weapon, index) => (
+                            <span key={index} style={{ background: 'var(--surface-raised)', color: 'var(--border-gold)', padding: '0.2rem 0.6rem', borderRadius: '0', fontSize: '0.8rem' }}>
+                              {weapon}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                      <div className="dc-ability-grid">
+                        {selectedUnitDetails.wargear_options.map((opt, i) => (
+                          <div key={i} className="dc-ability-card" style={{ borderLeftColor: 'var(--border-gold)' }}>
+                            <p style={{ margin: 0, color: 'var(--text-main)', fontSize: '0.9rem' }}>
+                              Replace <strong>{opt.replaces.join(', ')}</strong> with:
+                            </p>
+                            {(() => {
+                              const selectedChoice = getSelectedOptionChoice(opt.choices);
+                              return (
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', marginTop: '0.5rem' }}>
+                                  <select
+                                    aria-label={`Replacement for ${opt.replaces.join(', ')}`}
+                                    value={selectedChoice?.name ?? ''}
+                                    onChange={event => selectWargearChoice(
+                                      opt.choices,
+                                      opt.replaces,
+                                      event.target.value,
+                                      1,
+                                    )}
+                                    style={{ flex: 1 }}
+                                  >
+                                    <option value="">Select replacement</option>
+                                    {opt.choices.map(choice => (
+                                      <option key={choice} value={choice}>{choice}</option>
+                                    ))}
+                                  </select>
+                                  <select
+                                    aria-label={`Replacement quantity for ${opt.replaces.join(', ')}`}
+                                    value={selectedChoice?.quantity ?? 1}
+                                    disabled={!selectedChoice}
+                                    onChange={event => selectedChoice && setWargearQuantity(
+                                      selectedChoice.name,
+                                      Number(event.target.value),
+                                    )}
+                                  >
+                                    {Array.from({ length: selectedSize }, (_, index) => index + 1).map(quantity => (
+                                      <option key={quantity} value={quantity}>{quantity}</option>
+                                    ))}
+                                  </select>
+                                </div>
+                              );
+                            })()}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
-
-            <div className="dc-footer" style={{ flexWrap: 'wrap', gap: '1rem' }}>
-              <div className="dc-size-picker">
-                <label>UNIT SIZE</label>
-                <select
-                  value={selectedSize}
-                  onChange={event => {
-                    const size = Number(event.target.value);
-                    setSelectedSize(size);
-                    setSelectedWargear(previous =>
-                      previous.map(item => ({ ...item, quantity: Math.min(item.quantity, size) }))
-                    );
-                  }}
-                >
-                  {selectedUnitDetails.points_options
-                    .filter((opt, index, options) => options.findIndex(option => option.models === opt.models) === index)
-                    .map(opt => (
-                    <option key={opt.models} value={opt.models}>
-                      {opt.models} model{opt.models > 1 ? 's' : ''} — {opt.cost} pts
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              {selectedDetachments.length > 1 && (
-                <div className="dc-size-picker">
-                  <label htmlFor="unit-detachment-select">DETACHMENT</label>
-                  <select
-                    id="unit-detachment-select"
-                    value={selectedUnitDetachment}
-                    onChange={event => changeUnitDetachment(event.target.value)}
-                  >
-                    {selectedDetachments.map(id => (
-                      <option key={id} value={id}>{getDetachmentName(id)}</option>
-                    ))}
-                  </select>
-                </div>
-              )}
-
-              {selectedUnitDetails.available_enhancements &&
-               selectedUnitDetails.available_enhancements.length > 0 &&
-               selectedUnitDetails.keywords.some(k => k.toUpperCase() === 'CHARACTER') &&
-               !selectedUnitDetails.keywords.some(k => k.toUpperCase() === 'EPIC HERO') && (
-                <>
+                <div className="datacard-panel-footer">
                   <div className="dc-size-picker">
-                    <label style={{ color: 'var(--border-gold)' }}>ENHANCEMENT</label>
+                    <label>UNIT SIZE</label>
                     <select
-                      value={selectedEnhancement ? selectedEnhancement.id : ""}
-                      onChange={(e) => {
-                        const enh = selectedUnitDetails.available_enhancements.find(x => x.id === e.target.value);
-                        setSelectedEnhancement(enh || null);
+                      value={selectedSize}
+                      onChange={event => {
+                        const size = Number(event.target.value);
+                        setSelectedSize(size);
+                        setSelectedWargear(previous =>
+                          previous.map(item => ({ ...item, quantity: Math.min(item.quantity, size) }))
+                        );
                       }}
-                      style={{ borderColor: selectedEnhancement ? 'var(--border-gold)' : 'var(--border-metal)' }}
                     >
-                      <option value="">None (0 pts)</option>
-                      {selectedUnitDetails.available_enhancements
-                        .filter(enh => !takenEnhancementIds.includes(enh.id) && !takenEnhancementIds.includes(enh.name))
-                        .map(enh => (
-                          <option key={enh.id} value={enh.id}>{enh.name} (+{enh.cost} pts)</option>
+                      {selectedUnitDetails.points_options
+                        .filter((opt, index, options) => options.findIndex(option => option.models === opt.models) === index)
+                        .map(opt => (
+                          <option key={opt.models} value={opt.models}>
+                            {opt.models} model{opt.models > 1 ? 's' : ''} &#8212; {opt.cost} pts
+                          </option>
                         ))}
                     </select>
                   </div>
-                  {selectedEnhancement && (
-                    <div style={{ width: '100%', background: 'var(--surface-card)', padding: '1rem', borderRadius: '0', borderLeft: '3px solid var(--border-gold)', marginTop: '1rem' }}>
-                        <RulesText
-                          type="enhancement"
-                          name={selectedEnhancement.name}
-                          faction={selectedFaction}
-                          detachment={selectedUnitDetachment}
-                        />
+                  {selectedDetachments.length > 1 && (
+                    <div className="dc-size-picker">
+                      <label htmlFor="unit-detachment-select">DETACHMENT</label>
+                      <select
+                        id="unit-detachment-select"
+                        value={selectedUnitDetachment}
+                        onChange={event => changeUnitDetachment(event.target.value)}
+                      >
+                        {selectedDetachments.map(id => (
+                          <option key={id} value={id}>{getDetachmentName(id)}</option>
+                        ))}
+                      </select>
                     </div>
                   )}
-                </>
-              )}
-
-              <div className="dc-actions" style={{ marginLeft: 'auto' }}>
-                <button className="dc-cancel" onClick={() => setSelectedUnitDetails(null)}>Cancel</button>
-                <button className="dc-add" onClick={saveUnit}>
-                  {editingUnitId ? 'Save Changes' : 'Add to Roster'} ({(selectedUnitDetails.points_options.find(p => p.models === selectedSize)?.cost || 0) + (selectedEnhancement ? getEnhancementCost(selectedEnhancement) : 0)} pts)
-                </button>
+                  {selectedUnitDetails.available_enhancements &&
+                   selectedUnitDetails.available_enhancements.length > 0 &&
+                   selectedUnitDetails.keywords.some(k => k.toUpperCase() === 'CHARACTER') &&
+                   !selectedUnitDetails.keywords.some(k => k.toUpperCase() === 'EPIC HERO') && (
+                    <>
+                      <div className="dc-size-picker">
+                        <label style={{ color: 'var(--border-gold)' }}>ENHANCEMENT</label>
+                        <select
+                          value={selectedEnhancement ? selectedEnhancement.id : ""}
+                          onChange={(e) => {
+                            const enh = selectedUnitDetails.available_enhancements.find(x => x.id === e.target.value);
+                            setSelectedEnhancement(enh || null);
+                          }}
+                          style={{ borderColor: selectedEnhancement ? 'var(--border-gold)' : 'var(--border-metal)' }}
+                        >
+                          <option value="">None (0 pts)</option>
+                          {selectedUnitDetails.available_enhancements
+                            .filter(enh => !takenEnhancementIds.includes(enh.id) && !takenEnhancementIds.includes(enh.name))
+                            .map(enh => (
+                              <option key={enh.id} value={enh.id}>{enh.name} (+{enh.cost} pts)</option>
+                            ))}
+                        </select>
+                      </div>
+                      {selectedEnhancement && (
+                        <div style={{ width: '100%', background: 'var(--surface-card)', padding: '1rem', borderRadius: '0', borderLeft: '3px solid var(--border-gold)', marginTop: '1rem' }}>
+                          <RulesText
+                            type="enhancement"
+                            name={selectedEnhancement.name}
+                            faction={selectedFaction}
+                            detachment={selectedUnitDetachment}
+                          />
+                        </div>
+                      )}
+                    </>
+                  )}
+                  <div className="dc-actions">
+                    <button className="dc-cancel" onClick={() => setSelectedUnitDetails(null)}>Close</button>
+                    <button className="dc-add" onClick={saveUnit}>
+                      {editingUnitId ? 'Save Changes' : 'Add to Roster'} ({(selectedUnitDetails.points_options.find(p => p.models === selectedSize)?.cost || 0) + (selectedEnhancement ? getEnhancementCost(selectedEnhancement) : 0)} pts)
+                    </button>
+                  </div>
+                </div>
+              </>
+            ) : (
+              <div className="datacard-empty">
+                <span className="empty-icon">&#10005;</span>
+                <h3>Select a unit</h3>
+                <p>Click any datasheet in the Lexica to view its full profile, weapons, abilities and wargear options here.</p>
               </div>
-            </div>
+            )}
           </div>
-        </div>
-      )}
+        </aside>
+      </div>
 
+      {/* ==================== COMMAND BAR ==================== */}
+      <div className="command-bar">
+        <div className="command-bar-left">
+          <input type="file" accept=".json" ref={fileInputRef} onChange={handleImport} style={{ display: 'none' }} />
+          <button className="btn import" onClick={() => fileInputRef.current?.click()}>Import List</button>
+        </div>
+        <div className="command-bar-right">
+          <button className="btn save" onClick={exportRoster} disabled={roster.length === 0}>Save List</button>
+          <button className="btn print" onClick={printRoster} disabled={roster.length === 0}>&#128428; Print List</button>
+          <button className="btn start" onClick={startSimulator} disabled={!selectedFaction || roster.length === 0}>START SIMULATOR</button>
+        </div>
+      </div>
+
+      {/* DATACARD MODALS (detachment picker, field manual, keyword popup) */}
       {isDetachmentPickerOpen && (
         <div className="modal-overlay" onClick={() => setIsDetachmentPickerOpen(false)}>
           <div
@@ -2196,7 +2154,7 @@ function RosterBuilder() {
                 <h1 id="detachment-picker-title">Add Detachment</h1>
                 <div className="dc-keywords">{pointsLimit.toLocaleString()} PTS BATTLE SIZE</div>
               </div>
-              <button className="dc-close" onClick={() => setIsDetachmentPickerOpen(false)}>×</button>
+              <button className="dc-close" onClick={() => setIsDetachmentPickerOpen(false)}>&#215;</button>
             </div>
             <div
               className={`detachment-picker-total${isOverDetachmentLimit ? ' dp-over-limit' : ''}`}
@@ -2269,7 +2227,7 @@ function RosterBuilder() {
                 <h1 id="field-manual-title">{detachmentDetails.name}</h1>
                 <div className="dc-keywords">FIELD MANUAL</div>
               </div>
-              <button className="dc-close" onClick={() => setDetachmentDetails(null)}>×</button>
+              <button className="dc-close" onClick={() => setDetachmentDetails(null)}>&#215;</button>
             </div>
 
             <div className="dc-scroll-area field-manual-content">
