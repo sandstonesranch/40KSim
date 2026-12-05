@@ -4,6 +4,7 @@ import hmac
 import json
 import logging
 import math
+import os
 import random
 import re
 import threading
@@ -17,6 +18,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, W
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 from .mathhammer import Context, Target, expected_damage, profile_from_dataset
+from wh40kdc.data.normalize import normalize_name
 from .validator import (
     Roster,
     RosterEntry,
@@ -193,6 +195,40 @@ WEAPON_ABILITIES = {
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     await ACTIVE_GAMES.start_persistence()
+    
+    # Load MCP units data to supplement wh40kdc dataset
+    # This ensures units from all factions (including Adepta Sororitas) 
+    # are findable via the API even when wh40kdc has incomplete coverage
+    mcp_unit_lookup = {}
+    try:
+        mcp_dir = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "..", "..", "40k-mcp-server", "data")
+        )
+        if os.path.isdir(mcp_dir):
+            for faction_name in os.listdir(mcp_dir):
+                faction_path = os.path.join(mcp_dir, faction_name)
+                if not os.path.isdir(faction_path):
+                    continue
+                units_file = os.path.join(faction_path, "units.json")
+                if not os.path.exists(units_file):
+                    continue
+                import json
+                with open(units_file) as f:
+                    data = json.load(f)
+                for unit in data:
+                    name = unit.get("name", "")
+                    normalized = normalize_name(name).lower()
+                    mcp_unit_lookup[normalized] = unit
+                    # Also store by ID-style variant
+                    id_variant = name.lower().replace(" ", "-").replace("'", "").replace("‑", "-")
+                    mcp_unit_lookup[id_variant] = unit
+            logger.info(f"Loaded {len(mcp_unit_lookup)} MCP unit entries for fallback lookup")
+    except Exception as e:
+        logger.warning(f"Failed to load MCP unit bridge: {e}")
+    
+    # Store the lookup in app state for endpoint access
+    app.state.mcp_unit_lookup = mcp_unit_lookup
+    
     try:
         yield
     finally:
@@ -394,7 +430,7 @@ def mcp_faction_id(faction_id: str) -> str:
 
 @lru_cache(maxsize=64)
 def load_mcp_faction_file(faction_id: str, filename: str) -> list[dict]:
-    if filename not in {"detachments.json", "enhancements.json"}:
+    if filename not in {"detachments.json", "enhancements.json", "units.json"}:
         raise ValueError(f"Unsupported 40k MCP data file: {filename}")
 
     if not faction_id:
@@ -1542,8 +1578,13 @@ def search_units(q: str = "", faction_id: str = "", limit: int = Query(500, ge=1
 def get_unit_details(unit_id: str, detachment_id: str = ""):
     unit = ds.units.find(unit_id)
     if not unit:
+        # Fallback to MCP unit lookup
+        mcp_lookup = getattr(app.state, 'mcp_unit_lookup', {})
+        normalized = normalize_name(unit_id).lower()
+        unit = mcp_lookup.get(normalized) or mcp_lookup.get(unit_id.lower())
+    if not unit:
         raise HTTPException(status_code=404, detail="Unit not found")
-
+    
     profile = unit.profile_at(0) if unit.profile_count > 0 else {}
 
     abilities_data = []
@@ -1712,11 +1753,16 @@ def get_unit_details(unit_id: str, detachment_id: str = ""):
 @app.get("/api/legal-bodyguards/{unit_id}")
 def get_legal_bodyguards(unit_id: str) -> list[str]:
     unit = ds.units.find(unit_id)
-    if unit is None:
+    if not unit:
+        # Fallback to MCP unit lookup
+        mcp_lookup = getattr(app.state, 'mcp_unit_lookup', {})
+        normalized = normalize_name(unit_id).lower()
+        unit = mcp_lookup.get(normalized) or mcp_lookup.get(unit_id.lower())
+    if not unit:
         raise HTTPException(status_code=404, detail="Unit not found")
     return [
         bodyguard.id
-        for bodyguard in ds.bodyguards_attachable_from(unit.id)
+        for bodyguard in ds.bodyguards_attachable_from(unit.id if hasattr(unit, 'id') else unit.get('id', unit_id))
     ]
 
 
@@ -1866,9 +1912,14 @@ async def get_keyword_definition(keyword_name: str):
 @app.post("/api/mathhammer")
 def calculate_mathhammer(request: MathhammerRequest):
     attacker = ds.units.find(request.attacker_id)
-    if attacker is None:
+    if not attacker:
+        # Fallback to MCP unit lookup
+        mcp_lookup = getattr(app.state, 'mcp_unit_lookup', {})
+        normalized = normalize_name(request.attacker_id).lower()
+        attacker = mcp_lookup.get(normalized) or mcp_lookup.get(request.attacker_id.lower())
+    if not attacker:
         raise HTTPException(status_code=404, detail="Attacker datasheet not found")
-
+    
     weapon = next(
         (item for item in attacker.weapons if item.id == request.weapon_id),
         None,

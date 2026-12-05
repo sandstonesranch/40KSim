@@ -1,0 +1,27 @@
+{
+  "adeptus-astartes": {
+    "lore": "[Mock Lore] The Adeptus Astartes are an ancient and powerful force in the galaxy...",
+    "playstyle": "[Mock Playstyle] The Adeptus Astartes excel at controlling the battlefield...",
+    "subfactions": {}
+  },
+  "necrons": {
+    "lore": "[Mock Lore] The Necrons are an ancient and powerful force in the galaxy...",
+    "playstyle": "[Mock Playstyle] The Necrons excel at controlling the battlefield...",
+    "subfactions": {}
+  },
+  "orks": {
+    "lore": "[Mock Lore] The Orks are an ancient and powerful force in the galaxy...",
+    "playstyle": "[Mock Playstyle] The Orks excel at controlling the battlefield...",
+    "subfactions": {}
+  },
+  "aeldari": {
+    "lore": "[Mock Lore] The Aeldari are an ancient and powerful force in the galaxy...",
+    "playstyle": "[Mock Playstyle] The Aeldari excel at controlling the battlefield...",
+    "subfactions": {}
+  },
+  "tyranids": {
+    "lore": "[Mock Lore] The Tyranids are an ancient and powerful force in the galaxy...",
+    "playstyle": "[Mock Playstyle] The Tyranids excel at controlling the battlefield...",
+    "subfactions": {}
+  }
+}

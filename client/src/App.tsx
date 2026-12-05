@@ -6,6 +6,7 @@ import Codex from './pages/codex';
 import Game from './pages/Game';
 import Profile from './pages/Profile';
 import './App.css';
+import './green-theme.css';
 
 function App() {
   return (
