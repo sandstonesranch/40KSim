@@ -18,11 +18,14 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, W
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 from .mathhammer import Context, Target, expected_damage, profile_from_dataset
+from wh40kdc import describe_ability
+from wh40kdc.data import option_cap
 from wh40kdc.data.normalize import normalize_name
 from .validator import (
     Roster,
     RosterEntry,
     WargearSelection,
+    compute_points_by_entry,
     detachment_point_limit,
     detachment_points,
     subfaction_faction,
@@ -742,7 +745,11 @@ def get_weapon_name(weapon_id: str) -> str:
     weapon = ds.weapons.find(weapon_id)
     if weapon:
         return getattr(weapon, 'name', weapon_id)
-    return weapon_id
+    wargear = ds.wargear.find(weapon_id)
+    if isinstance(wargear, dict) and isinstance(wargear.get("name"), str):
+        name = wargear["name"]
+        return name.title() if name == name.lower() else name
+    return weapon_id.replace("-", " ").title()
 
 
 class WargearSelectionData(BaseModel):
@@ -1267,14 +1274,24 @@ def get_faction_metadata(faction_id: str):
         faction_id,
         {"lore": "", "playstyle": "", "subfactions": {}},
     )
-    army_rule = FACTION_RULES.get(normalize_army_rule_faction(faction_id))
+    faction = next((item for item in ds.factions if item.id == faction_id), None)
+    army_rules = []
+    if faction is not None:
+        for ability_id in (getattr(faction, "raw", {}) or {}).get("faction_rule_ids", []):
+            ability = ds.abilities.find(ability_id)
+            if ability is None:
+                continue
+            raw = getattr(ability, "raw", ability)
+            summary = describe_ability(raw) if isinstance(raw, dict) else ""
+            army_rules.append({
+                "name": getattr(ability, "name", "Army rule"),
+                "description": summary or "Structured army rule needs review.",
+                "source": "40kdc-ability-dsl",
+            })
     return {
         **faction_metadata,
-        "army_rule": (
-            {"name": army_rule["name"], "description": army_rule["desc"]}
-            if army_rule is not None
-            else None
-        ),
+        "army_rules": army_rules,
+        "army_rule": army_rules[0] if army_rules else None,
     }
 
 def detachment_summary(detachment: dict[str, Any]) -> dict[str, Any]:
@@ -1330,153 +1347,86 @@ async def get_detachment_details(detachment_id: str):
     if not detachment:
         raise HTTPException(status_code=404, detail="Detachment not found")
 
-    rules_faction_id = detachment.get("faction_id", "")
-    army_rule = FACTION_RULES.get(rules_faction_id)
-    if army_rule is None and rules_faction_id in ASTARTES_CHAPTER_FACTION_IDS:
-        army_rule = FACTION_RULES.get("adeptus-astartes")
-    if army_rule is None:
-        army_rule = {
-            "name": "Army Rule unavailable",
-            "desc": "No army rule is configured for this faction.",
-        }
-
-    faction_id = mcp_faction_id(detachment.get("faction_id", ""))
-    detachment_name = detachment.get("name", "")
-    try:
-        mcp_detachment = next(
-            (
-                item
-                for item in load_mcp_faction_file(faction_id, "detachments.json")
-                if normalize_rule_name(item.get("name", ""))
-                == normalize_rule_name(detachment_name)
-            ),
-            {},
-        )
-    except HTTPException as error:
-        logger.warning(
-            "MCP detachment data unavailable for %s: %s",
-            detachment_id,
-            error.detail,
-        )
-        mcp_detachment = {}
-
-    rule_name = mcp_detachment.get("ruleName", "Detachment Ability")
-    rule_text = str(mcp_detachment.get("ruleText", "")).strip()
-    rule_source = "mcp" if rule_text else None
-    if not rule_text:
-        try:
-            mcp_search_result = await call_40k_tool(
-                "search_rules",
-                {
-                    "query": f"{rule_name} detachment rule for {detachment_name}",
-                    "type": "detachment_rule",
-                    "faction": faction_id,
-                    "limit": 5,
-                },
-            )
-        except HTTPException as error:
-            logger.warning(
-                "MCP rule search unavailable for detachment %s: %s",
-                detachment_id,
-                error.detail,
-            )
-            mcp_search_result = ""
-        rule_text = extract_mcp_detachment_text(
-            mcp_search_result,
-            detachment_name,
-            rule_name,
-        ) or ""
-        if rule_text:
-            rule_source = "mcp"
-
-    if not rule_text:
-        ability_id = detachment.get("detachment_rule_id")
+    def describe(ability_id: str | None) -> tuple[str, str]:
         ability = ds.abilities.find(ability_id) if ability_id else None
-        ability_data = getattr(ability, "raw", ability)
-        translated_text = translate_ability_dsl(ability_data)
-        if translated_text:
-            rule_text = translated_text
-            rule_source = "ability-dsl"
-        elif isinstance(ability_data, dict) and ability_data.get("effect") is not None:
-            rule_text = (
-                "Structured rule data is present, but this effect does not have a "
-                "readable translation yet."
-            )
-            rule_source = "ability-dsl-untranslated"
-    if not rule_text:
-        rule_text = "Rules text pending update"
-        rule_source = "pending"
+        if not ability:
+            return "", ""
+        raw = getattr(ability, "raw", ability)
+        summary = describe_ability(raw) if isinstance(raw, dict) else ""
+        return getattr(ability, "name", ""), summary.strip()
 
-    stratagem_text = await call_40k_tool(
-        "list_stratagems",
-        {
-            "faction": faction_id,
-            "detachment": detachment_name.replace("’", "'"),
-        },
-    )
-    stratagems = parse_mcp_stratagems(stratagem_text)
-    try:
-        mcp_enhancements = load_mcp_faction_file(faction_id, "enhancements.json")
-    except HTTPException as error:
-        logger.warning(
-            "MCP enhancement text unavailable for detachment %s: %s",
-            detachment_id,
-            error.detail,
-        )
-        mcp_enhancements = []
-    mcp_enhancements_by_name = {
-        normalize_rule_name(enhancement["name"]): enhancement
-        for enhancement in mcp_enhancements
-        if isinstance(enhancement, dict) and isinstance(enhancement.get("name"), str)
-    }
+    faction_id = detachment.get("faction_id", "")
+    faction = next((item for item in ds.factions if item.id == faction_id), None)
+    faction_rule_ids = (getattr(faction, "raw", {}) or {}).get("faction_rule_ids", [])
+    army_rules = []
+    for ability_id in faction_rule_ids:
+        rule_name, rule_text = describe(ability_id)
+        if rule_name or rule_text:
+            army_rules.append({
+                "name": rule_name or "Army rule",
+                "description": rule_text or "Structured army rule needs review.",
+                "source": "40kdc-ability-dsl",
+            })
+    rules = []
+    rule_ids = detachment.get("detachment_rule_ids") or [detachment.get("detachment_rule_id")]
+    for ability_id in rule_ids:
+        rule_name, rule_text = describe(ability_id)
+        if rule_name or rule_text:
+            rules.append({
+                "name": rule_name or "Detachment rule",
+                "description": rule_text or "Structured rule effect needs review.",
+                "source": "40kdc-ability-dsl",
+            })
+
+    stratagems = []
+    for stratagem_id in detachment.get("stratagem_ids", []):
+        stratagem = ds.stratagems.find(stratagem_id)
+        if not stratagem:
+            continue
+        raw = getattr(stratagem, "raw", stratagem)
+        _, description = describe(raw.get("ability_id"))
+        stratagems.append({
+            "id": stratagem_id,
+            "name": raw.get("name", stratagem_id),
+            "cp_cost": raw.get("cp_cost", "?"),
+            "description": description or "Structured rule effect needs review.",
+        })
 
     enhancements = []
     for enhancement_id in detachment.get("enhancement_ids", []):
         enhancement = ds.enhancements.find(enhancement_id)
-        if enhancement is None:
+        if not enhancement:
             continue
-        local_enhancement = (
-            enhancement
-            if isinstance(enhancement, dict)
-            else {
-                "id": getattr(enhancement, "id", enhancement_id),
-                "name": getattr(enhancement, "name", enhancement_id),
-                "cost": getattr(enhancement, "cost", "?"),
-            }
-        )
-        enhancement_name = local_enhancement.get("name", enhancement_id)
-        mcp_enhancement = mcp_enhancements_by_name.get(
-            normalize_rule_name(enhancement_name), {}
-        )
-        description = mcp_enhancement.get("effect")
-        if not isinstance(description, str) or not description.strip():
-            description = "Rules text pending MCP update"
+        raw = getattr(enhancement, "raw", enhancement)
+        _, description = describe(raw.get("ability_id"))
         enhancements.append({
-            "id": local_enhancement.get("id", enhancement_id),
-            "name": enhancement_name,
-            "cost": local_enhancement.get("cost", "?"),
-            "description": description,
+            "id": raw.get("id", enhancement_id),
+            "name": raw.get("name", enhancement_id),
+            "cost": raw.get("cost", "?"),
+            "description": description or "Structured rule effect needs review.",
         })
 
     return {
         "id": detachment.get("id"),
-        "name": mcp_detachment.get("name", detachment_name),
+        "name": detachment.get("name", detachment_id),
+        "army_rules": army_rules,
         "army_rule": {
-            "name": army_rule["name"],
-            "description": army_rule["desc"],
+            "name": army_rules[0]["name"] if army_rules else "Army rule unavailable",
+            "description": army_rules[0]["description"] if army_rules else "Structured army rule needs review.",
         },
-        "rules": [{
-            "name": rule_name,
-            "description": rule_text,
-            "source": rule_source,
-        }],
+        "rules": rules,
         "stratagems": stratagems,
         "enhancements": enhancements,
     }
 
 @app.get("/api/search")
 def search_units(q: str = "", faction_id: str = "", limit: int = Query(500, ge=1, le=1000)):
-    results = ds.units
+    # Roster entries must have a published point cost. Provisional data can be
+    # shown elsewhere as reference, but it cannot be added to a priced army.
+    results = [
+        unit for unit in ds.units
+        if unit.points and not (getattr(unit, "raw", {}) or {}).get("points_provisional", False)
+    ]
     if faction_id:
         if "|" in faction_id:
             main_id, sub_name = (part.strip() for part in faction_id.split("|", 1))
@@ -1578,11 +1528,6 @@ def search_units(q: str = "", faction_id: str = "", limit: int = Query(500, ge=1
 def get_unit_details(unit_id: str, detachment_id: str = ""):
     unit = ds.units.find(unit_id)
     if not unit:
-        # Fallback to MCP unit lookup
-        mcp_lookup = getattr(app.state, 'mcp_unit_lookup', {})
-        normalized = normalize_name(unit_id).lower()
-        unit = mcp_lookup.get(normalized) or mcp_lookup.get(unit_id.lower())
-    if not unit:
         raise HTTPException(status_code=404, detail="Unit not found")
     
     profile = unit.profile_at(0) if unit.profile_count > 0 else {}
@@ -1591,8 +1536,12 @@ def get_unit_details(unit_id: str, detachment_id: str = ""):
     if hasattr(unit, 'abilities'):
         for a in unit.abilities:
             a_name = getattr(a, 'name', a.get('name') if isinstance(a, dict) else 'Unknown')
-            a_text = getattr(a, 'text', a.get('text') if isinstance(a, dict) else '')
-            abilities_data.append({"name": a_name, "text": a_text})
+            a_raw = getattr(a, 'raw', a)
+            a_text = describe_ability(a_raw) if isinstance(a_raw, dict) else ""
+            abilities_data.append({
+                "name": a_name,
+                "text": a_text or "Structured ability effect needs review.",
+            })
 
     # Ultra-defensive weapon stat extraction (handles multiple profiles)
     weapons_data = []
@@ -1619,11 +1568,18 @@ def get_unit_details(unit_id: str, detachment_id: str = ""):
             profile_name = str(p.get("name", "")).lower()
             is_melee = "melee" in profile_name or str(range_val).lower() == "melee"
 
+            bs_keys = ["bs", "BS", "ballistic_skill"]
+            ws_keys = ["ws", "WS", "weapon_skill"]
+            if is_melee:
+                ws_keys += ["skill", "Skill"]
+            else:
+                bs_keys += ["skill", "Skill"]
+
             stats = {
                 "Range": range_val,
                 "A": get_stat(["a", "A", "attacks", "Attacks"]),
-                "BS": get_stat(["bs", "BS", "ws", "WS", "skill", "Skill", "ballistic_skill", "weapon_skill"]),
-                "WS": get_stat(["ws", "WS"]),
+                "BS": get_stat(bs_keys),
+                "WS": get_stat(ws_keys),
                 "S": get_stat(["s", "S", "strength", "Strength"]),
                 "AP": get_stat(["ap", "AP", "armor_penetration", "Armor Penetration"]),
                 "D": get_stat(["d", "D", "damage", "Damage"]),
@@ -1654,7 +1610,14 @@ def get_unit_details(unit_id: str, detachment_id: str = ""):
                 "is_melee": is_melee,
             })
 
-    # Extract and resolve wargear options
+    # Extract and resolve wargear options using the catalogue's model composition.
+    valid_model_sizes = {
+        size
+        for tier in unit.points
+        for size in range(tier["models"], (tier.get("models_max") or tier["models"]) + 1)
+    }
+    composition = ds.unit_composition_of(unit.raw)
+    composition_models = composition.get("models") if composition else None
     wargear_data = []
     for w in getattr(unit, 'wargear_options', []):
         raw = getattr(w, 'raw', w)
@@ -1670,10 +1633,19 @@ def get_unit_details(unit_id: str, detachment_id: str = ""):
             for choice in choice_options
         ]
 
+        quantity_limit_by_size = {}
+        for size in sorted(valid_model_sizes):
+            try:
+                quantity_limit_by_size[str(size)] = option_cap(raw, size, composition_models)
+            except (KeyError, TypeError, ValueError):
+                continue
+
         wargear_data.append({
             "replaces": replaces_names,
             "choices": choice_names,
-            "is_free": raw.get('is_free', True)
+            "is_free": raw.get('is_free', True),
+            "model_constraint": raw.get("model_constraint", {}) or {},
+            "quantity_limit_by_size": quantity_limit_by_size,
         })
 
     available_enhancements = []
@@ -1709,37 +1681,43 @@ def get_unit_details(unit_id: str, detachment_id: str = ""):
                             else getattr(enhancement, 'cost', "?")
                         ),
                         "description": (
-                            ability.get('text', "Structured mechanics available.")
-                            if isinstance(ability, dict)
-                            else getattr(ability, 'text', "Structured mechanics available.")
-                            if ability
-                            else "Structured mechanics available."
+                            describe_ability(getattr(ability, 'raw', ability))
+                            if ability else "Structured rule effect needs review."
                         )
                     })
 
     # Build exactly the squad sizes allowed by the rules
     points_options = []
-    seen_sizes = set()
+    seen_tiers = set()
 
     for tier in unit.points:
-        if "models_max" in tier and tier["models_max"] is not None:
-            size = tier["models_max"]
-        else:
-            size = tier["models"]
+        minimum_size = tier["models"]
+        maximum_size = tier.get("models_max") or minimum_size
+        for size in range(minimum_size, maximum_size + 1):
+            option = {"models": size, "cost": tier["cost"]}
+            for count_key in ("unit_count_min", "unit_count_max"):
+                if count_key in tier:
+                    option[count_key] = tier[count_key]
+            signature = tuple(sorted(option.items()))
+            if signature not in seen_tiers:
+                points_options.append(option)
+                seen_tiers.add(signature)
 
-        if size not in seen_sizes:
-            points_options.append({"models": size, "cost": tier["cost"]})
-            seen_sizes.add(size)
-
-    points_options.sort(key=lambda option: option["models"])
+    points_options.sort(key=lambda option: (
+        option["models"],
+        option.get("unit_count_min", 1),
+        option.get("cost", 0),
+    ))
 
     return {
         "id": unit.id,
         "name": unit.name,
+        "game_version": unit.raw.get("game_version", {}) or {},
         "keywords": unit.keywords,
         "stats": {
             "M": profile.get("M", "-"), "T": profile.get("T", "-"),
-            "SV": profile.get("Sv", "-"), "W": profile.get("W", "-"),
+            "SV": profile.get("Sv", "-"), "INV": profile.get("invuln_sv"),
+            "W": profile.get("W", "-"),
             "LD": profile.get("Ld", "-"), "OC": profile.get("OC", "-"),
         },
         "weapons": weapons_data,
@@ -1753,11 +1731,6 @@ def get_unit_details(unit_id: str, detachment_id: str = ""):
 @app.get("/api/legal-bodyguards/{unit_id}")
 def get_legal_bodyguards(unit_id: str) -> list[str]:
     unit = ds.units.find(unit_id)
-    if not unit:
-        # Fallback to MCP unit lookup
-        mcp_lookup = getattr(app.state, 'mcp_unit_lookup', {})
-        normalized = normalize_name(unit_id).lower()
-        unit = mcp_lookup.get(normalized) or mcp_lookup.get(unit_id.lower())
     if not unit:
         raise HTTPException(status_code=404, detail="Unit not found")
     return [
@@ -1964,8 +1937,14 @@ def calculate_mathhammer(request: MathhammerRequest):
 
 @app.post("/api/validate")
 def validate_roster(roster_data: RosterData):
-    violations = validate(roster_from_data(roster_data), ds)
-    return {"violations": [v.__dict__ for v in violations]}
+    roster = roster_from_data(roster_data)
+    points_by_entry = compute_points_by_entry(roster, ds)
+    violations = validate(roster, ds)
+    return {
+        "points_total": sum(points_by_entry.values()),
+        "points_by_entry": points_by_entry,
+        "violations": [v.__dict__ for v in violations],
+    }
 
 
 def start_engine_game(request: EngineStartGameRequest):
@@ -2058,55 +2037,28 @@ def resolve_primary_missions(
 
 
 def prepare_roster_enhancements(roster_data: dict[str, Any]) -> dict[str, Any]:
+    """Resolve legacy name-only enhancement selections against the pinned 11e data."""
     roster = dict(roster_data)
     entries = roster.get("entries", [])
     if not isinstance(entries, list):
         return roster
 
-    enhanced_entries = [
-        entry for entry in entries
-        if isinstance(entry, dict) and isinstance(entry.get("enhancement"), str)
-    ]
-    if not enhanced_entries:
-        return roster
-
-    faction_id = mcp_faction_id(str(roster.get("faction_id", "")))
-    enhancements = load_mcp_faction_file(faction_id, "enhancements.json")
-    by_name = {
-        normalize_rule_name(item.get("name", "")): item
-        for item in enhancements
-        if isinstance(item.get("name"), str)
-    }
-
     enriched_entries = [dict(entry) if isinstance(entry, dict) else entry for entry in entries]
     for entry in enriched_entries:
         if not isinstance(entry, dict) or not isinstance(entry.get("enhancement"), str):
             continue
-        enhancement_name = entry["enhancement"]
-        details = by_name.get(normalize_rule_name(enhancement_name))
-        if details is None:
-            logger.warning(
-                "Could not resolve enhancement %r for faction %s; invulnerable save not applied",
-                enhancement_name,
-                faction_id,
-            )
+        if isinstance(entry.get("enhancement_id"), str) and entry["enhancement_id"]:
             continue
-        effect = details.get("effect", "")
-        invulnerable_saves = {
-            int(value)
-            for value in re.findall(
-                r"\b([2-7])\+\s+invulnerable save\b",
-                effect,
-                flags=re.IGNORECASE,
-            )
-        } if isinstance(effect, str) else set()
-        if len(invulnerable_saves) == 1:
-            entry["invulnerable_save"] = invulnerable_saves.pop()
-        elif len(invulnerable_saves) > 1:
-            logger.info(
-                "Enhancement %r has context-dependent invulnerable saves; not applying a static save",
-                enhancement_name,
-            )
+        name_key = normalize_rule_name(entry["enhancement"])
+        detachment_id = entry.get("assigned_detachment") or roster.get("detachment_id")
+        candidates = [
+            item for item in ds.enhancements
+            if normalize_rule_name(item.get("name", "")) == name_key
+            and item.get("game_version", {}).get("edition") == "11th"
+            and (not detachment_id or item.get("detachment_id") == detachment_id)
+        ]
+        if len(candidates) == 1:
+            entry["enhancement_id"] = candidates[0]["id"]
 
     roster["entries"] = enriched_entries
     return roster

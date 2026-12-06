@@ -14,7 +14,7 @@ def test_import_from_external_json(ds):
     mock_json_data = {
         "faction": "adeptus-astartes",
         # 1 DP: Gladius Task Force (3 DP) is over the 2 DP an Incursion allows.
-        "detachment": "librarius-conclave",
+        "detachment": "stormlance-task-force",
         "points_limit": 1000,
         "units": [
             {"name": "Captain", "size": 1, "is_warlord": True},
@@ -37,7 +37,7 @@ def test_import_preserves_multiple_detachments_and_unit_assignments():
     roster = import_simple_list({
         "faction": "adeptus-astartes",
         "subfaction": "Salamanders",
-        "detachments": ["librarius-conclave", "forgefathers-seekers"],
+        "detachments": ["stormlance-task-force", "forgefathers-seekers"],
         "points_limit": 2000,
         "units": [{
             "name": "Captain",
@@ -47,7 +47,7 @@ def test_import_preserves_multiple_detachments_and_unit_assignments():
         }],
     })
 
-    assert roster.detachment_ids == ["librarius-conclave", "forgefathers-seekers"]
+    assert roster.detachment_ids == ["stormlance-task-force", "forgefathers-seekers"]
     assert roster.entries[0].assigned_detachment == "forgefathers-seekers"
     assert roster.entries[0].wargear == [
         WargearSelection(name="Power Fist", replaced=["Bolt Pistol"], quantity=1)

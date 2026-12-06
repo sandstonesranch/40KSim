@@ -827,97 +827,83 @@ def test_game_creation_preserves_player_detachments_and_enhancement_invulnerable
     assert game_state.player_1_units[0].invulnerable_save == 4
 
 
-@pytest.mark.parametrize(
-    ("enhancement", "expected_save", "expected_invulnerable", "expected_attacks_bonus"),
-    [
-        ("Artificer Armour", 2, None, 0),
-        ("Sempiternal Weave", 3, 4, 0),
-        ("The Honour Vehement", 3, None, 1),
-    ],
-)
-def test_game_creation_applies_known_enhancement_buffs(
-    monkeypatch,
-    enhancement,
-    expected_save,
-    expected_invulnerable,
-    expected_attacks_bonus,
-):
-    profile = {"M": '6"', "T": "4", "Sv": "3+", "W": "2", "Ld": "7+"}
-    unit = SimpleNamespace(
-        name="Enhancement Test Unit",
-        transport_capacity=0,
-        capacity=0,
-        profile_at=lambda _: profile,
-        keywords=[],
-        faction_keywords=[],
-        abilities=[],
-        core_abilities=[],
-        weapons=[],
-        wargear_options=[],
-        points=[],
-    )
-    dataset = SimpleNamespace(
-        units=SimpleNamespace(find=lambda _: unit),
-        weapons=SimpleNamespace(find=lambda _: None),
-    )
-    monkeypatch.setattr(engine_state.Dataset, "embedded", lambda: dataset)
-
+def test_game_creation_applies_structured_11e_artificer_armour_effects():
     game_state = create_game_from_rosters(
-        {"faction_id": "test", "entries": [{
-            "instance_id": "enhanced-unit",
-            "datasheet_id": "enhanced-unit",
+        {"faction_id": "adeptus-astartes", "detachment_id": "gladius-task-force", "entries": [{
+            "instance_id": "captain",
+            "datasheet_id": "captain",
             "size": 1,
-            "enhancement": enhancement,
+            "enhancement": "Artificer Armour",
+            "enhancement_id": "artificer-armour-gladius-task-force-adeptus-astartes",
+            "assigned_detachment": "gladius-task-force",
         }]},
-        {"faction_id": "test", "entries": []},
+        {"faction_id": "necrons", "entries": []},
     )
 
-    enhanced_unit = game_state.player_1_units[0]
-    assert enhanced_unit.save == expected_save
-    assert enhanced_unit.invulnerable_save == expected_invulnerable
-    assert enhanced_unit.attacks_bonus == expected_attacks_bonus
-    assert enhanced_unit.enhancement == enhancement
+    captain = game_state.player_1_units[0]
+    assert captain.save == 2
+    assert captain.feel_no_pain == 5
+    assert captain.enhancement_id == "artificer-armour-gladius-task-force-adeptus-astartes"
 
 
-def test_prepare_roster_enhancements_extracts_a_single_invulnerable_save():
+def test_prepare_roster_enhancements_resolves_pinned_id_without_legacy_mcp():
+    roster = {
+        "faction_id": "adeptus-astartes",
+        "detachment_id": "gladius-task-force",
+        "entries": [{
+            "instance_id": "captain",
+            "enhancement": "Artificer Armour",
+            "assigned_detachment": "gladius-task-force",
+        }],
+    }
+
+    with patch("roster_creator.api.load_mcp_faction_file", side_effect=AssertionError("legacy MCP used")):
+        prepared = prepare_roster_enhancements(roster)
+
+    assert prepared["entries"][0]["enhancement_id"] == "artificer-armour-gladius-task-force-adeptus-astartes"
+
+
+def test_start_game_uses_pinned_enhancement_data_without_legacy_mcp(monkeypatch):
+    def forbidden_legacy_lookup(*args, **kwargs):
+        raise AssertionError("engine startup must not load legacy MCP enhancement data")
+
+    monkeypatch.setattr("roster_creator.api.load_mcp_faction_file", forbidden_legacy_lookup)
+    game_state = start_engine_game(EngineStartGameRequest(
+        roster_1={
+            "faction_id": "adeptus-astartes",
+            "detachment_id": "gladius-task-force",
+            "entries": [{
+                "instance_id": "captain",
+                "datasheet_id": "captain",
+                "size": 1,
+                "enhancement": "Artificer Armour",
+                "enhancement_id": "artificer-armour-gladius-task-force-adeptus-astartes",
+                "assigned_detachment": "gladius-task-force",
+            }],
+        },
+        roster_2={"faction_id": "necrons", "entries": []},
+    ))
+
+    assert game_state["player_1_units"][0]["feel_no_pain"] == 5
+
+
+def test_conditional_enhancement_is_not_applied_as_an_unconditional_save():
     roster = {
         "faction_id": "adepta-sororitas",
+        "detachment_id": "penitent-host",
         "entries": [{
-            "instance_id": "unit",
+            "instance_id": "penitent-character",
+            "datasheet_id": "mortifiers",
+            "size": 1,
             "enhancement": "Refrain of Enduring Faith",
+            "enhancement_id": "refrain-of-enduring-faith-penitent-host-adepta-sororitas",
+            "assigned_detachment": "penitent-host",
         }],
     }
 
-    with patch(
-        "roster_creator.api.load_mcp_faction_file",
-        return_value=[{
-            "name": "Refrain of Enduring Faith",
-            "effect": "Models in the bearer's unit have a 5+ invulnerable save.",
-        }],
-    ):
-        prepared = prepare_roster_enhancements(roster)
+    state = create_game_from_rosters(roster, {"faction_id": "necrons", "entries": []})
 
-    assert prepared["entries"][0]["invulnerable_save"] == 5
-    assert "invulnerable_save" not in roster["entries"][0]
-
-
-def test_prepare_roster_enhancements_does_not_make_contextual_saves_static():
-    roster = {
-        "faction_id": "chaos-knights",
-        "entries": [{"instance_id": "unit", "enhancement": "Contextual Save"}],
-    }
-
-    with patch(
-        "roster_creator.api.load_mcp_faction_file",
-        return_value=[{
-            "name": "Contextual Save",
-            "effect": "The bearer has a 4+ invulnerable save against ranged attacks, "
-            "and a 5+ invulnerable save against melee attacks.",
-        }],
-    ):
-        prepared = prepare_roster_enhancements(roster)
-
-    assert "invulnerable_save" not in prepared["entries"][0]
+    assert state.player_1_units[0].invulnerable_save == 6
 
 
 def test_roster_model_count_is_preserved_for_large_squads():

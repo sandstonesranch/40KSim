@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 from wh40kdc import Dataset
 
-from ..validator import Roster, RosterEntry, validate
+from ..validator import Roster, RosterEntry, compute_points, validate
 from .gap_analysis import analyze_gaps, load_tags
 
 
@@ -58,6 +58,8 @@ def get_suggestions(
             )
             # Keep every other roster setting, including all detachments and the subfaction.
             candidate_roster = dataclasses.replace(roster, entries=[*roster.entries, candidate])
+            if compute_points(candidate_roster, ds) > candidate_roster.points_limit:
+                continue
             candidate_errors = Counter(
                 violation.code
                 for violation in validate(candidate_roster, ds)

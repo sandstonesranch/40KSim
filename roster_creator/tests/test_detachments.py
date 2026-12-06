@@ -103,8 +103,8 @@ class TestDetachmentList:
 
 class TestDetachmentPoints:
     def test_detachments_within_the_budget_are_legal(self, ds):
-        # Forgefather's Seekers (2) + Librarius Conclave (1) = 3 DP at 2000 pts.
-        roster = salamanders(WARLORD, detachments=("forgefathers-seekers", "librarius-conclave"))
+        # Forgefather's Seekers (2) + Stormlance Task Force (1) = 3 DP at 2000 pts.
+        roster = salamanders(WARLORD, detachments=("forgefathers-seekers", "stormlance-task-force"))
 
         assert codes(roster, ds) == []
 
@@ -124,7 +124,7 @@ class TestDetachmentPoints:
         assert codes(roster, ds) == ["NO_DETACHMENT"]
 
     def test_a_detachment_cannot_be_taken_twice(self, ds):
-        roster = salamanders(WARLORD, detachments=("librarius-conclave", "librarius-conclave"))
+        roster = salamanders(WARLORD, detachments=("stormlance-task-force", "stormlance-task-force"))
 
         assert "DUPLICATE_DETACHMENT" in codes(roster, ds)
 
@@ -147,7 +147,7 @@ class TestSubfactionDetachments:
         assert "DETACHMENT_FACTION_MISMATCH" in codes(salamanders(WARLORD, subfaction="Blood Angels"), ds)
 
     def test_other_chapter_units_are_fine_without_a_chapter_detachment(self, ds):
-        roster = salamanders(WARLORD, E("priest", "sanguinary-priest"), detachments=("librarius-conclave",))
+        roster = salamanders(WARLORD, E("priest", "sanguinary-priest"), detachments=("stormlance-task-force",))
 
         assert "SUBFACTION_MISMATCH" not in codes(roster, ds)
 
@@ -157,7 +157,7 @@ class TestEnhancementsFollowTheUnitsDetachment:
         roster = salamanders(
             E("warlord", "captain", is_warlord=True, enhancement="Immolator",
               assigned_detachment="forgefathers-seekers"),
-            detachments=("librarius-conclave", "forgefathers-seekers"),
+            detachments=("stormlance-task-force", "forgefathers-seekers"),
         )
 
         assert codes(roster, ds) == []
@@ -165,8 +165,8 @@ class TestEnhancementsFollowTheUnitsDetachment:
     def test_enhancement_from_another_detachment_is_refused(self, ds):
         roster = salamanders(
             E("warlord", "captain", is_warlord=True, enhancement="Immolator",
-              assigned_detachment="librarius-conclave"),
-            detachments=("librarius-conclave", "forgefathers-seekers"),
+              assigned_detachment="stormlance-task-force"),
+            detachments=("stormlance-task-force", "forgefathers-seekers"),
         )
 
         assert codes(roster, ds) == ["UNKNOWN_ENHANCEMENT"]
@@ -174,7 +174,7 @@ class TestEnhancementsFollowTheUnitsDetachment:
     def test_unassigned_units_use_the_first_detachment(self, ds):
         roster = salamanders(
             E("warlord", "captain", is_warlord=True, enhancement="Immolator"),
-            detachments=("forgefathers-seekers", "librarius-conclave"),
+            detachments=("forgefathers-seekers", "stormlance-task-force"),
         )
 
         assert codes(roster, ds) == []
@@ -184,8 +184,8 @@ def test_validate_endpoint_reads_detachments_and_subfaction():
     body = validate_roster(RosterData(
         faction_id="adeptus-astartes",
         subfaction="Salamanders",
-        detachment_id="librarius-conclave",
-        detachments=["librarius-conclave", "forgefathers-seekers"],
+        detachment_id="stormlance-task-force",
+        detachments=["stormlance-task-force", "forgefathers-seekers"],
         points_limit=2000,
         entries=[EntryData(
             instance_id="warlord", datasheet_id="captain", size=1, is_warlord=True,
@@ -199,13 +199,13 @@ def test_validate_endpoint_reads_detachments_and_subfaction():
 def test_validate_endpoint_checks_submitted_wargear_quantities():
     body = validate_roster(RosterData(
         faction_id="deathwatch",
-        detachment_id="deathwatch",
+        detachment_id="deathwatch-support",
         points_limit=2000,
         entries=[EntryData(
             instance_id="veterans",
             datasheet_id="deathwatch-veterans",
             size=5,
-            wargear=[{"name": "Infernus Heavy Bolter", "quantity": 2}],
+            wargear=[{"name": "Heavy Thunder Hammer", "quantity": 3}],
         )],
     ))
 
@@ -215,14 +215,31 @@ def test_validate_endpoint_checks_submitted_wargear_quantities():
     )
 
 
-def test_field_manual_uses_the_selected_detachment_rule_name(monkeypatch):
-    async def no_stratagems(tool_name, arguments):
-        return "No stratagems found"
+def test_validate_endpoint_returns_mfm_points_breakdown_by_entry():
+    body = validate_roster(RosterData(
+        faction_id="adeptus-astartes",
+        detachment_id="stormlance-task-force",
+        points_limit=1000,
+        entries=[
+            EntryData(instance_id=f"rhino-{index}", datasheet_id="rhino", size=1)
+            for index in range(4)
+        ],
+    ))
 
-    monkeypatch.setattr("roster_creator.api.call_40k_tool", no_stratagems)
+    assert body["points_total"] == 320
+    assert body["points_by_entry"] == {f"rhino-{index}": 80 for index in range(4)}
+
+
+def test_field_manual_uses_the_selected_detachment_rule_name(monkeypatch):
+    from wh40kdc import describe_ability
+    from roster_creator import api
+
+    monkeypatch.setattr("roster_creator.api.call_40k_tool", lambda *args, **kwargs: None)
     body = asyncio.run(get_detachment_details("forgefathers-seekers"))
+    detachment = next(item for item in api.ds.detachments if item["id"] == "forgefathers-seekers")
+    ability = api.ds.abilities.find(detachment["detachment_rule_id"])
 
     assert body["army_rule"]["name"] == "Combat Doctrines"
-    assert body["rules"][0]["name"] == "Vulkan’s Quest"
-    assert body["rules"][0]["description"] == "Rules text pending update"
-    assert body["rules"][0]["source"] == "pending"
+    assert body["rules"][0]["name"] == ability.name
+    assert body["rules"][0]["description"] == describe_ability(ability.raw)
+    assert body["rules"][0]["source"] == "40kdc-ability-dsl"

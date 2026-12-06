@@ -1033,6 +1033,15 @@
   line-height: 1;
 }
 
+.dc-stat-secondary {
+  display: block;
+  margin-top: 4px;
+  color: var(--g-dim);
+  font-size: 9px;
+  font-weight: 600;
+  line-height: 1.1;
+}
+
 .game-inspector-health {
   display: flex;
   flex-direction: column;

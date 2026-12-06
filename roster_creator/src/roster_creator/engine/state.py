@@ -2162,39 +2162,116 @@ def normalized_enhancement_name(name: str | None) -> str:
     return re.sub(r"[^a-z0-9]", "", (name or "").casefold())
 
 
-def enhancement_buffs(name: str | None) -> dict[str, Any]:
-    normalized_name = normalized_enhancement_name(name)
-    if normalized_name == "artificerarmour":
-        return {
-            "save": 2,
-            "invulnerable_save": None,
-            "feel_no_pain": None,
-            "attacks_bonus": 0,
-            "modifiers": ["2+ Armor Save (Artificer Armour)"],
-        }
-    if normalized_name == "sempiternalweave":
-        return {
-            "save": None,
-            "invulnerable_save": 4,
-            "feel_no_pain": None,
-            "attacks_bonus": 0,
-            "modifiers": ["4+ Invulnerable Save (Sempiternal Weave)"],
-        }
-    if normalized_name == "thehonourvehement":
-        return {
-            "save": None,
-            "invulnerable_save": None,
-            "feel_no_pain": None,
-            "attacks_bonus": 1,
-            "modifiers": ["+1 Attack (The Honour Vehement)"],
-        }
-    return {
+def enhancement_buffs(
+    name: str | None,
+    enhancement_id: str | None = None,
+    detachment_id: str | None = None,
+    model_count: int = 1,
+    dataset: Dataset | None = None,
+) -> dict[str, Any]:
+    """Read supported passive enhancement effects from the pinned 11e catalogue.
+
+    Only unconditional, unit/model-local effects understood by BoardUnit are
+    applied. Conditional and triggered effects remain unapplied rather than
+    being flattened into misleading static bonuses.
+    """
+    effects: dict[str, Any] = {
         "save": None,
         "invulnerable_save": None,
         "feel_no_pain": None,
         "attacks_bonus": 0,
         "modifiers": [],
     }
+    if not name and not enhancement_id:
+        return effects
+
+    catalogue = dataset or MISSION_DATASET
+    collection = getattr(catalogue, "enhancements", None)
+    if collection is None:
+        return effects
+
+    def raw_record(record: Any) -> dict[str, Any] | None:
+        raw = getattr(record, "raw", record)
+        return raw if isinstance(raw, dict) else None
+
+    record = collection.find(enhancement_id) if enhancement_id else None
+    record = raw_record(record) if record is not None else None
+    if record is not None:
+        if record.get("game_version", {}).get("edition") != "11th":
+            return effects
+        if detachment_id and record.get("detachment_id") != detachment_id:
+            return effects
+    else:
+        if not name:
+            return effects
+        name_key = normalized_enhancement_name(name)
+        candidates = []
+        for item in collection:
+            candidate = raw_record(item)
+            if not candidate or candidate.get("game_version", {}).get("edition") != "11th":
+                continue
+            if normalized_enhancement_name(candidate.get("name")) != name_key:
+                continue
+            if detachment_id and candidate.get("detachment_id") != detachment_id:
+                continue
+            candidates.append(candidate)
+        if len(candidates) != 1:
+            return effects
+        record = candidates[0]
+
+    ability_id = record.get("ability_id")
+    abilities = getattr(catalogue, "abilities", None)
+    ability = abilities.find(ability_id) if abilities is not None and ability_id else None
+    ability_raw = raw_record(ability) if ability is not None else None
+    if not ability_raw or ability_raw.get("game_version", {}).get("edition") != "11th":
+        return effects
+
+    def add_static_effect(node: Any) -> None:
+        if not isinstance(node, dict):
+            return
+        node_type = node.get("type")
+        if node_type == "conditional" or node.get("condition") is not None:
+            return
+        if node_type == "sequence":
+            for step in node.get("steps", []):
+                if isinstance(step, dict) and not step.get("trigger") and not step.get("condition"):
+                    add_static_effect(step)
+            return
+        if node_type == "ability-part":
+            if not node.get("trigger") and not node.get("condition"):
+                add_static_effect(node.get("effect"))
+            return
+        target = node.get("target")
+        if target not in {"this-unit", "this-model"}:
+            return
+        if target == "this-model" and model_count != 1:
+            return
+        modifier = node.get("modifier", {})
+        if not isinstance(modifier, dict):
+            return
+        if node_type == "stat-modifier":
+            stat = str(modifier.get("stat", "")).casefold()
+            value = modifier.get("value")
+            operation = modifier.get("operation")
+            if stat in {"sv", "save"} and operation == "set" and isinstance(value, int) and 2 <= value <= 7:
+                effects["save"] = value
+                effects["modifiers"].append(f"{value}+ Armour Save (Enhancement)")
+            elif stat in {"a", "attacks"} and operation == "add" and isinstance(value, int) and 0 < value <= 10:
+                effects["attacks_bonus"] = max(effects["attacks_bonus"], value)
+                effects["modifiers"].append(f"+{value} Attack(s) (Enhancement)")
+        elif node_type == "feel-no-pain":
+            threshold = modifier.get("threshold")
+            if isinstance(threshold, int) and 2 <= threshold <= 7:
+                effects["feel_no_pain"] = min(effects["feel_no_pain"] or 7, threshold)
+                effects["modifiers"].append(f"Feel No Pain {threshold}+ (Enhancement)")
+        elif node_type == "invulnerable-save":
+            value = modifier.get("invuln_sv")
+            if isinstance(value, int) and 2 <= value <= 7:
+                effects["invulnerable_save"] = min(effects["invulnerable_save"] or 7, value)
+                effects["modifiers"].append(f"{value}+ Invulnerable Save (Enhancement)")
+
+    add_static_effect(ability_raw.get("effect"))
+    return effects
 
 
 def apply_detachment_buffs(
@@ -2358,7 +2435,11 @@ def calculate_shooting(
         raise ValueError("Attacking model count must be at least 1.")
     is_ork_attacker = is_ork_unit(attacker)
     waaagh_buff_active = waaagh_active and is_ork_attacker
-    enhancement = enhancement_buffs(attacker.enhancement)
+    enhancement = enhancement_buffs(
+        attacker.enhancement,
+        enhancement_id=attacker.enhancement_id,
+        model_count=get_model_count(attacker),
+    )
     attack_bonus = max(attacker.attacks_bonus, enhancement["attacks_bonus"])
     if waaagh_buff_active:
         weapon_attacks += 1
@@ -3441,7 +3522,16 @@ def create_game_from_rosters(
                 raise ValueError(
                     f"Roster entry '{instance_id}' has an invalid enhancement_id value."
                 )
-            enhancement_effects = enhancement_buffs(enhancement)
+            assigned_detachment = entry.get("assigned_detachment")
+            if not isinstance(assigned_detachment, str) or not assigned_detachment:
+                assigned_detachment = str(roster_dict.get("detachment_id", ""))
+            enhancement_effects = enhancement_buffs(
+                enhancement,
+                enhancement_id=enhancement_id,
+                detachment_id=assigned_detachment or None,
+                model_count=size,
+                dataset=ds,
+            )
             if enhancement_effects["save"] is not None:
                 save = min(save, enhancement_effects["save"])
                 unit_stats["SV"] = str(save)

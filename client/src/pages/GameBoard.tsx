@@ -4273,16 +4273,18 @@ export default function GameBoard() {
                 {([
                   ['M', selectedUnit.has_advanced
                     ? `${selectedUnit.advance_movement ?? selectedUnit.movement}" (Advanced)`
-                    : `${selectedUnit.stats.M ?? selectedUnit.movement}"`],
-                  ['T', selectedUnit.stats.T ?? selectedUnit.toughness],
-                  ['SV', `${selectedUnit.stats.SV ?? selectedUnit.save}+`],
-                  ['W', selectedUnit.stats.W ?? selectedUnit.wounds_per_model],
-                  ['LD', `${selectedUnit.stats.LD ?? selectedUnit.leadership}+`],
-                  ['OC', selectedUnit.stats.OC ?? 0],
-                ] as const).map(([label, value]) => (
+                    : `${selectedUnit.stats.M ?? selectedUnit.movement}"`, null],
+                  ['T', selectedUnit.stats.T ?? selectedUnit.toughness, null],
+                  ['SV', `${selectedUnit.stats.SV ?? selectedUnit.save}+`,
+                    selectedUnit.invulnerable_save == null ? null : `INV ${selectedUnit.invulnerable_save}+`],
+                  ['W', selectedUnit.stats.W ?? selectedUnit.wounds_per_model, null],
+                  ['LD', `${selectedUnit.stats.LD ?? selectedUnit.leadership}+`, null],
+                  ['OC', selectedUnit.stats.OC ?? 0, null],
+                ] as const).map(([label, value, secondary]) => (
                   <div className="dc-stat-box" key={label}>
                     <span>{label}</span>
                     <strong>{value}</strong>
+                    {secondary && <small className="dc-stat-secondary">{secondary}</small>}
                   </div>
                 ))}
               </div>

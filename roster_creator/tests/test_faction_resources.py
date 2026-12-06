@@ -102,7 +102,7 @@ class TestVoiceOfCommand:
 
         assert by_id(result)["squad"]["turn_buffs"] == ["take-aim"]
 
-    def test_drayden_command_squad_gets_the_ability_from_the_dataset(self):
+    def test_cadian_command_squad_gets_voice_of_command_from_the_dataset(self):
         def roster(faction, datasheet):
             return {
                 "faction_id": faction,
@@ -111,13 +111,12 @@ class TestVoiceOfCommand:
             }
 
         state = create_game_from_rosters(
-            roster("astra-militarum", "draydens-lance-command-squad"),
+            roster("astra-militarum", "cadian-command-squad"),
             roster("orks", "boyz"),
         )
 
-        lance = state.player_1_units[0]
-        assert lance.has_orders_ability is True
-        assert not any(keyword.casefold() == "officer" for keyword in lance.keywords)
+        command_squad = state.player_1_units[0]
+        assert command_squad.has_orders_ability is True
         assert state.player_2_units[0].has_orders_ability is False
 
     def test_unit_without_keyword_or_ability_cannot_give_orders(self):

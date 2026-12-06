@@ -220,7 +220,8 @@ def test_every_dataset_weapon_profile_parses(ds):
                     profile_from_dataset(w.raw, p)
                 except Exception as e:                       # noqa: BLE001
                     bad.append((u.id, w.name, repr(e)))
-    assert n > 5000
+    # wh40kdc 1.5.4 contains 4,847 distinct weapon profiles.
+    assert n == 4847
     assert not bad, bad[:5]
 
 

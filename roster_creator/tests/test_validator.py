@@ -13,7 +13,7 @@ def ds():
 
 # Gladius Task Force costs 3 Detachment Points, more than the 2 an Incursion (up to
 # 1000 pts) allows, so small rosters that test other rules use a 1 DP detachment.
-SMALL_DETACHMENT = "librarius-conclave"
+SMALL_DETACHMENT = "stormlance-task-force"
 
 
 def make_roster(points_limit, entries, detachment_id="gladius-task-force"):
@@ -33,13 +33,13 @@ def test_missing_detachment_points_default_to_three():
 def test_wargear_budget_rejects_excess_quantity(ds):
     roster = Roster(
         faction_id="deathwatch",
-        detachment_id="deathwatch",
+        detachment_id="deathwatch-support",
         points_limit=2000,
         entries=[RosterEntry(
             instance_id="veterans",
             datasheet_id="deathwatch-veterans",
             size=5,
-            wargear=[WargearSelection(name="Infernus Heavy Bolter", quantity=2)],
+            wargear=[WargearSelection(name="Heavy Thunder Hammer", quantity=3)],
         )],
     )
 
@@ -49,15 +49,124 @@ def test_wargear_budget_rejects_excess_quantity(ds):
     wargear_violation = next(
         violation for violation in violations if violation.code == "WARGEAR_LIMIT_EXCEEDED"
     )
-    assert "at most 1" in wargear_violation.message
-    assert "found 2" in wargear_violation.message
+    assert "exceeds the most a legal loadout carries (2)" in wargear_violation.message
+    assert "3 × heavy-thunder-hammer" in wargear_violation.message
+
+
+def test_wargear_choice_must_be_a_permitted_datasheet_replacement(ds):
+    roster = Roster(
+        faction_id="adepta-sororitas",
+        detachment_id="sacred-champions",
+        points_limit=1000,
+        entries=[RosterEntry(
+            instance_id="palatine",
+            datasheet_id="palatine",
+            size=1,
+            is_warlord=True,
+            wargear=[WargearSelection(
+                name="Illegal Missile Launcher",
+                replaced=["Bolt Pistol"],
+            )],
+        )],
+    )
+
+    violations = validate(roster, ds)
+
+    assert any(violation.code == "INVALID_WARGEAR_SELECTION" for violation in violations)
+
+
+def test_valid_wargear_replacement_is_accepted(ds):
+    roster = Roster(
+        faction_id="adepta-sororitas",
+        detachment_id="sacred-champions",
+        points_limit=1000,
+        entries=[RosterEntry(
+            instance_id="palatine",
+            datasheet_id="palatine",
+            size=1,
+            is_warlord=True,
+            wargear=[WargearSelection(
+                name="Plasma pistol",
+                replaced=["Bolt Pistol"],
+            )],
+        )],
+    )
+
+    violations = validate(roster, ds)
+
+    assert not any(violation.code == "INVALID_WARGEAR_SELECTION" for violation in violations)
+
+
+def test_wargear_model_constraint_max_count_is_enforced(ds):
+    roster = Roster(
+        faction_id="adeptus-astartes",
+        detachment_id=SMALL_DETACHMENT,
+        points_limit=1000,
+        entries=[RosterEntry(
+            instance_id="reivers",
+            datasheet_id="reiver-squad",
+            size=5,
+            wargear=[WargearSelection(name="grapnel-launcher", quantity=2)],
+        )],
+    )
+
+    violations = validate(roster, ds)
+
+    assert any(violation.code == "WARGEAR_LIMIT_EXCEEDED" for violation in violations)
+
+
+def test_wargear_per_n_models_limit_is_enforced(ds):
+    roster = Roster(
+        faction_id="adeptus-astartes",
+        detachment_id=SMALL_DETACHMENT,
+        points_limit=1000,
+        entries=[RosterEntry(
+            instance_id="death-company",
+            datasheet_id="death-company-marines",
+            size=5,
+            wargear=[WargearSelection(
+                name="Eviscerator",
+                replaced=["Chainsword"],
+                quantity=2,
+            )],
+        )],
+    )
+
+    violations = validate(roster, ds)
+
+    assert any(violation.code == "WARGEAR_LIMIT_EXCEEDED" for violation in violations)
+
+
+def test_wargear_any_number_multi_take_allows_two_items_on_one_model(ds):
+    roster = Roster(
+        faction_id="aeldari",
+        detachment_id="saim-hann-wild-host",
+        points_limit=2000,
+        entries=[RosterEntry(
+            instance_id="wraithlord",
+            datasheet_id="wraithlord",
+            size=1,
+            wargear=[WargearSelection(
+                name="Flamer",
+                replaced=["Shuriken Catapult"],
+                quantity=2,
+            )],
+        )],
+    )
+
+    violations = validate(roster, ds)
+
+    assert not any(
+        violation.code in {"INVALID_WARGEAR_SELECTION", "WARGEAR_LIMIT_EXCEEDED"}
+        for violation in violations
+    )
 
 
 # ---------- points rule ----------
 
 def test_compute_points_single_unit(ds):
     roster = make_roster(500, [RosterEntry(instance_id="a1", datasheet_id="Intercessor Squad", size=5)])
-    assert compute_points(roster, ds) == 80
+    assert compute_points(roster, ds) == 85
 
 
 def test_points_within_limit_no_violations(ds):

@@ -127,24 +127,6 @@ def _normalized_wargear_name(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", name.casefold()).strip()
 
 
-def _selected_wargear(entry: RosterEntry):
-    for selection in entry.wargear:
-        if isinstance(selection, str):
-            name, quantity = selection, 1
-        elif isinstance(selection, dict):
-            name = selection.get("name", "")
-            quantity = selection.get("quantity", 1)
-        else:
-            name = selection.name
-            quantity = selection.quantity
-        if not isinstance(name, str) or not name.strip():
-            continue
-        if not isinstance(quantity, int) or quantity < 1:
-            continue
-        for item_name in name.split(" + "):
-            yield item_name.strip(), quantity
-
-
 def _wargear_budget_names(ds: Dataset, item_ids: list[str]) -> tuple[set[str], str]:
     names = set()
     display_names = []
@@ -162,44 +144,146 @@ def _wargear_budget_names(ds: Dataset, item_ids: list[str]) -> tuple[set[str], s
     return names, ", ".join(display_names)
 
 
-def _wargear_budget_violations(entry: RosterEntry, unit, ds: Dataset) -> list[Violation]:
-    budgets = unit.raw.get("wargear_budgets", []) if hasattr(unit, "raw") else []
-    if not isinstance(budgets, list):
+def _wargear_item_variants(ds: Dataset, item_id: str) -> set[str]:
+    variants = {_normalized_wargear_name(item_id.replace("-", " "))}
+    item = ds.weapons.find(item_id) or ds.wargear.find(item_id)
+    if isinstance(item, dict):
+        item_name = item.get("name")
+    else:
+        item_name = getattr(item, "name", None) if item else None
+    if isinstance(item_name, str):
+        variants.add(_normalized_wargear_name(item_name))
+    return variants
+
+
+def _same_wargear_items(selected_names: list[str], item_ids: list[str], ds: Dataset) -> bool:
+    if len(selected_names) != len(item_ids):
+        return False
+    remaining = [_normalized_wargear_name(name) for name in selected_names]
+    for item_id in item_ids:
+        variants = _wargear_item_variants(ds, item_id)
+        match_index = next((i for i, name in enumerate(remaining) if name in variants), None)
+        if match_index is None:
+            return False
+        remaining.pop(match_index)
+    return not remaining
+
+
+def _wargear_option_violations(entry: RosterEntry, unit, ds: Dataset) -> list[Violation]:
+    """Validate selected equipment against the dataset's canonical loadout rules."""
+    options = []
+    for option in getattr(unit, "wargear_options", []):
+        raw = getattr(option, "raw", option)
+        if isinstance(raw, dict):
+            options.append(raw)
+
+    try:
+        loadout = getattr(ds, "loadout_of")(unit.raw)
+        base_counts = loadout.base(entry.size)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return []  # The size/data validation path reports unusable unit definitions.
+    if base_counts is None:
         return []
-
-    selected = [
-        (_normalized_wargear_name(name), quantity)
-        for name, quantity in _selected_wargear(entry)
-    ]
+    counts = dict(base_counts)
     violations = []
-    for budget in budgets:
-        if not isinstance(budget, dict):
-            continue
-        item_ids = budget.get("items")
-        count = budget.get("count")
-        per_models = budget.get("per_models", 0)
-        if (
-            not isinstance(item_ids, list)
-            or not item_ids
-            or not isinstance(count, int)
-            or count < 0
-            or not isinstance(per_models, int)
-        ):
-            continue
 
-        names, display_names = _wargear_budget_names(ds, item_ids)
-        selected_count = sum(
-            quantity for name, quantity in selected if name in names
-        )
-        limit = count if per_models <= 0 else count * entry.size // per_models
-        if selected_count > limit:
+    for selection in entry.wargear:
+        if isinstance(selection, str):
+            name, replaced, quantity = selection, [], 1
+        elif isinstance(selection, dict):
+            name = selection.get("name", "")
+            replaced = selection.get("replaced", [])
+            quantity = selection.get("quantity", 1)
+        else:
+            name, replaced, quantity = selection.name, selection.replaced, selection.quantity
+        if not isinstance(name, str) or not name.strip() or not isinstance(quantity, int) or quantity < 1:
+            continue
+        selected_parts = [part.strip() for part in name.split("+") if part.strip()]
+        replaced_names = replaced if isinstance(replaced, list) else []
+
+        matching_options = []
+        for raw in options:
+            replaces_ids = raw.get("replaces", []) or []
+            choice_options = raw.get("replacement_choice", raw.get("replacement", [])) or []
+            if replaced_names and not _same_wargear_items(replaced_names, replaces_ids, ds):
+                continue
+            for choice in choice_options:
+                choice_ids = choice if isinstance(choice, list) else [choice]
+                if _same_wargear_items(selected_parts, choice_ids, ds):
+                    matching_options.append((raw, replaces_ids, choice_ids))
+
+        if replaced_names and not matching_options:
             violations.append(Violation(
-                "WARGEAR_LIMIT_EXCEEDED",
+                "INVALID_WARGEAR_SELECTION",
                 Severity.ERROR,
-                f"{unit.name} may take at most {limit} of {display_names} at "
-                f"{entry.size} models (found {selected_count}).",
+                f"{unit.name} cannot replace {', '.join(replaced_names)} with {name}.",
                 entry.instance_id,
             ))
+            continue
+
+        if not matching_options:
+            base_names = {
+                _normalized_wargear_name(getattr(weapon, "name", ""))
+                for weapon in getattr(unit, "weapons", [])
+            }
+            budget_items = [
+                item_id
+                for budget in (unit.raw.get("wargear_budgets", []) or [])
+                if isinstance(budget, dict)
+                for item_id in budget.get("items", [])
+            ]
+            budget_names = {
+                normalized
+                for normalized, _ in _wargear_budget_names(ds, budget_items)
+            }
+            if all(_normalized_wargear_name(part) in base_names for part in selected_parts):
+                continue  # A complete legacy loadout may repeat standard-issue gear.
+            if all(_normalized_wargear_name(part) in budget_names for part in selected_parts):
+                for part in selected_parts:
+                    matching_ids = [
+                        item_id for item_id in budget_items
+                        if _normalized_wargear_name(part) in _wargear_item_variants(ds, item_id)
+                    ]
+                    if len(matching_ids) == 1:
+                        counts[matching_ids[0]] = counts.get(matching_ids[0], 0) + quantity
+                continue
+            violations.append(Violation(
+                "INVALID_WARGEAR_SELECTION",
+                Severity.ERROR,
+                f"{name} is not listed as {unit.name} wargear or an allowed replacement.",
+                entry.instance_id,
+            ))
+            continue
+
+        # Distinct datasheet options can yield the same display name. Apply each
+        # matching legal transformation once; the canonical checker validates the
+        # resulting complete equipment counts and per-model constraints below.
+        transformations = {
+            (tuple(sorted(replaces_ids)), tuple(sorted(choice_ids)))
+            for _, replaces_ids, choice_ids in matching_options
+        }
+        if len(transformations) > 1:
+            violations.append(Violation(
+                "INVALID_WARGEAR_SELECTION",
+                Severity.ERROR,
+                f"{unit.name} has an ambiguous equipment choice for {name}; include its replaced item.",
+                entry.instance_id,
+            ))
+            continue
+        replaces_ids, choice_ids = next(iter(transformations))
+        for item_id in replaces_ids:
+            counts[item_id] = max(0, counts.get(item_id, 0) - quantity)
+        for item_id in choice_ids:
+            counts[item_id] = counts.get(item_id, 0) + quantity
+
+    for issue in loadout.check(entry.size, counts):
+        code = "WARGEAR_LIMIT_EXCEEDED" if issue.get("code") == "exceeds-max" else "INVALID_WARGEAR_SELECTION"
+        violations.append(Violation(
+            code,
+            Severity.ERROR,
+            issue.get("message", f"{unit.name} has an illegal equipment loadout."),
+            entry.instance_id,
+        ))
     return violations
 
 
@@ -211,25 +295,26 @@ def _battle_size_limits(points_limit: int) -> tuple[str, int, int]:
     return "Onslaught", 3, 4
 
 
-def compute_points(roster: Roster, ds: Dataset) -> int:
+def compute_points_by_entry(roster: Roster, ds: Dataset) -> dict[str, int]:
     copies: dict[str, int] = {}
-    for e in roster.entries:
-        copies[e.datasheet_id] = copies.get(e.datasheet_id, 0) + 1
-    total = 0
+    for entry in roster.entries:
+        copies[entry.datasheet_id] = copies.get(entry.datasheet_id, 0) + 1
+
+    costs: dict[str, int] = {}
     for entry in roster.entries:
         unit = ds.units.find(entry.datasheet_id)
         if unit is None:
             continue
         tier = _tier_for(unit, entry.size, copies[entry.datasheet_id])
         if tier is None:
-            # Invalid unit size: do not price it from the nearest tier.
-            # validate() reports INVALID_UNIT_SIZE for this entry instead, and
-            # pricing it here would hide that violation from the points readout.
+            # Invalid unit size: validate() reports it; do not assign a guessed cost.
             continue
-        if tier:
-            total += tier["cost"]
-        total += _enhancement_cost(roster, entry, ds)
-    return total
+        costs[entry.instance_id] = tier["cost"] + _enhancement_cost(roster, entry, ds)
+    return costs
+
+
+def compute_points(roster: Roster, ds: Dataset) -> int:
+    return sum(compute_points_by_entry(roster, ds).values())
 
 
 def validate(roster: Roster, ds: Dataset) -> list[Violation]:
@@ -316,7 +401,7 @@ def validate(roster: Roster, ds: Dataset) -> list[Violation]:
                     message=f"{unit.name} cannot be taken in a squad of {entry.size} models.",
                     entry_id=entry.instance_id,
                 ))
-            violations.extend(_wargear_budget_violations(entry, unit, ds))
+            violations.extend(_wargear_option_violations(entry, unit, ds))
 
     # Rule 6: battle-size datasheet limits
     datasheet_counts = {}

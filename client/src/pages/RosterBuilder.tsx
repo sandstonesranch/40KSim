@@ -61,7 +61,13 @@ const readDetachmentList = (data: Record<string, unknown>): string[] | undefined
 };
 type Violation = { code: string; severity: string; message: string; entry_id?: string; };
 type Suggestion = { missing_role: string; suggested_unit_id: string; suggested_unit_name: string; points: number; reason: string; };
-type WargearOption = { replaces: string[]; choices: string[]; is_free: boolean; };
+type WargearOption = {
+  replaces: string[];
+  choices: string[];
+  is_free: boolean;
+  model_constraint?: { any_number?: boolean; max_count?: number; model_name?: string };
+  quantity_limit_by_size?: Record<string, number>;
+};
 
 const normalizeWargear = (wargear: unknown): WargearSelection[] => {
   if (!Array.isArray(wargear)) return [];
@@ -121,12 +127,13 @@ type DetachmentDetails = {
   id?: string;
   name: string;
   army_rule?: { name?: string; description?: string };
+  army_rules?: { name?: string; description?: string; source?: string }[];
   rules?: {
     name?: string;
     description?: string;
-    source?: 'mcp' | 'ability-dsl' | 'ability-dsl-untranslated' | 'pending';
+    source?: 'mcp' | 'ability-dsl' | 'ability-dsl-untranslated' | '40kdc-ability-dsl' | 'pending';
   }[];
-  stratagems?: { name?: string; cp_cost?: number | string; description?: string }[];
+  stratagems?: { id?: string; name?: string; cp_cost?: number | string; description?: string }[];
   enhancements?: { id?: string; name?: string; cost?: number | string; description?: string }[];
   error?: string;
 };
@@ -135,7 +142,8 @@ type UnitDetails = {
   id: string;
   name: string;
   keywords: string[];
-  stats: { M: string; T: string; SV: string; W: string; LD: string; OC: string; };
+  game_version?: { edition?: string; dataslate?: string };
+  stats: { M: string; T: string; SV: string; INV: number | null; W: string; LD: string; OC: string; };
   weapons: { id: string; profile_index: number; name: string; stats: any; keywords: string[]; is_melee?: boolean }[];
   wargear_options?: WargearOption[];
   available_enhancements: any[];
@@ -147,6 +155,16 @@ type UnitDetails = {
     unit_count_max?: number | null;
   }[];
 };
+
+const applicablePointsTier = (
+  options: UnitDetails['points_options'],
+  models: number,
+  copyCount: number,
+) => options.find(option =>
+  option.models === models
+  && copyCount >= (option.unit_count_min ?? 1)
+  && (option.unit_count_max == null || copyCount <= option.unit_count_max)
+);
 
 type RosterExpandedDetails = {
   status: 'loading' | 'loaded' | 'error';
@@ -718,7 +736,9 @@ function RosterBuilder() {
 
     // Recalculate the edited unit's points immediately when the detachment changes.
     if (editingUnitId) {
-      const pointsTier = selectedUnitDetails.points_options.find(p => p.models === selectedSize);
+      const pointsTier = applicablePointsTier(
+        selectedUnitDetails.points_options, selectedSize, selectedUnitCopyCount,
+      );
       const baseCost = pointsTier ? pointsTier.cost : selectedUnitDetails.points_options[0].cost;
       setRoster(current => current.map(unit =>
         unit.instanceId === editingUnitId
@@ -1118,7 +1138,9 @@ function RosterBuilder() {
 
   const saveUnit = () => {
     if (!selectedUnitDetails) return;
-    const pointsTier = selectedUnitDetails.points_options.find(p => p.models === selectedSize);
+    const pointsTier = applicablePointsTier(
+      selectedUnitDetails.points_options, selectedSize, selectedUnitCopyCount,
+    );
     const baseCost = pointsTier ? pointsTier.cost : selectedUnitDetails.points_options[0].cost;
     const enhancementCost = getEnhancementCost(selectedEnhancement);
 
@@ -1198,7 +1220,11 @@ function RosterBuilder() {
     try {
       const detachment = selectedDetachments[0] ?? '';
       const data = await fetchUnitDetails(unitId, detachment);
-      const tier = data.points_options[0];
+      const firstSize = data.points_options[0]?.models;
+      const copies = roster.filter(unit => unit.id === data.id).length + 1;
+      const tier = firstSize == null
+        ? undefined
+        : applicablePointsTier(data.points_options, firstSize, copies);
       if (!tier) throw new Error(`"${data.name}" has no points options.`);
       setRoster(current => [...current, {
         id: data.id,
@@ -1261,6 +1287,7 @@ function RosterBuilder() {
         is_warlord: unit.is_warlord,
         wargear: unit.wargear,
         enhancement: getEnhancementName(unit.enhancement),
+        enhancement_id: getEnhancementId(unit.enhancement),
         attached_to: unit.attached_to ?? null,
         assigned_detachment: getUnitDetachment(unit),
       })),
@@ -1307,6 +1334,9 @@ function RosterBuilder() {
       .catch(() => setKeywordPopup({ name: keyword, text: "Failed to load definition." }));
   };
 
+  const selectedUnitCopyCount = selectedUnitDetails
+    ? Math.max(1, roster.filter(unit => unit.id === selectedUnitDetails.id).length + (editingUnitId ? 0 : 1))
+    : 1;
   const totalPoints = roster.reduce((sum, unit) => sum + unit.points, 0);
   const remainingPoints = Math.max(pointsLimit - totalPoints, 0);
   const rosterModelCount = roster.reduce((sum, unit) => sum + unit.size, 0);
@@ -1467,14 +1497,20 @@ function RosterBuilder() {
               <h1>{tempFaction.name}</h1>
               <p>{factionMeta?.lore || 'Faction lore is not available yet.'}</p>
               <p><strong>Playstyle:</strong> {factionMeta?.playstyle || 'Playstyle information is not available yet.'}</p>
-              <h2 style={{ marginBottom: '0.5rem' }}>Army Rule</h2>
-              {factionMeta?.army_rule ? (
-                <div className="dc-ability-card">
-                  <strong>{factionMeta.army_rule.name}</strong>
-                  <p style={{ whiteSpace: 'pre-wrap', lineHeight: '1.6', marginTop: '0.5rem' }}>
-                    {cleanMarkdown(factionMeta.army_rule.description)}
-                  </p>
-                </div>
+              <h2 style={{ marginBottom: '0.5rem' }}>Army Rules</h2>
+              {(factionMeta?.army_rules?.length
+                ? factionMeta.army_rules
+                : factionMeta?.army_rule ? [factionMeta.army_rule] : []).length > 0 ? (
+                (factionMeta.army_rules?.length
+                  ? factionMeta.army_rules
+                  : [factionMeta.army_rule!]).map((rule: { name?: string; description?: string }, index: number) => (
+                    <div className="dc-ability-card" key={`${rule.name ?? 'army-rule'}-${index}`}>
+                      <strong>{rule.name || 'Army rule'}</strong>
+                      <p style={{ whiteSpace: 'pre-wrap', lineHeight: '1.6', marginTop: '0.5rem' }}>
+                        {cleanMarkdown(rule.description || 'Structured army rule needs review.')}
+                      </p>
+                    </div>
+                  ))
               ) : (
                 <p>Army rule text is not available for this faction.</p>
               )}
@@ -2117,11 +2153,25 @@ function RosterBuilder() {
                 <div className="datacard-panel-title">
                   <h1>{selectedUnitDetails.name}</h1>
                   <div className="dc-keywords">{selectedUnitDetails.keywords.slice(0, 4).join(' · ')}</div>
+                  <div className="dc-game-version">
+                    Catalogue: {selectedUnitDetails.game_version?.edition
+                      ? `${selectedUnitDetails.game_version.edition} Edition`
+                      : 'edition not tagged'}
+                    {selectedUnitDetails.game_version?.dataslate
+                      ? ` · ${selectedUnitDetails.game_version.dataslate}`
+                      : ''}
+                  </div>
                 </div>
                 <div className="dc-stats-row">
                   <div className="dc-stat-box"><span>M</span><strong>{selectedUnitDetails.stats.M}&quot;</strong></div>
                   <div className="dc-stat-box"><span>T</span><strong>{selectedUnitDetails.stats.T}</strong></div>
-                  <div className="dc-stat-box"><span>SV</span><strong>{selectedUnitDetails.stats.SV}+</strong></div>
+                  <div className="dc-stat-box">
+                    <span>SV</span>
+                    <strong>{selectedUnitDetails.stats.SV}+</strong>
+                    {selectedUnitDetails.stats.INV != null && (
+                      <small className="dc-stat-secondary">INV {selectedUnitDetails.stats.INV}+</small>
+                    )}
+                  </div>
                   <div className="dc-stat-box"><span>W</span><strong>{selectedUnitDetails.stats.W}</strong></div>
                   <div className="dc-stat-box"><span>LD</span><strong>{selectedUnitDetails.stats.LD}+</strong></div>
                   <div className="dc-stat-box"><span>OC</span><strong>{selectedUnitDetails.stats.OC}</strong></div>
@@ -2183,7 +2233,7 @@ function RosterBuilder() {
                               <td className="w-name">{w.name}</td>
                               <td>Melee</td>
                               <td>{w.stats?.A || '-'}</td>
-                              <td>{w.stats?.BS || '-'}</td>
+                              <td>{w.stats?.WS || '-'}</td>
                               <td>{w.stats?.S || '-'}</td>
                               <td>{w.stats?.AP || '-'}</td>
                               <td>{w.stats?.D || '-'}</td>
@@ -2296,12 +2346,14 @@ function RosterBuilder() {
                                       </button>
                                       {opt.choices.map(choice => {
                                         const isSelected = selectedChoice?.name === choice;
+                                        const quantityLimit = opt.quantity_limit_by_size?.[String(selectedSize)] ?? selectedSize;
                                         return (
                                           <button
                                             key={choice}
                                             type="button"
                                             className={`wargear-choice${isSelected ? ' is-selected' : ''}`}
                                             aria-pressed={isSelected}
+                                            disabled={quantityLimit < 1}
                                             onClick={() => selectWargearChoice(
                                               opt.choices,
                                               opt.replaces,
@@ -2310,24 +2362,24 @@ function RosterBuilder() {
                                             )}
                                           >
                                             <span>{choice}</span>
-                                            <small>{isSelected ? 'Equipped' : 'Available'}</small>
-                                            <span className="wargear-choice-detail">{isSelected ? 'Included in simulator loadout' : 'Select to equip'}</span>
+                                            <small>{quantityLimit < 1 ? 'Not available at this size' : isSelected ? 'Equipped' : 'Available'}</small>
+                                            <span className="wargear-choice-detail">{isSelected ? 'Included in simulator loadout' : quantityLimit < 1 ? 'Choose a larger unit size' : 'Select to equip'}</span>
                                           </button>
                                         );
                                       })}
                                     </div>
                                     {selectedChoice && (
                                       <label className="wargear-quantity-picker">
-                                        <span>Models using {selectedChoice.name}</span>
+                                        <span>Times equipped: {selectedChoice.name}</span>
                                         <select
-                                          aria-label={`Models using ${selectedChoice.name}`}
+                                          aria-label={`Times equipped: ${selectedChoice.name}`}
                                           value={selectedChoice.quantity}
                                           onChange={event => setWargearQuantity(
                                             selectedChoice.name,
                                             Number(event.target.value),
                                           )}
                                         >
-                                          {Array.from({ length: selectedSize }, (_, index) => index + 1).map(quantity => (
+                                          {Array.from({ length: opt.quantity_limit_by_size?.[String(selectedSize)] ?? selectedSize }, (_, index) => index + 1).map(quantity => (
                                             <option key={quantity} value={quantity}>{quantity}</option>
                                           ))}
                                         </select>
@@ -2351,18 +2403,31 @@ function RosterBuilder() {
                       onChange={event => {
                         const size = Number(event.target.value);
                         setSelectedSize(size);
-                        setSelectedWargear(previous =>
-                          previous.map(item => ({ ...item, quantity: Math.min(item.quantity, size) }))
-                        );
+                        setSelectedWargear(previous => previous.flatMap(item => {
+                          const option = selectedUnitDetails.wargear_options?.find(candidate =>
+                            candidate.choices.includes(item.name)
+                            && candidate.replaces.length === item.replaced.length
+                            && candidate.replaces.every((weapon, index) => weapon === item.replaced[index])
+                          );
+                          const limit = option?.quantity_limit_by_size?.[String(size)] ?? size;
+                          return limit > 0
+                            ? [{ ...item, quantity: Math.min(item.quantity, limit) }]
+                            : [];
+                        }));
                       }}
                     >
                       {selectedUnitDetails.points_options
                         .filter((opt, index, options) => options.findIndex(option => option.models === opt.models) === index)
-                        .map(opt => (
+                        .map(opt => {
+                          const price = applicablePointsTier(
+                            selectedUnitDetails.points_options, opt.models, selectedUnitCopyCount,
+                          )?.cost ?? opt.cost;
+                          return (
                           <option key={opt.models} value={opt.models}>
-                            {opt.models} model{opt.models > 1 ? 's' : ''} &#8212; {opt.cost} pts
+                            {opt.models} model{opt.models > 1 ? 's' : ''} &#8212; {price} pts
                           </option>
-                        ))}
+                          );
+                        })}
                     </select>
                   </div>
                   {selectedDetachments.length > 1 && (
@@ -2417,7 +2482,7 @@ function RosterBuilder() {
                   <div className="dc-actions">
                     <button className="dc-cancel" onClick={() => setSelectedUnitDetails(null)}>Close</button>
                     <button className="dc-add" onClick={saveUnit}>
-                      {editingUnitId ? 'Save Changes' : 'Add to Roster'} ({(selectedUnitDetails.points_options.find(p => p.models === selectedSize)?.cost || 0) + (selectedEnhancement ? getEnhancementCost(selectedEnhancement) : 0)} pts)
+                      {editingUnitId ? 'Save Changes' : 'Add to Roster'} ({(applicablePointsTier(selectedUnitDetails.points_options, selectedSize, selectedUnitCopyCount)?.cost || 0) + (selectedEnhancement ? getEnhancementCost(selectedEnhancement) : 0)} pts)
                     </button>
                   </div>
                 </div>
@@ -2571,17 +2636,26 @@ function RosterBuilder() {
                     tabIndex={0}
                   >
                     {fieldManualTab === 'army-rule' && (
-                      detachmentDetails.army_rule ? (
-                        <article className="field-manual-rule-card army">
-                          <h2>{detachmentDetails.army_rule.name}</h2>
-                          <p>{cleanMarkdown(detachmentDetails.army_rule.description ?? '')}</p>
-                        </article>
+                      (detachmentDetails.army_rules?.length
+                        ? detachmentDetails.army_rules
+                        : detachmentDetails.army_rule ? [detachmentDetails.army_rule] : []).length ? (
+                        (detachmentDetails.army_rules?.length
+                          ? detachmentDetails.army_rules
+                          : [detachmentDetails.army_rule!]).map((rule, index) => (
+                          <article className="field-manual-rule-card army" key={`${rule.name}-${index}`}>
+                            <h2>{rule.name}</h2>
+                            <p>{cleanMarkdown(rule.description ?? '')}</p>
+                          </article>
+                        ))
                       ) : <p className="dc-empty">Army rule unavailable.</p>
                     )}
                     {fieldManualTab === 'detachment-rule' && (
                       detachmentDetails.rules?.length ? detachmentDetails.rules.map((rule, index) => (
                         <article className="field-manual-rule-card detachment" key={`${rule.name}-${index}`}>
                           <h2>{rule.name}</h2>
+                          {rule.source === '40kdc-ability-dsl' && (
+                            <span className="field-manual-source">Generated from the pinned 11th-edition ability data</span>
+                          )}
                           {rule.source === 'ability-dsl' && (
                             <span className="field-manual-source">Mechanical summary from local ability data</span>
                           )}

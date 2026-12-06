@@ -6,7 +6,7 @@ validator.py; the rest pin down behaviour that already works.
 """
 import pytest
 from wh40kdc import Dataset
-from roster_creator.validator import Roster, RosterEntry, validate, compute_points
+from roster_creator.validator import Roster, RosterEntry, validate, compute_points, compute_points_by_entry
 
 # NOTE: all datasheet ids below are the dataset's slug ids (e.g. "captain"),
 # not display names -- the existing tests pass names, which only works because
@@ -34,25 +34,25 @@ def codes(r, ds):
 # ───────────── 1. points boundaries ─────────────
 
 def test_points_exactly_at_limit_is_legal(ds):
-    # Captain = 80 pts
-    r = roster(80, E("a", "captain", is_warlord=True))
-    assert compute_points(r, ds) == 80
+    # Captain = 90 pts in the pinned 11th-edition catalogue.
+    r = roster(90, E("a", "captain", is_warlord=True))
+    assert compute_points(r, ds) == 90
     assert "POINTS_EXCEEDED" not in codes(r, ds)
 
 
 def test_points_one_over_limit_is_illegal(ds):
-    r = roster(79, E("a", "captain", is_warlord=True))
+    r = roster(89, E("a", "captain", is_warlord=True))
     v = [x for x in validate(r, ds) if x.code == "POINTS_EXCEEDED"]
     assert len(v) == 1 and "1 pts over" in v[0].message
 
 
-@pytest.mark.parametrize("size,expected", [(5, 80), (6, 150), (10, 150)])
+@pytest.mark.parametrize("size,expected", [(5, 85), (10, 170)])
 def test_intercessor_tier_boundaries(ds, size, expected):
     r = roster(2000, E("a", "intercessor-squad", size))
     assert compute_points(r, ds) == expected
 
 
-@pytest.mark.parametrize("size", [0, 1, 4, 11, 20])
+@pytest.mark.parametrize("size", [0, 1, 4, 6, 9, 11, 20])
 def test_intercessor_invalid_sizes(ds, size):
     r = roster(2000, E("c", "captain", is_warlord=True),
                E("a", "intercessor-squad", size))
@@ -60,9 +60,15 @@ def test_intercessor_invalid_sizes(ds, size):
 
 
 def test_assault_intercessor_tier_edges(ds):
-    # tiers: 5-9 -> 75, 10 -> 150 (the "cheaper at 9, double at 10" cliff)
-    for size, cost in [(5, 75), (9, 75), (10, 150)]:
+    # The pinned catalogue defines 5- and 10-model points tiers.
+    for size, cost in [(5, 85), (10, 170)]:
         assert compute_points(roster(2000, E("a", "assault-intercessor-squad", size)), ds) == cost
+
+
+def test_assault_intercessor_rejects_unpriced_squad_size(ds):
+    r = roster(2000, E("a", "assault-intercessor-squad", 9))
+    assert compute_points(r, ds) == 0
+    assert "INVALID_UNIT_SIZE" in codes(r, ds)
 
 
 def test_negative_size_is_invalid(ds):
@@ -70,12 +76,12 @@ def test_negative_size_is_invalid(ds):
     assert "INVALID_UNIT_SIZE" in codes(r, ds)
 
 
-@pytest.mark.parametrize("squads", [11, 24, 37])   # roughly 1000 / 2000 / 3000 pts
+@pytest.mark.parametrize("squads", [11, 24, 37])
 def test_exact_fill_is_legal_and_one_point_less_is_not(ds, squads):
     entries = [E("c", "captain", is_warlord=True)] + [
         E(f"i{k}", "intercessor-squad", 5) for k in range(squads)]
     total = compute_points(roster(0, *entries), ds)
-    assert total == 80 + 80 * squads
+    assert total == 90 + 85 * squads
     assert "POINTS_EXCEEDED" not in codes(roster(total, *entries), ds)
     assert "POINTS_EXCEEDED" in codes(roster(total - 1, *entries), ds)
 
@@ -89,18 +95,26 @@ def test_invalid_size_prices_as_zero_points(ds):
 
 
 def test_BUG_unit_count_tiers_are_ignored(ds):
-    # Rhino: 65 pts each for 1-3 in the list, 75 pts each at 4+.
+    # Rhino: 70 pts each for 1-3 in the list, 80 pts each at 4+.
     # compute_points() only matches on `models`, so it always picks the first tier.
     four = roster(2000, *[E(f"r{k}", "rhino", 1) for k in range(4)])
-    assert compute_points(four, ds) == 4 * 75
+    assert compute_points(four, ds) == 4 * 80
     three = roster(2000, *[E(f"r{k}", "rhino", 1) for k in range(3)])
-    assert compute_points(three, ds) == 3 * 65
+    assert compute_points(three, ds) == 3 * 70
+
+
+def test_entry_point_breakdown_uses_roster_wide_copy_tiers(ds):
+    four = roster(2000, *[E(f"r{k}", "rhino", 1) for k in range(4)])
+    three = roster(2000, *[E(f"r{k}", "rhino", 1) for k in range(3)])
+
+    assert compute_points_by_entry(four, ds) == {f"r{k}": 80 for k in range(4)}
+    assert compute_points_by_entry(three, ds) == {f"r{k}": 70 for k in range(3)}
 
 
 def test_BUG_enhancement_cost_is_not_counted(ds):
-    # Artificer Armour = 20 pts. Captain 80 + 20 = 100 > 99.
+    # Captain and enhancement use their current MFM values.
     r = roster(99, E("a", "captain", is_warlord=True, enhancement="Artificer Armour"))
-    assert compute_points(r, ds) == 100
+    assert compute_points(r, ds) == 105
     assert "POINTS_EXCEEDED" in codes(r, ds)
 
 
@@ -119,7 +133,7 @@ def test_empty_roster_reports_no_warlord_only(ds):
 def test_warlord_on_epic_hero_is_fine(ds):
     # A 1 DP detachment: Gladius (3 DP) is over the Incursion budget.
     r = roster(500, E("a", "marneus-calgar-in-armour-of-antilochus", is_warlord=True),
-               detachment="librarius-conclave")
+               detachment="stormlance-task-force")
     assert validate(r, ds) == []
 
 
