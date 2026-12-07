@@ -1947,6 +1947,55 @@ def weapon_keyword_rules(
     return lethal_hits, sustained_hits, rapid_fire, twin_linked, devastating_wounds
 
 
+def dataset_keyword_name(keyword: dict[str, Any]) -> str | None:
+    """Turn a wh40kdc weapon keyword dict into the text form the engine reads,
+    keeping its parameters (e.g. Anti-Psyker 4+, Melta 2, Sustained Hits D3)."""
+    keyword_name = keyword.get("name", keyword.get("keyword_id"))
+    if not isinstance(keyword_name, str):
+        return None
+    parameters = keyword.get("parameters", {})
+    parameters = parameters if isinstance(parameters, dict) else {}
+    if keyword_name.strip().casefold() == "anti":
+        target_keyword = parameters.get("target_keyword")
+        threshold = parameters.get("threshold")
+        if isinstance(target_keyword, str) and isinstance(threshold, int):
+            return f"Anti-{target_keyword} {threshold}+"
+    keyword_name = keyword_name.replace("-", " ").title()
+    value = parameters.get("value")
+    if isinstance(value, (str, int)) and not isinstance(value, bool):
+        keyword_name = f"{keyword_name} {value}"
+    return keyword_name
+
+
+ANTI_KEYWORD_PATTERN = re.compile(r"anti[- ](.+?)\s+([2-6])\+?$")
+
+
+def anti_critical_wound_threshold(weapon: dict[str, Any], target: "BoardUnit") -> int:
+    """Lowest unmodified wound roll that is a Critical Wound against this target
+    ([ANTI-X Y+], core rules 24.03). 6 when no Anti keyword applies."""
+    raw_keywords = weapon.get("keywords", [])
+    keywords = raw_keywords if isinstance(raw_keywords, list) else [raw_keywords]
+    target_keywords = {
+        str(keyword).strip().casefold()
+        for keyword in [*target.keywords, *getattr(target, "faction_keywords", [])]
+    }
+    threshold = 6
+    for keyword in keywords:
+        if not isinstance(keyword, str):
+            continue
+        match = ANTI_KEYWORD_PATTERN.fullmatch(re.sub(r"\s+", " ", keyword.strip().casefold()))
+        if not match:
+            continue
+        wanted = match.group(1).strip()
+        negated = wanted.startswith("non-") or wanted.startswith("non ")
+        options = {part.strip() for part in (wanted[4:] if negated else wanted).split("/") if part.strip()}
+        has_any = bool(options & target_keywords)
+        applies = not has_any if negated else has_any
+        if applies:
+            threshold = min(threshold, int(match.group(2)))
+    return threshold
+
+
 def weapon_keyword_value(weapon: dict[str, Any], keyword_name: str) -> int | None:
     normalized_name = keyword_name.casefold()
     raw_keywords = weapon.get("keywords", [])
@@ -2082,6 +2131,45 @@ def apply_damage_by_model_with_fnp(
         fnp_rolls,
         fnp_results,
     )
+
+
+def apply_devastating_mortal_wounds(
+    target: BoardUnit,
+    remaining_wounds: int,
+    mortal_values: list[int],
+) -> tuple[int, list[int], list[bool]]:
+    """Inflict Devastating Wounds mortal wounds (core rules 24.10) on a unit that has
+    `remaining_wounds` left. Each entry in `mortal_values` is one critical wound: its
+    mortal wounds are lost one at a time (Feel No Pain rolled for each) against a
+    single model, and whatever is left once that model is destroyed is lost.
+    Returns (wounds lost, fnp rolls, fnp results)."""
+    wounds_per_model = max(1, target.wounds_per_model)
+    remaining = max(0, remaining_wounds)
+    living_models = math.ceil(remaining / wounds_per_model)
+    model_wounds = [wounds_per_model] * living_models
+    excess = living_models * wounds_per_model - remaining
+    if model_wounds and excess:
+        model_wounds[0] -= excess
+    lost = 0
+    fnp_rolls: list[int] = []
+    fnp_results: list[bool] = []
+    for amount in mortal_values:
+        if not model_wounds:
+            break
+        for _ in range(max(0, amount)):
+            if target.feel_no_pain is not None:
+                roll = random.randint(1, 6)
+                fnp_rolls.append(roll)
+                prevented = roll >= target.feel_no_pain
+                fnp_results.append(prevented)
+                if prevented:
+                    continue
+            model_wounds[0] -= 1
+            lost += 1
+            if model_wounds[0] <= 0:
+                model_wounds.pop(0)
+                break
+    return lost, fnp_rolls, fnp_results
 
 
 def calculate_mortal_wounds(target: BoardUnit, amount: int) -> dict[str, Any]:
@@ -2560,6 +2648,22 @@ def calculate_shooting(
     )
     if in_cover:
         modifiers.append("Benefit of Cover: -1 Ballistic Skill")
+    heavy = weapon_keyword_value(weapon, "heavy") is not None
+    # [HEAVY] (24.16): unengaged, not set up this turn, no model moved more than 3".
+    # Move distance is not tracked per unit, so only a unit that has not moved qualifies.
+    if (
+        heavy
+        and not overwatch
+        and not is_melee
+        and not attacker.has_moved
+        and not attacker.has_advanced
+        and not attacker.is_in_melee
+    ):
+        hit_bonus += 1
+        modifiers.append("Heavy: +1 to Hit (unit has not moved)")
+    if weapon_keyword_value(weapon, "lance") is not None and attacker.has_charged:
+        wound_bonus += 1
+        modifiers.append("Lance: +1 to Wound (charged this turn)")
     hit_skill = max(2, hit_skill + int(in_cover) - min(1, hit_bonus))
     strength = characteristic(weapon.get("S"), 4) + int(waaagh_buff_active)
     toughness = max(1, target.toughness)
@@ -2577,29 +2681,42 @@ def calculate_shooting(
 
     torrent = not overwatch and weapon_keyword_value(weapon, "torrent") is not None
     hit_rolls = [] if torrent else [random.randint(1, 6) for _ in range(total_attacks)]
+    # 05.01: unmodified 1 fails, unmodified 6 is always a Critical Hit.
+    # 15.09 snap shooting: hits only on an unmodified 6, and those are not Critical Hits.
     hit_results = (
         [True] * total_attacks
         if torrent
-        else [roll == 6 if overwatch else roll >= hit_skill for roll in hit_rolls]
+        else [
+            roll == 6 if overwatch else (roll == 6 or (roll != 1 and roll >= hit_skill))
+            for roll in hit_rolls
+        ]
     )
-    critical_hits = sum(
-        roll == 6 and succeeded
-        for roll, succeeded in zip(hit_rolls, hit_results)
+    critical_hits = (
+        0
+        if overwatch
+        else sum(roll == 6 for roll in hit_rolls)
     )
     additional_hits = critical_hits * sustained_hits
     lethal_wounds = critical_hits if lethal_hits else 0
+    critical_wound_on = anti_critical_wound_threshold(weapon, target)
+    if critical_wound_on < 6:
+        modifiers.append(f"Anti: unmodified Wound rolls of {critical_wound_on}+ are Critical Wounds")
+
+    def wound_succeeds(roll: int) -> bool:
+        return roll >= critical_wound_on or (roll != 1 and roll >= wound_target)
+
     wound_rolls = [
         random.randint(1, 6)
         for _ in range(sum(hit_results) + additional_hits - lethal_wounds)
     ]
     if twin_linked:
         wound_rolls = [
-            random.randint(1, 6) if roll < wound_target else roll
+            roll if wound_succeeds(roll) else random.randint(1, 6)
             for roll in wound_rolls
         ]
-    wound_results = [roll >= wound_target for roll in wound_rolls]
+    wound_results = [wound_succeeds(roll) for roll in wound_rolls]
     devastating_wound_count = (
-        sum(roll == 6 and succeeded for roll, succeeded in zip(wound_rolls, wound_results))
+        sum(roll >= critical_wound_on for roll in wound_rolls)
         if devastating_wounds
         else 0
     )
@@ -2674,13 +2791,26 @@ def calculate_shooting(
         damage_rolls.append(sum(individual_rolls) if individual_rolls else None)
         damage_values.append(damage_value)
     mortal_wounds = sum(mortal_damage_values)
-    mortal_result = calculate_mortal_wounds(target, mortal_wounds)
     (
         normal_damage,
         applied_damage_values,
         normal_fnp_rolls,
         normal_fnp_results,
     ) = apply_damage_by_model_with_fnp(target, damage_values)
+    # 24.10: Devastating Wounds mortal wounds are inflicted after normal damage, and
+    # each critical wound can damage at most one model; its excess is lost.
+    mortal_damage, mortal_fnp_rolls, mortal_fnp_results = apply_devastating_mortal_wounds(
+        target,
+        target.current_wounds - normal_damage,
+        mortal_damage_values,
+    )
+    mortal_result = {
+        "damage": mortal_damage,
+        "fnp_rolls": mortal_fnp_rolls,
+        "fnp_results": mortal_fnp_results,
+        "fnp_target": target.feel_no_pain,
+    }
+    target.current_wounds -= mortal_damage
     damage = mortal_result["damage"] + normal_damage
     target_current_wounds = target.current_wounds - normal_damage
     set_model_count(target, math.ceil(
@@ -2723,8 +2853,8 @@ def calculate_shooting(
         "mortal_wounds": mortal_wounds,
         "mortal_damage": mortal_result["damage"],
         "mortal_wound_dice": mortal_wound_dice,
-        "fnp_rolls": mortal_result["fnp_rolls"] + normal_fnp_rolls,
-        "fnp_results": mortal_result["fnp_results"] + normal_fnp_results,
+        "fnp_rolls": normal_fnp_rolls + mortal_result["fnp_rolls"],
+        "fnp_results": normal_fnp_results + mortal_result["fnp_results"],
         "fnp_target": mortal_result["fnp_target"],
         "weapon_keywords": weapon.get("keywords", []),
         "log": combat_log,
@@ -3140,14 +3270,9 @@ def create_game_from_rosters(
                         if isinstance(keyword, str):
                             keywords.append(keyword)
                         elif isinstance(keyword, dict):
-                            keyword_name = keyword.get("name", keyword.get("keyword_id"))
-                            if not isinstance(keyword_name, str):
+                            keyword_name = dataset_keyword_name(keyword)
+                            if keyword_name is None:
                                 continue
-                            keyword_name = keyword_name.replace("-", " ").title()
-                            parameters = keyword.get("parameters", {})
-                            value = parameters.get("value") if isinstance(parameters, dict) else None
-                            if isinstance(value, (str, int)) and not isinstance(value, bool):
-                                keyword_name = f"{keyword_name} {value}"
                             keywords.append(keyword_name)
                     weapon_data["keywords"] = keywords
             return weapon_data
