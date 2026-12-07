@@ -467,6 +467,9 @@ class BoardUnit:
     wounds_per_model: int = 1
     leadership: int = 7
     is_attached_leader: bool = False
+    # 05.04: the owning player chooses which models are removed. Model ids listed
+    # here are removed first, in order (an already-wounded model always goes first).
+    casualty_order: list[str] = field(default_factory=list)
     is_attached_bodyguard: bool = False
     is_battle_shocked: bool = False
     has_charged: bool = False
@@ -576,12 +579,33 @@ def get_model_count(unit: BoardUnit) -> int:
     return sum(model.wounds > 0 for model in unit.models)
 
 
+def order_casualties(unit: BoardUnit) -> None:
+    """Arrange the models so the ones removed first are last in the list (models
+    past the new count are the ones destroyed): survivors, then the casualty order
+    reversed, then the already-wounded model, which must take damage first (05.04)."""
+    living = [model for model in unit.models if model.wounds > 0]
+    dead = [model for model in unit.models if model.wounds <= 0]
+    per_model = max(1, unit.wounds_per_model)
+    wounded = [model for model in living if model.wounds < per_model]
+    priority = {model_id: index for index, model_id in enumerate(unit.casualty_order)}
+    healthy = [model for model in living if model.wounds >= per_model]
+    kept = [model for model in healthy if model.model_id not in priority]
+    chosen = sorted(
+        (model for model in healthy if model.model_id in priority),
+        key=lambda model: priority[model.model_id],
+        reverse=True,
+    )
+    unit.models = [*kept, *chosen, *wounded, *dead]
+
+
 def set_model_count(unit: BoardUnit, count: int) -> None:
     count = min(
         max(0, count),
         max(0, unit.max_models),
         math.ceil(max(0, unit.current_wounds) / max(1, unit.wounds_per_model)),
     )
+    if unit.casualty_order and count < get_model_count(unit):
+        order_casualties(unit)
     center_x, center_y = unit_model_center(unit)
     columns = max(1, math.ceil(math.sqrt(count)))
     offsets = [(index % columns, index // columns) for index in range(count)]
@@ -868,29 +892,45 @@ class GameState:
     # Team of the unit whose fight was resolved most recently this Fight phase.
     fight_last_unit_team: int | None = None
 
-    def get_attached_leaders(self, bodyguard_id: str) -> list[BoardUnit]:
-        """Every living CHARACTER unit leading `bodyguard_id` (19.01)."""
+    def attached_components(self, unit: BoardUnit) -> list[BoardUnit]:
+        """Living component units of the attached unit `unit` belongs to (19.01).
+        Leaders whose bodyguard is destroyed remain a single unit (19.01.01)."""
+        group_id = attached_group_id(unit)
         return [
-            unit
-            for unit in (*self.player_1_units, *self.player_2_units)
-            if unit.is_attached_leader and unit.attached_to == bodyguard_id and unit.current_wounds > 0
+            candidate
+            for candidate in (*self.player_1_units, *self.player_2_units)
+            if candidate.current_wounds > 0
+            and (
+                candidate.instance_id == group_id
+                or (candidate.is_attached_leader and candidate.attached_to == group_id)
+            )
+        ]
+
+    def get_attached_leaders(self, unit_id: str) -> list[BoardUnit]:
+        """The other living leader units in the attached unit represented by `unit_id`."""
+        unit = next(
+            (candidate for candidate in (*self.player_1_units, *self.player_2_units) if candidate.instance_id == unit_id),
+            None,
+        )
+        if unit is None:
+            return []
+        return [
+            component for component in self.attached_components(unit)
+            if component.instance_id != unit_id and component.is_attached_leader
         ]
 
     def attack_target(self, unit: BoardUnit) -> BoardUnit:
-        """An attached unit is one unit (19): attacks on a leader are made against
-        the whole attached unit, represented by its bodyguard unit."""
-        if unit.is_attached_leader and unit.attached_to:
-            bodyguard = next(
-                (
-                    candidate
-                    for candidate in (*self.player_1_units, *self.player_2_units)
-                    if candidate.instance_id == unit.attached_to and candidate.current_wounds > 0
-                ),
-                None,
-            )
-            if bodyguard is not None:
-                return bodyguard
-        return unit
+        """An attached unit is one unit (19). Attacks on it are made against its
+        bodyguard unit, or its first leader once the bodyguard is destroyed."""
+        components = self.attached_components(unit)
+        if not components:
+            return unit
+        bodyguard = next((component for component in components if not component.is_attached_leader), None)
+        return bodyguard or components[0]
+
+    def attached_unit_destroyed(self, unit: BoardUnit) -> bool:
+        """19.02: destroyed-triggers only fire when the attached unit's last model dies."""
+        return not self.attached_components(unit)
 
     def get_attached_leader(self, bodyguard_id: str) -> BoardUnit | None:
         return next(
@@ -2075,9 +2115,8 @@ def use_explosives(game_state: GameState, attacker: BoardUnit, target: BoardUnit
     leaders = game_state.get_attached_leaders(target.instance_id)
     result = resolve_grenade_stratagem(attacker, target, characters=leaders)
     attacker.has_shot = True
-    for unit in (target, *leaders):
-        if unit.current_wounds <= 0:
-            resolve_destruction_triggers(game_state, unit, attacker.instance_id)
+    if game_state.attached_unit_destroyed(target):
+        resolve_destruction_triggers(game_state, target, attacker.instance_id)
     return result
 
 
@@ -2104,12 +2143,11 @@ def use_crushing_impact(
     own_leaders = game_state.get_attached_leaders(unit.instance_id)
     enemy_result = inflict_mortal_wounds(target, enemy_mortals, target_leaders)
     self_result = inflict_mortal_wounds(unit, self_mortals, own_leaders)
-    for destroyed, destroyer in (
-        *((enemy_unit, unit.instance_id) for enemy_unit in (target, *target_leaders)),
-        *((own_unit, target.instance_id) for own_unit in (unit, *own_leaders)),
-    ):
-        if destroyed.current_wounds <= 0:
-            resolve_destruction_triggers(game_state, destroyed, destroyer)
+    # 19.02: destroyed-triggers fire once the attached unit's last model dies.
+    if game_state.attached_unit_destroyed(target):
+        resolve_destruction_triggers(game_state, target, unit.instance_id)
+    if game_state.attached_unit_destroyed(unit):
+        resolve_destruction_triggers(game_state, unit, target.instance_id)
     return {
         "rolls": rolls,
         "enemy_mortal_wounds": enemy_mortals,
@@ -2580,6 +2618,13 @@ def apply_devastating_mortal_wounds(
     return lost, fnp_rolls, fnp_results
 
 
+def attached_group_id(unit: BoardUnit) -> str:
+    """The id an attached unit is known by: its bodyguard unit's id."""
+    if unit.is_attached_leader and unit.attached_to:
+        return unit.attached_to
+    return unit.instance_id
+
+
 def attached_unit_groups(
     bodyguard: BoardUnit,
     characters: list[BoardUnit],
@@ -2589,10 +2634,13 @@ def attached_unit_groups(
     group first; CHARACTER groups last, wounded ones before unwounded ones.
     [PRECISION] (24.28): the selected CHARACTER group is allocated first."""
     living = [unit for unit in characters if unit.current_wounds > 0]
+    if bodyguard.is_attached_leader:
+        # Only leader units are left (19.01.01): every group is a CHARACTER group.
+        living = [*([bodyguard] if bodyguard.current_wounds > 0 else []), *living]
     def wounded(unit: BoardUnit) -> bool:
         return unit.current_wounds % max(1, unit.wounds_per_model) != 0
     living.sort(key=lambda unit: not wounded(unit))
-    groups = ([bodyguard] if bodyguard.current_wounds > 0 else []) + living
+    groups = ([bodyguard] if bodyguard.current_wounds > 0 and not bodyguard.is_attached_leader else []) + living
     if precision_character_id is not None:
         chosen = [unit for unit in groups if unit.instance_id == precision_character_id]
         groups = chosen + [unit for unit in groups if unit.instance_id != precision_character_id]
@@ -3005,6 +3053,7 @@ def _resolve_attack_on_attached_unit(
     mortal_damage_values: list[int],
     mortal_wound_dice: list[int],
     partial: dict[str, Any],
+    precision_character_id: str | None = None,
 ) -> dict[str, Any]:
     """Finish an attack whose target unit is led by one or more CHARACTERs (19, 05.03)."""
     raw_keywords = weapon.get("keywords", [])
@@ -3014,13 +3063,15 @@ def _resolve_attack_on_attached_unit(
     )
     precision_character = None
     if has_precision:
-        # 24.28: the attacker picks a CHARACTER group visible to the attacking models.
+        # 24.28: the attacking player can select a CHARACTER group visible to the
+        # attacking models (the first visible one unless they chose one).
+        visible = [
+            unit for unit in characters
+            if is_melee or not terrain_list or check_line_of_sight(attacker, unit, terrain_list)
+        ]
         precision_character = next(
-            (
-                unit for unit in characters
-                if is_melee or not terrain_list or check_line_of_sight(attacker, unit, terrain_list)
-            ),
-            None,
+            (unit for unit in visible if unit.instance_id == precision_character_id),
+            visible[0] if visible else None,
         )
     groups = attached_unit_groups(
         target,
@@ -3099,6 +3150,7 @@ def calculate_shooting(
     firing_models: int | None = None,
     target_smokescreen: bool = False,
     attached_characters: list[BoardUnit] | None = None,
+    precision_character_id: str | None = None,
 ) -> dict[str, Any]:
     """Resolve one weapon profile. `distance` is the range measured when the unit chose its
     target, and `firing_models` is how many of its models carry the weapon (all by default)."""
@@ -3392,9 +3444,12 @@ def calculate_shooting(
     hit_skill = max(2, hit_skill + int(in_cover) - min(1, hit_bonus))
     strength = characteristic(weapon.get("S"), 4) + int(waaagh_buff_active)
     toughness = max(1, target.toughness)
-    if target.current_wounds <= 0 and any(unit.current_wounds > 0 for unit in attached_characters or []):
+    living_leaders = [unit for unit in attached_characters or [] if unit.current_wounds > 0]
+    if target.is_attached_leader and target.current_wounds > 0:
+        living_leaders.append(target)
+    if living_leaders and (target.current_wounds <= 0 or target.is_attached_leader):
         # 19.02: with no bodyguard models left, use the highest T of the leader models.
-        toughness = max(1, max(unit.toughness for unit in attached_characters or [] if unit.current_wounds > 0))
+        toughness = max(1, max(unit.toughness for unit in living_leaders))
     if strength >= toughness * 2:
         wound_target = 2
     elif strength > toughness:
@@ -3533,6 +3588,7 @@ def calculate_shooting(
             damage_expression=damage_expression,
             mortal_damage_values=mortal_damage_values,
             mortal_wound_dice=mortal_wound_dice,
+            precision_character_id=precision_character_id,
             partial={
                 "attack_rolls": attack_rolls,
                 "hit_rolls": hit_rolls,
@@ -3647,6 +3703,7 @@ def resolve_melee(
     kata_stance: str | None = None,
     doctrina_imperative: str | None = None,
     attached_characters: list[BoardUnit] | None = None,
+    precision_character_id: str | None = None,
 ) -> dict[str, Any]:
     melee_weapon = {**weapon, "range": "Melee"}
     return calculate_shooting(
@@ -3660,6 +3717,7 @@ def resolve_melee(
         kata_stance=kata_stance,
         doctrina_imperative=doctrina_imperative,
         attached_characters=attached_characters,
+        precision_character_id=precision_character_id,
     )
 
 

@@ -59,6 +59,7 @@ type GameBoard3DProps = {
   onChargeTarget: (unit: GameState['player_1_units'][number]) => void;
   onBoardClick: (x: number, y: number) => void;
   onModelMove: (unitId: string, modelId: string, x: number, y: number, z: number) => Promise<void>;
+  onModelSelect?: (unitId: string, modelId: string) => void;
 };
 
 const BOARD_WIDTH_3D = BOARD_WIDTH / BOARD_PIXELS_PER_INCH;
@@ -625,6 +626,7 @@ export default function GameBoard3D({
   onChargeTarget,
   onBoardClick,
   onModelMove,
+  onModelSelect,
 }: GameBoard3DProps) {
   const [hoverPos, setHoverPos] = useState<[number, number] | null>(null);
   const [draggedModelId, setDraggedModelId] = useState<string | null>(null);
@@ -1335,6 +1337,7 @@ export default function GameBoard3D({
           };
           const handleModelClick = (modelId: string) => {
             setHighlightedModelId(modelId);
+            onModelSelect?.(unit.instance_id, modelId);
             if (modelHighlightTimeout.current !== null) {
               window.clearTimeout(modelHighlightTimeout.current);
             }

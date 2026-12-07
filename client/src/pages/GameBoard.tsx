@@ -116,6 +116,8 @@ type BoardUnit = {
   embarked_units: string[];
   advance_movement?: number;
   is_attached_leader: boolean;
+  // 05.04: models the owning player removes first.
+  casualty_order?: string[];
   is_attached_bodyguard: boolean;
   is_battle_shocked: boolean;
   has_charged: boolean;
@@ -1024,6 +1026,7 @@ export default function GameBoard() {
   const [fightMovePhase, setFightMovePhase] = useState<'pile-in' | 'consolidation' | null>(null);
   const [chargeResolution, setChargeResolution] = useState<ChargeResolution | null>(null);
   const [isUsingStratagem, setIsUsingStratagem] = useState(false);
+  const [pickedModel, setPickedModel] = useState<{ unitId: string; modelId: string } | null>(null);
   const [overwatchPrompt, setOverwatchPrompt] = useState<OverwatchPrompt | null>(null);
   const [overwatchReport, setOverwatchReport] = useState<OverwatchReport | null>(null);
   const [selectedOverwatchOption, setSelectedOverwatchOption] = useState('');
@@ -1321,6 +1324,16 @@ export default function GameBoard() {
       if (!(requestError instanceof StaleViewError)) setSecondaryActionError(requestError instanceof Error ? requestError.message : 'Could not draw secondary missions.');
     } finally {
       setIsDrawingSecondaries(false);
+    }
+  }
+
+  async function setCasualtyOrder(unitId: string, modelIds: string[]) {
+    try {
+      await engineAction('set-casualty-order', { unit_id: unitId, model_ids: modelIds });
+    } catch (requestError) {
+      if (!(requestError instanceof StaleViewError)) {
+        setError(requestError instanceof Error ? requestError.message : 'Could not set casualties.');
+      }
     }
   }
 
@@ -2663,16 +2676,6 @@ export default function GameBoard() {
       if (!targetingUnit || !isEnemyTarget) return;
       const isRangedTargeting = selectedWeapon !== null
         && String(selectedWeapon.range).toLowerCase() !== 'melee';
-      const isAttachedLeaderProtected = isRangedTargeting
-        && unit.is_attached_leader
-        && units.some(
-          bodyguard => bodyguard.instance_id === unit.attached_to
-            && bodyguard.current_wounds > 0,
-        );
-      if (isAttachedLeaderProtected) {
-        setTargetingWarning('Cannot target an attached Character while their Bodyguard unit is alive');
-        return;
-      }
       if (
         isRangedTargeting
         && engagedShootingTargetIds.length > 0
@@ -4278,6 +4281,7 @@ export default function GameBoard() {
                     targetingTeam={targetingUnit?.team ?? null}
                     isTargeting={isTargeting}
                     onUnitClick={handleUnitClick}
+                    onModelSelect={(unitId, modelId) => setPickedModel({ unitId, modelId })}
                     onTargetSelect={handleUnitClick}
                     onChargeTarget={handleChargeTarget}
                     onBoardClick={handleBoardClick}
@@ -4346,6 +4350,41 @@ export default function GameBoard() {
                   ENHANCEMENT: {selectedUnit.enhancement}
                 </p>
               )}
+              {selectedUnit.team === playerId
+                && (selectedUnit.models ?? []).filter(model => model.wounds > 0).length > 1 && (() => {
+                const order = selectedUnit.casualty_order ?? [];
+                const label = (modelId: string) => `Model ${modelId.split('model-').pop() ?? modelId}`;
+                const picked = pickedModel?.unitId === selectedUnit.instance_id ? pickedModel.modelId : null;
+                const canMark = picked !== null && !order.includes(picked)
+                  && (selectedUnit.models ?? []).some(model => model.model_id === picked && model.wounds > 0);
+                return (
+                  <section className="game-inspector-transport" aria-label="Casualty order">
+                    <h3>CASUALTIES · REMOVE FIRST</h3>
+                    <p>
+                      {order.length > 0
+                        ? order.map(label).join(', ')
+                        : 'Click a model on the board, then mark it to be removed first.'}
+                    </p>
+                    <button
+                      type="button"
+                      className="game-move-unit"
+                      disabled={!canMark}
+                      onClick={() => picked && setCasualtyOrder(selectedUnit.instance_id, [...order, picked])}
+                    >
+                      {picked ? `REMOVE ${label(picked).toUpperCase()} FIRST` : 'MARK SELECTED MODEL'}
+                    </button>
+                    {order.length > 0 && (
+                      <button
+                        type="button"
+                        className="game-move-unit"
+                        onClick={() => setCasualtyOrder(selectedUnit.instance_id, [])}
+                      >
+                        CLEAR
+                      </button>
+                    )}
+                  </section>
+                );
+              })()}
               {selectedUnit.capacity > 0 && (
                 <section className="game-inspector-transport" aria-label="Transport passengers">
                   <h3>

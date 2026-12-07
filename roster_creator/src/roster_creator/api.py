@@ -1086,6 +1086,10 @@ class EngineShootRequest(BaseModel):
     target_is_attached_leader: bool = False
     target_has_character_keyword: bool = False
     target_bodyguard_alive: bool = False
+    # LONE OPERATIVE (24.24) range, unless the target is part of an attached unit.
+    target_lone_operative_range: float | None = Field(default=None, gt=0)
+    # [PRECISION] (24.28): the CHARACTER unit the attacking player selected.
+    precision_character_id: str | None = None
     target_smokescreen: bool = False
     # 19: CHARACTER units leading the target (stored unit dicts); one attached unit.
     target_attached_characters: list[dict[str, Any]] = Field(default_factory=list)
@@ -3117,15 +3121,19 @@ def shoot_engine_attack(request: EngineShootRequest):
             status_code=409,
             detail="This unit cannot shoot after Advancing without Devastator Doctrine.",
         )
-    if (
-        not is_melee
-        and (request.target_is_attached_leader or request.target_has_character_keyword)
-        and request.target_bodyguard_alive
-    ):
-        raise HTTPException(
-            status_code=422,
-            detail="Cannot target this Character. They are protected by a nearby unit.",
+    if not is_melee and request.target_lone_operative_range is not None:
+        distance_to_target = math.hypot(
+            request.attacker_x - request.target_x,
+            request.attacker_y - request.target_y,
         )
+        if distance_to_target > request.target_lone_operative_range:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"Lone Operative: this unit is not visible unless the attacker is within "
+                    f"{request.target_lone_operative_range:g}\"."
+                ),
+            )
 
     attacker = BoardUnit(
         instance_id=request.attacker_id,
@@ -3165,6 +3173,7 @@ def shoot_engine_attack(request: EngineShootRequest):
         instance_id=request.target_id,
         name=request.target_name,
         team=2,
+        is_attached_leader=request.target_is_attached_leader,
         active_auras=request.target_active_auras,
         judgement_tokens=request.target_judgement_tokens,
         current_wounds=request.target_current_wounds,
@@ -3249,6 +3258,7 @@ def shoot_engine_attack(request: EngineShootRequest):
                 attack_weapons[0],
                 attached_leader,
                 attached_characters=target_characters,
+                precision_character_id=request.precision_character_id,
                 detachment_id=request.attacker_detachment_id,
                 has_attached_character=request.attacker_has_attached_character,
                 waaagh_active=request.waaagh_active,
@@ -3274,6 +3284,7 @@ def shoot_engine_attack(request: EngineShootRequest):
             doctrina_imperative=request.doctrina_imperative,
             target_smokescreen=request.target_smokescreen,
             attached_characters=target_characters,
+            precision_character_id=request.precision_character_id,
         )
         attacker.has_shot = True
         result["has_shot"] = attacker.has_shot
@@ -4010,6 +4021,14 @@ class ShootActionData(EngineActionData):
     # Only melee attacks pick a weapon. A ranged attack fires every ranged weapon.
     weapon_index: int | None = Field(default=None, ge=0)
     dark_pact_choice: Literal["Lethal Hits", "Sustained Hits"] | None = None
+    # [PRECISION] (24.28): which CHARACTER in the target unit takes those attacks first.
+    precision_character_id: str | None = None
+
+
+class CasualtyOrderActionData(EngineActionData):
+    unit_id: str
+    # The models to remove first, in order (05.04: the owning player selects them).
+    model_ids: list[str] = Field(default_factory=list, max_length=100)
 
 
 class CombatStageActionData(EngineActionData):
@@ -4350,19 +4369,35 @@ def find_unit(state: dict[str, Any], unit_id: str) -> dict[str, Any]:
     return unit
 
 
-def attached_characters_of(state: dict[str, Any], bodyguard_id: str) -> list[dict[str, Any]]:
-    """Living CHARACTER units leading `bodyguard_id` (19.01)."""
-    return [
-        unit for unit in all_units(state)
-        if unit.get("is_attached_leader")
-        and unit.get("attached_to") == bodyguard_id
-        and unit.get("current_wounds", 0) > 0
-    ]
+def attached_group_id(unit: dict[str, Any]) -> str:
+    """The id an attached unit is known by: its bodyguard unit's id (19.01)."""
+    if unit.get("is_attached_leader") and unit.get("attached_to"):
+        return str(unit["attached_to"])
+    return str(unit.get("instance_id"))
 
 
 def attached_unit_parts(state: dict[str, Any], unit: dict[str, Any]) -> list[dict[str, Any]]:
-    """A unit plus the CHARACTERs leading it: together they are one unit (19)."""
-    return [unit, *attached_characters_of(state, str(unit.get("instance_id")))]
+    """Living component units of the attached unit `unit` belongs to (19). Leaders
+    whose bodyguard was destroyed remain a single unit (19.01.01)."""
+    group_id = attached_group_id(unit)
+    parts = [
+        candidate for candidate in all_units(state)
+        if candidate.get("current_wounds", 0) > 0
+        and (
+            candidate.get("instance_id") == group_id
+            or (candidate.get("is_attached_leader") and candidate.get("attached_to") == group_id)
+        )
+    ]
+    return parts or [unit]
+
+
+def attached_characters_of(state: dict[str, Any], unit_id: str) -> list[dict[str, Any]]:
+    """The other living leader units in the attached unit represented by `unit_id`."""
+    unit = find_unit(state, unit_id)
+    return [
+        part for part in attached_unit_parts(state, unit)
+        if part.get("instance_id") != unit_id and part.get("is_attached_leader")
+    ]
 
 
 def attached_unit_ids(state: dict[str, Any], unit: dict[str, Any]) -> list[str]:
@@ -4370,21 +4405,24 @@ def attached_unit_ids(state: dict[str, Any], unit: dict[str, Any]) -> list[str]:
 
 
 def attack_target_id(state: dict[str, Any], target_id: str) -> str:
-    """Attacks on a leader are made against its whole attached unit (19), stored
-    under the bodyguard unit, while any bodyguard model is alive."""
+    """Attacks target units, not models (19.03): an attack on any part of an attached
+    unit is made against the whole unit, stored under its bodyguard unit (or its
+    first leader once the bodyguard is destroyed)."""
     target = find_unit(state, target_id)
-    bodyguard_id = target.get("attached_to")
-    if target.get("is_attached_leader") and bodyguard_id:
-        bodyguard = next(
-            (
-                unit for unit in all_units(state)
-                if unit.get("instance_id") == bodyguard_id and unit.get("current_wounds", 0) > 0
-            ),
-            None,
-        )
-        if bodyguard is not None:
-            return str(bodyguard["instance_id"])
-    return target_id
+    parts = attached_unit_parts(state, target)
+    bodyguard = next((part for part in parts if not part.get("is_attached_leader")), None)
+    return str((bodyguard or parts[0]).get("instance_id", target_id))
+
+
+def lone_operative_range(unit: dict[str, Any]) -> float | None:
+    """LONE OPERATIVE (24.24): 12", or X" for "Lone Operative X\"". None if absent."""
+    for keyword in unit.get("keywords", []):
+        if not isinstance(keyword, str):
+            continue
+        match = re.fullmatch(r"\s*lone operative(?:\s+(\d+(?:\.\d+)?)\s*(?:\"|”|inches)?)?\s*", keyword, re.IGNORECASE)
+        if match:
+            return float(match.group(1)) if match.group(1) else 12.0
+    return None
 
 
 def apply_damage_to_units(
@@ -4398,7 +4436,10 @@ def apply_damage_to_units(
     applied = 0
     destroyed_ids: list[str] = []
     secondaries: list[dict[str, Any]] = []
+    removed_parts: list[BoardUnit] = []
     for unit_id, amount in damage_by_unit.items():
+        if int(amount or 0) <= 0:
+            continue
         team_units = next(
             (
                 units for units in (game_state.player_1_units, game_state.player_2_units)
@@ -4417,6 +4458,20 @@ def apply_damage_to_units(
         if remaining > 0:
             unit.current_wounds = remaining
             set_model_count(unit, math.ceil(remaining / max(1, unit.wounds_per_model)))
+            unit.x, unit.y = unit_model_center(unit)
+            continue
+        # The models are removed, but 19.02: rules triggered when a unit is destroyed
+        # only trigger when the last model of an attached unit is destroyed.
+        unit.current_wounds = 0
+        survivors = [part for part in game_state.attached_components(unit) if part is not unit]
+        unit.current_wounds = remaining
+        if survivors:
+            team_units.remove(unit)
+            game_state.fight_available_unit_ids = [
+                fight_id for fight_id in game_state.fight_available_unit_ids if fight_id != unit.instance_id
+            ]
+            destroyed_ids.append(unit.instance_id)
+            removed_parts.append(unit)
             continue
         register_unit_destruction(
             game_state,
@@ -4432,7 +4487,13 @@ def apply_damage_to_units(
                 fight_id for fight_id in game_state.fight_available_unit_ids if fight_id != unit.instance_id
             ]
             destroyed_ids.append(unit.instance_id)
-            secondaries.extend(score_secondary_missions(game_state, attacker_team, unit))
+            # The attached unit as a whole: keywords of all its parts (19.03).
+            whole = copy.copy(unit)
+            parts = [part for part in removed_parts if attached_group_id(asdict(part)) == attached_group_id(asdict(unit))]
+            whole.keywords = list(dict.fromkeys([*unit.keywords, *(k for part in parts for k in part.keywords)]))
+            whole.wounds_per_model = max([unit.wounds_per_model, *(part.wounds_per_model for part in parts)])
+            whole.max_models = unit.max_models + sum(part.max_models for part in parts)
+            secondaries.extend(score_secondary_missions(game_state, attacker_team, whole))
     return applied, destroyed_ids, secondaries
 
 
@@ -4752,21 +4813,18 @@ def build_shoot_request(session: GameSession, action: ShootActionData) -> tuple[
         ),
         None,
     )
-    bodyguard_alive = (
-        target.get("is_attached_leader", False)
-        and any(
-            unit.get("instance_id") == target.get("attached_to") and unit.get("current_wounds", 0) > 0
-            for unit in units
-        )
-    ) or any(
-        unit.get("team") == target.get("team")
-        and unit.get("instance_id") != target["instance_id"]
-        and unit.get("current_wounds", 0) > 0
-        and unit.get("is_deployed", False)
-        and not has_keyword(unit, "CHARACTER")
-        and unit_distance(unit, target) <= BODYGUARD_SCREEN_INCHES
+    bodyguard_alive = target.get("is_attached_leader", False) and any(
+        unit.get("instance_id") == target.get("attached_to") and unit.get("current_wounds", 0) > 0
         for unit in units
     )
+    target_characters = attached_characters_of(state, target["instance_id"])
+    if action.precision_character_id is not None and action.precision_character_id not in {
+        str(unit.get("instance_id")) for unit in [*target_characters, target] if unit.get("is_attached_leader")
+    }:
+        raise HTTPException(
+            status_code=422,
+            detail="Precision: select a CHARACTER unit that is part of the target unit.",
+        )
     team = int(attacker.get("team", 1))
     request = parse_model(EngineShootRequest, {
         "attacker_id": attacker["instance_id"],
@@ -4815,10 +4873,12 @@ def build_shoot_request(session: GameSession, action: ShootActionData) -> tuple[
         "target_is_attached_leader": target.get("is_attached_leader", False),
         "target_has_character_keyword": has_keyword(target, "CHARACTER"),
         "target_bodyguard_alive": bodyguard_alive,
+        "target_lone_operative_range": (
+            lone_operative_range(target) if len(attached_unit_parts(state, target)) == 1 else None
+        ),
+        "precision_character_id": action.precision_character_id,
         "target_smokescreen": not is_melee and stratagem_targets_unit_this_phase(state, "smokescreen", target["instance_id"]),
-        "target_attached_characters": [
-            copy.deepcopy(unit) for unit in attached_characters_of(state, target["instance_id"])
-        ],
+        "target_attached_characters": [copy.deepcopy(unit) for unit in target_characters],
         "attacker_x": attacker.get("x", 0.0),
         "attacker_y": attacker.get("y", 0.0),
         "target_x": target.get("x", 0.0),
@@ -5850,7 +5910,11 @@ def engine_shoot(request: EngineActionRequest = Depends(authenticated_engine_act
     with session.lock:
         begin_action(session, request)
         action = parse_model(ShootActionData, request.action_data)
-        action.target_id = attack_target_id(session.state, action.target_id)
+        selected_id = action.target_id
+        action.target_id = attack_target_id(session.state, selected_id)
+        if action.precision_character_id is None and selected_id != action.target_id:
+            # Selecting a leader in an attached unit picks it for [PRECISION] (24.28).
+            action.precision_character_id = selected_id
         shoot_request, is_melee = build_shoot_request(session, action)
         result = shoot_engine_attack(shoot_request)
         attacker = find_unit(session.state, action.attacker_id)
@@ -5879,6 +5943,26 @@ def engine_shoot(request: EngineActionRequest = Depends(authenticated_engine_act
             {"combat_result": redact_combat_result(session.pending_combat)},
             player_id=request.player_id,
         )
+
+
+@app.post("/api/engine/set-casualty-order")
+def engine_set_casualty_order(request: EngineActionRequest = Depends(authenticated_engine_action)):
+    """05.04: the owning player chooses which of their models are removed first.
+    Allowed while an attack is in progress, so the damage is not committed first."""
+    session = get_session(request.game_id)
+    with session.lock:
+        begin_action(session, request, commit_combat=False)
+        action = parse_model(CasualtyOrderActionData, request.action_data)
+        unit = find_unit(session.state, action.unit_id)
+        if int(unit.get("team", 0)) != request.player_id:
+            raise HTTPException(status_code=403, detail="You can only choose casualties for your own units.")
+        living = {
+            str(model.get("model_id")) for model in unit.get("models", []) if int(model.get("wounds", 0)) > 0
+        }
+        if len(set(action.model_ids)) != len(action.model_ids) or not set(action.model_ids) <= living:
+            raise HTTPException(status_code=422, detail="Choose living models of this unit, each once.")
+        unit["casualty_order"] = list(action.model_ids)
+        return respond(session, session.state, {}, player_id=request.player_id)
 
 
 @app.post("/api/engine/combat-step")

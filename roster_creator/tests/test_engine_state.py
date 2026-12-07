@@ -2558,14 +2558,34 @@ def test_shoot_endpoint_uses_target_model_wounds_for_spillover():
     assert result["target_current_wounds"] == 1
 
 
-def test_shoot_endpoint_blocks_attached_character_while_bodyguard_is_alive():
+def test_shoot_endpoint_has_no_pre_11e_character_protection():
+    # 11th edition has no "Look out" rule: CHARACTERs are protected by attached
+    # units (19) and LONE OPERATIVE (24.24) only.
     request = EngineShootRequest(
         attacker_id="attacker",
         attacker_name="Attacker",
         target_id="leader",
-        target_name="Attached Character",
-        target_is_attached_leader=True,
+        target_name="Character",
+        target_has_character_keyword=True,
         target_bodyguard_alive=True,
+        weapon={"name": "Rifle", "range": 24, "attacks": 1},
+    )
+
+    with patch("roster_creator.engine.state.random.randint", side_effect=[3, 4, 2]):
+        result = shoot_engine_attack(request)
+
+    assert result["hit_rolls"] == [3]
+
+
+def test_shoot_endpoint_lone_operative_is_not_visible_beyond_its_range():
+    request = EngineShootRequest(
+        attacker_id="attacker",
+        attacker_name="Attacker",
+        target_id="assassin",
+        target_name="Assassin",
+        target_lone_operative_range=12,
+        attacker_x=0,
+        target_x=13,
         weapon={"name": "Rifle", "range": 24, "attacks": 1},
     )
 
@@ -2573,11 +2593,9 @@ def test_shoot_endpoint_blocks_attached_character_while_bodyguard_is_alive():
         shoot_engine_attack(request)
     except HTTPException as error:
         assert error.status_code == 422
-        assert error.detail == (
-            "Cannot target this Character. They are protected by a nearby unit."
-        )
+        assert "Lone Operative" in error.detail
     else:
-        raise AssertionError("Expected an attached Character to be protected by its Bodyguard.")
+        raise AssertionError("Expected a Lone Operative beyond 12 inches to be invisible.")
 
 
 def test_shoot_endpoint_allows_attached_character_when_bodyguard_is_destroyed():
