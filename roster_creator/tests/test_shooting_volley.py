@@ -171,7 +171,8 @@ class TestEveryRangedWeaponFires:
         with pytest.raises(HTTPException, match="out of weapon range"):
             shoot(game_id)
 
-    def test_one_command_reroll_covers_the_failed_dice_of_every_weapon(self):
+    def test_one_command_reroll_rerolls_a_single_die(self):
+        # Core rules 15.02: "select one of those dice to re-roll".
         game_id = new_game(squad(BOLT_RIFLE, PLASMA_GUN), player_1_cp=2)
         shoot(game_id, roll=1)
 
@@ -180,10 +181,23 @@ class TestEveryRangedWeaponFires:
             result = act(game_id, "combat-reroll", stage="hit")["combat_result"]
 
         weapons = by_weapon(result)
-        assert weapons["Bolt rifle"]["hit_rolls"] == [6, 6, 6, 6]
-        assert weapons["Plasma gun"]["hit_rolls"] == [6, 6]
-        assert result["hits"] == 6
+        assert weapons["Bolt rifle"]["hit_rolls"] == [6, 1, 1, 1]
+        assert weapons["Plasma gun"]["hit_rolls"] == [1, 1]
+        assert result["hits"] == 1
         assert ACTIVE_GAMES.get(game_id).state["player_1_cp"] == 1
+
+    def test_command_reroll_rerolls_the_chosen_die_of_the_weapon_that_rolled_it(self):
+        game_id = new_game(squad(BOLT_RIFLE, PLASMA_GUN), player_1_cp=2)
+        shoot(game_id, roll=1)
+
+        # The rifle rolled dice 0-3, so die 4 is the plasma gun's first.
+        with patch("roster_creator.engine.state.random.randint", return_value=6), \
+                patch("roster_creator.api.random.randint", return_value=6):
+            result = act(game_id, "combat-reroll", stage="hit", roll_index=4)["combat_result"]
+
+        weapons = by_weapon(result)
+        assert weapons["Bolt rifle"]["hit_rolls"] == [1, 1, 1, 1]
+        assert weapons["Plasma gun"]["hit_rolls"] == [6, 1]
 
     def test_a_miracle_die_replaces_the_roll_of_the_weapon_that_made_it(self):
         game_id = new_game(

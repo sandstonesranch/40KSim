@@ -3127,17 +3127,32 @@ export default function GameBoard() {
     }
   }
 
-  function miracleDieClass(step: CombatRollStep, index: number) {
+  function canCommandRerollStep(step: CombatRollStep) {
+    const rerollingPlayer = getCombatRerollPlayer(step);
+    return Boolean(
+      gameState
+      && rerollingPlayer !== undefined
+      && getPlayerCP(gameState, rerollingPlayer) >= 1
+      && !combatRerollsUsed[step],
+    );
+  }
+
+  // A rolled die can be selected for an Act of Faith or for Command Re-roll,
+  // which re-rolls one chosen die (core rules 15.02).
+  function canSelectCombatDie(step: CombatRollStep) {
     const actingUnit = step === 'save' ? targetUnit : attackingUnit;
-    if (!canUseActOfFaith(actingUnit)) return '';
+    return canUseActOfFaith(actingUnit) || canCommandRerollStep(step);
+  }
+
+  function miracleDieClass(step: CombatRollStep, index: number) {
+    if (!canSelectCombatDie(step)) return '';
     return miracleRoll?.step === step && miracleRoll.index === index
       ? ' miracle-selectable miracle-selected'
       : ' miracle-selectable';
   }
 
   function miracleDieProps(step: CombatRollStep, index: number) {
-    const actingUnit = step === 'save' ? targetUnit : attackingUnit;
-    if (!canUseActOfFaith(actingUnit)) return {};
+    if (!canSelectCombatDie(step)) return {};
     const select = () => setMiracleRoll({ step, index });
     return {
       role: 'button',
@@ -3267,12 +3282,17 @@ export default function GameBoard() {
       : step === 'wound'
         ? combatResult.wound_results
         : combatResult.save_results;
-    if (!results.some(result => !result)) return;
+    const selectedIndex = miracleRoll?.step === step ? miracleRoll.index : undefined;
+    if (selectedIndex === undefined && !results.some(result => !result)) return;
 
     setCombatError(null);
     setIsRerollingDice(true);
     try {
-      const rerolled = await engineAction<{ combat_result: CombatResult }>('combat-reroll', { stage: step });
+      // Command Re-roll re-rolls ONE die: the selected one, or the first failed die.
+      const rerolled = await engineAction<{ combat_result: CombatResult }>('combat-reroll', {
+        stage: step,
+        ...(selectedIndex !== undefined ? { roll_index: selectedIndex } : {}),
+      });
       showCombatVisuals(rerolled.combat_result, attackingUnit, targetUnit);
       setCombatResult({ ...rerolled.combat_result, weapon_keywords: combatResult.weapon_keywords });
       setMiracleRoll(null);
@@ -4754,7 +4774,7 @@ export default function GameBoard() {
                   }
                   onClick={() => void rerollCombatDice('hit')}
                 >
-                  {isRerollingDice ? 'RE-ROLLING...' : 'COMMAND RE-ROLL (1 CP)'}
+                  {isRerollingDice ? 'RE-ROLLING...' : miracleRoll?.step === 'hit' ? 'RE-ROLL SELECTED DIE (1 CP)' : 'COMMAND RE-ROLL (1 CP)'}
                 </button>
                 {renderMiracleDice('hit')}
                 <button
@@ -4796,7 +4816,7 @@ export default function GameBoard() {
                   }
                   onClick={() => void rerollCombatDice('wound')}
                 >
-                  {isRerollingDice ? 'RE-ROLLING...' : 'COMMAND RE-ROLL (1 CP)'}
+                  {isRerollingDice ? 'RE-ROLLING...' : miracleRoll?.step === 'wound' ? 'RE-ROLL SELECTED DIE (1 CP)' : 'COMMAND RE-ROLL (1 CP)'}
                 </button>
                 {renderMiracleDice('wound')}
                 <button
@@ -4857,7 +4877,7 @@ export default function GameBoard() {
                   }
                   onClick={() => void rerollCombatDice('save')}
                 >
-                  {isRerollingDice ? 'RE-ROLLING...' : 'COMMAND RE-ROLL (1 CP)'}
+                  {isRerollingDice ? 'RE-ROLLING...' : miracleRoll?.step === 'save' ? 'RE-ROLL SELECTED DIE (1 CP)' : 'COMMAND RE-ROLL (1 CP)'}
                 </button>
                 {renderMiracleDice('save')}
                 <p className="game-combat-log">{combatResult.log} DAMAGE: {combatResult.damage}</p>

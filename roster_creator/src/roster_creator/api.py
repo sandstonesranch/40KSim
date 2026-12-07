@@ -53,6 +53,7 @@ from .engine.state import (
     model_elevation_is_supported,
     apply_heroic_intervention,
     apply_damage_by_model_with_fnp,
+    apply_devastating_mortal_wounds,
     calculate_shooting,
     calculate_shooting_volley,
     combine_weapon_results,
@@ -1120,6 +1121,13 @@ class EngineCombatRerollRequest(BaseModel):
     modifiers: list[str] = Field(default_factory=list)
     attacker_name: str
     target_name: str
+    # Command Re-roll (15.02) re-rolls ONE die; None means the first failed die.
+    roll_index: int | None = Field(default=None, ge=0)
+    # Lowest unmodified wound roll that is a Critical Wound ([ANTI-X Y+], 24.03).
+    critical_wound_on: int = Field(default=6, ge=2, le=6)
+    # One entry per Devastating Wounds critical wound, and the FNP dice already shown for them.
+    mortal_damage_values: list[int] = Field(default_factory=list)
+    mortal_fnp_rolls: list[int] = Field(default_factory=list)
 
 
 class EngineChargeRequest(EngineEndTurnRequest):
@@ -3244,12 +3252,45 @@ def validate_combat_dice(request: EngineCombatRerollRequest) -> None:
         )
 
 
-def reroll_failures(rolls: list[int], results: list[bool], target: int) -> tuple[list[int], list[bool]]:
-    updated_rolls = [
-        random.randint(1, 6) if not succeeded else roll
-        for roll, succeeded in zip(rolls, results)
-    ]
-    return updated_rolls, [roll >= target for roll in updated_rolls]
+def reroll_one(index: int) -> Callable[[list[int], list[bool], int], tuple[list[int], list[bool]]]:
+    """Command Re-roll (15.02): re-roll the single die at `index`. Results are
+    recomputed by recalculate_combat with the stage's own success rule."""
+    def update(rolls: list[int], results: list[bool], target: int) -> tuple[list[int], list[bool]]:
+        updated_rolls = list(rolls)
+        updated_rolls[index] = random.randint(1, 6)
+        return updated_rolls, list(results)
+    return update
+
+
+def command_reroll_index(request: EngineCombatRerollRequest) -> int:
+    """Which die a Command Re-roll re-rolls, after checking the re-roll is legal.
+
+    Rules: 15.02 (one die, chosen by the player; the first failed die if none is
+    chosen) and 01.05.02 (a dice can never be re-rolled more than once).
+    """
+    rolls, results = {
+        "hit": (request.hit_rolls, request.hit_results),
+        "wound": (request.wound_rolls, request.wound_results),
+        "save": (request.save_rolls, request.save_results),
+    }[request.stage]
+    if request.roll_index is None:
+        index = next((i for i, succeeded in enumerate(results) if not succeeded), None)
+        if index is None:
+            raise HTTPException(
+                status_code=422,
+                detail=f"There are no failed {request.stage} rolls to re-roll.",
+            )
+    else:
+        index = request.roll_index
+        if index >= len(rolls):
+            raise HTTPException(status_code=422, detail=f"There is no {request.stage} roll at that position.")
+    _, _, _, twin_linked, _ = weapon_keyword_rules({"keywords": request.weapon_keywords})
+    if request.stage == "wound" and twin_linked and not results[index]:
+        raise HTTPException(
+            status_code=409,
+            detail="That wound roll was already re-rolled by Twin-linked; a dice can never be re-rolled more than once.",
+        )
+    return index
 
 
 def reroll_engine_combat_dice(request: EngineCombatRerollRequest):
@@ -3261,18 +3302,9 @@ def reroll_engine_combat_dice(request: EngineCombatRerollRequest):
             detail="The player using Command Re-roll has no CP.",
         )
     validate_combat_dice(request)
-    stage_results = {
-        "hit": request.hit_results,
-        "wound": request.wound_results,
-        "save": request.save_results,
-    }[request.stage]
-    if all(stage_results):
-        raise HTTPException(
-            status_code=422,
-            detail=f"There are no failed {request.stage} rolls to re-roll.",
-        )
+    index = command_reroll_index(request)
 
-    result = recalculate_combat(request, reroll_failures)
+    result = recalculate_combat(request, reroll_one(index))
     result["player_1_cp"] = request.player_1_cp - (
         1 if request.rerolling_player == 1 else 0
     )
@@ -3320,7 +3352,13 @@ def recalculate_combat(
     request: EngineCombatRerollRequest,
     update_stage_dice: Callable[[list[int], list[bool], int], tuple[list[int], list[bool]]],
 ) -> dict[str, Any]:
-    """Change one stage's dice, then re-resolve everything after that stage."""
+    """Change one stage's dice, then re-resolve everything after that stage.
+
+    Uses the same 11th-edition rules as engine.state.calculate_shooting:
+    05.01 (unmodified 1 fails / 6 is a Critical Hit), 24.03 Anti critical wounds,
+    24.10 Devastating Wounds (after normal damage, one model per critical wound).
+    Attacks in progress are never snap shooting, so every unmodified 6 is critical.
+    """
     hit_rolls = list(request.hit_rolls)
     hit_results = list(request.hit_results)
     wound_rolls = list(request.wound_rolls)
@@ -3330,31 +3368,31 @@ def recalculate_combat(
     lethal_hits, sustained_hits, _, twin_linked, devastating_wounds = weapon_keyword_rules(
         {"keywords": request.weapon_keywords}
     )
+    critical_wound_on = request.critical_wound_on
+
+    def hit_succeeds(roll: int) -> bool:
+        return roll == 6 or (roll != 1 and roll >= request.hit_target)
+
+    def wound_succeeds(roll: int) -> bool:
+        return roll >= critical_wound_on or (roll != 1 and roll >= request.wound_target)
+
+    def save_succeeds(roll: int) -> bool:
+        return roll != 1 and roll >= request.save_target
+
+    def roll_saves(count: int) -> tuple[list[int], list[bool]]:
+        rolls = [random.randint(1, 6) for _ in range(max(0, count))]
+        return rolls, [save_succeeds(roll) for roll in rolls]
+
+    def count_devastating(rolls: list[int]) -> int:
+        return sum(roll >= critical_wound_on for roll in rolls) if devastating_wounds else 0
+
     lethal_wounds = request.lethal_wounds
-    mortal_wounds = request.mortal_wounds
-    mortal_damage = request.mortal_damage
-    mortal_wound_dice = list(request.mortal_wound_dice)
-    preserved_fnp_count = (
-        min(request.mortal_wounds, len(request.fnp_rolls))
-        if request.stage == "save"
-        else 0
-    )
-    fnp_rolls = list(request.fnp_rolls[:preserved_fnp_count])
-    fnp_results = list(request.fnp_results[:preserved_fnp_count])
-    fnp_target = request.target_feel_no_pain
-    additional_hits = sum(
-        roll == 6 and succeeded
-        for roll, succeeded in zip(hit_rolls, hit_results)
-    ) * sustained_hits
+    additional_hits = sum(roll == 6 for roll in hit_rolls) * sustained_hits
 
     if request.stage == "hit":
-        hit_rolls, hit_results = update_stage_dice(
-            hit_rolls, hit_results, request.hit_target
-        )
-        critical_hits = sum(
-            roll == 6 and succeeded
-            for roll, succeeded in zip(hit_rolls, hit_results)
-        )
+        hit_rolls, _ = update_stage_dice(hit_rolls, hit_results, request.hit_target)
+        hit_results = [hit_succeeds(roll) for roll in hit_rolls]
+        critical_hits = sum(roll == 6 for roll in hit_rolls)
         additional_hits = critical_hits * sustained_hits
         lethal_wounds = critical_hits if lethal_hits else 0
         wound_rolls = [
@@ -3363,78 +3401,43 @@ def recalculate_combat(
         ]
         if twin_linked:
             wound_rolls = [
-                random.randint(1, 6) if roll < request.wound_target else roll
+                roll if wound_succeeds(roll) else random.randint(1, 6)
                 for roll in wound_rolls
             ]
-        wound_results = [
-            roll >= request.wound_target for roll in wound_rolls
-        ]
-        devastating_wound_count = (
-            sum(roll == 6 and succeeded for roll, succeeded in zip(wound_rolls, wound_results))
-            if devastating_wounds
-            else 0
-        )
-        save_rolls = [
-            random.randint(1, 6)
-            for _ in range(sum(wound_results) + lethal_wounds - devastating_wound_count)
-        ]
-        save_results = [
-            roll >= request.save_target for roll in save_rolls
-        ]
+        wound_results = [wound_succeeds(roll) for roll in wound_rolls]
+        devastating_wound_count = count_devastating(wound_rolls)
+        save_rolls, save_results = roll_saves(sum(wound_results) + lethal_wounds - devastating_wound_count)
     elif request.stage == "wound":
-        wound_rolls, wound_results = update_stage_dice(
-            wound_rolls, wound_results, request.wound_target
-        )
-        devastating_wound_count = (
-            sum(roll == 6 and succeeded for roll, succeeded in zip(wound_rolls, wound_results))
-            if devastating_wounds
-            else 0
-        )
-        save_rolls = [
-            random.randint(1, 6)
-            for _ in range(sum(wound_results) + lethal_wounds - devastating_wound_count)
-        ]
-        save_results = [
-            roll >= request.save_target for roll in save_rolls
-        ]
+        wound_rolls, _ = update_stage_dice(wound_rolls, wound_results, request.wound_target)
+        wound_results = [wound_succeeds(roll) for roll in wound_rolls]
+        devastating_wound_count = count_devastating(wound_rolls)
+        save_rolls, save_results = roll_saves(sum(wound_results) + lethal_wounds - devastating_wound_count)
     else:
-        devastating_wound_count = (
-            sum(roll == 6 and succeeded for roll, succeeded in zip(wound_rolls, wound_results))
-            if devastating_wounds
-            else 0
-        )
-        save_rolls, save_results = update_stage_dice(
-            save_rolls, save_results, request.save_target
-        )
+        devastating_wound_count = count_devastating(wound_rolls)
+        save_rolls, _ = update_stage_dice(save_rolls, save_results, request.save_target)
+        save_results = [save_succeeds(roll) for roll in save_rolls]
 
     hits = sum(hit_results) + additional_hits
     wounds = sum(wound_results) + lethal_wounds
     failed_saves = sum(not saved for saved in save_results)
     damage_expression = request.damage_characteristic or str(request.damage_per_wound)
-    if request.stage != "save":
+
+    # Devastating Wounds: keep the mortal wounds already rolled when only saves change.
+    if request.stage == "save":
+        mortal_wound_dice = list(request.mortal_wound_dice)
+        mortal_damage_values = list(request.mortal_damage_values) or (
+            [request.mortal_wounds] if request.mortal_wounds else []
+        )
+        preset_mortal_fnp = list(request.mortal_fnp_rolls)
+    else:
         mortal_wound_dice = []
-        mortal_wounds = 0
+        mortal_damage_values = []
         for _ in range(devastating_wound_count):
             individual_rolls: list[int] = []
-            mortal_wounds += roll_damage(damage_expression, individual_rolls)
+            mortal_damage_values.append(roll_damage(damage_expression, individual_rolls))
             mortal_wound_dice.extend(individual_rolls)
-        fnp_target = request.target_feel_no_pain
-        fnp_result = calculate_mortal_wounds(
-            BoardUnit(
-                instance_id="reroll-target-mortal",
-                name=request.target_name,
-                team=2,
-                current_wounds=request.target_current_wounds,
-                max_wounds=request.target_current_wounds,
-                model_count=request.target_model_count,
-                wounds_per_model=request.target_wounds_per_model,
-                feel_no_pain=fnp_target,
-            ),
-            mortal_wounds,
-        )
-        mortal_damage = fnp_result["damage"]
-        fnp_rolls = fnp_result["fnp_rolls"]
-        fnp_results = fnp_result["fnp_results"]
+        preset_mortal_fnp = []
+    mortal_wounds = sum(mortal_damage_values)
 
     if request.stage == "save" and request.damage_values:
         damage_rolls = list(request.damage_rolls) or [None] * len(save_results)
@@ -3444,7 +3447,7 @@ def recalculate_combat(
                 damage_rolls[index] = None
                 damage_values[index] = 0
             elif damage_values[index] == 0:
-                individual_rolls: list[int] = []
+                individual_rolls = []
                 damage_values[index] = roll_damage(damage_expression, individual_rolls)
                 damage_rolls[index] = sum(individual_rolls) if individual_rolls else None
     else:
@@ -3458,12 +3461,13 @@ def recalculate_combat(
             individual_rolls = []
             damage_values.append(roll_damage(damage_expression, individual_rolls))
             damage_rolls.append(sum(individual_rolls) if individual_rolls else None)
+
     damage_target = BoardUnit(
         instance_id="reroll-target",
         name=request.target_name,
         team=2,
-        current_wounds=max(0, request.target_current_wounds - mortal_damage),
-        max_wounds=request.target_current_wounds,
+        current_wounds=max(0, request.target_current_wounds),
+        max_wounds=max(0, request.target_current_wounds),
         model_count=request.target_model_count,
         wounds_per_model=request.target_wounds_per_model,
         feel_no_pain=request.target_feel_no_pain,
@@ -3477,12 +3481,15 @@ def recalculate_combat(
         applied_damage_values,
         normal_fnp_rolls,
         normal_fnp_results,
-    ) = apply_damage_by_model_with_fnp(
+    ) = apply_damage_by_model_with_fnp(damage_target, damage_values)
+    mortal_damage, mortal_fnp_rolls, mortal_fnp_results = apply_devastating_mortal_wounds(
         damage_target,
-        damage_values,
+        damage_target.current_wounds - normal_damage,
+        mortal_damage_values,
+        preset_fnp_rolls=preset_mortal_fnp,
     )
-    fnp_rolls.extend(normal_fnp_rolls)
-    fnp_results.extend(normal_fnp_results)
+    fnp_rolls = normal_fnp_rolls + mortal_fnp_rolls
+    fnp_results = normal_fnp_results + mortal_fnp_results
     damage = mortal_damage + normal_damage
     wound_label = "wound" if failed_saves == 1 else "wounds"
     result = {
@@ -3498,6 +3505,7 @@ def recalculate_combat(
         "lethal_wounds": lethal_wounds,
         "devastating_wounds": devastating_wound_count,
         "wound_target": request.wound_target,
+        "critical_wound_on": critical_wound_on,
         "save_rolls": save_rolls,
         "save_results": save_results,
         "save_target": request.save_target,
@@ -3513,9 +3521,11 @@ def recalculate_combat(
         "mortal_wounds": mortal_wounds,
         "mortal_damage": mortal_damage,
         "mortal_wound_dice": mortal_wound_dice,
+        "mortal_damage_values": mortal_damage_values,
+        "mortal_fnp_rolls": mortal_fnp_rolls,
         "fnp_rolls": fnp_rolls,
         "fnp_results": fnp_results,
-        "fnp_target": fnp_target,
+        "fnp_target": request.target_feel_no_pain,
         "log": (
             f"{request.attacker_name} caused {failed_saves} unsaved {wound_label} "
             f"({damage} damage) to {request.target_name}."
@@ -3968,6 +3978,12 @@ class ShootActionData(EngineActionData):
 
 class CombatStageActionData(EngineActionData):
     stage: Literal["hit", "wound", "save"]
+
+
+class CombatRerollActionData(CombatStageActionData):
+    # Index into the stage's dice across every weapon, as shown on screen.
+    # None re-rolls the first failed die (Command Re-roll re-rolls one die, 15.02).
+    roll_index: int | None = Field(default=None, ge=0)
 
 
 class MiracleCombatActionData(CombatStageActionData):
@@ -4513,6 +4529,9 @@ def build_combat_dice_request(
         "modifiers": result.get("modifiers", []),
         "attacker_name": attacker.get("name", ""),
         "target_name": target.get("name", ""),
+        "critical_wound_on": result.get("critical_wound_on", 6),
+        "mortal_damage_values": result.get("mortal_damage_values", []),
+        "mortal_fnp_rolls": result.get("mortal_fnp_rolls", []),
     })
 
 
@@ -5631,7 +5650,7 @@ def engine_combat_reroll(request: EngineActionRequest = Depends(authenticated_en
     session = get_session(request.game_id)
     with session.lock:
         begin_action(session, request, commit_combat=False)
-        action = parse_model(CombatStageActionData, request.action_data)
+        action = parse_model(CombatRerollActionData, request.action_data)
         pending = require_pending_stage(session, action.stage)
         if action.stage in pending.rerolled_stages:
             raise HTTPException(status_code=409, detail="Those dice have already been re-rolled.")
@@ -5647,19 +5666,42 @@ def engine_combat_reroll(request: EngineActionRequest = Depends(authenticated_en
         cp_field = f"player_{rerolling_player}_cp"
         if int(session.state.get(cp_field, 0)) < 1:
             raise HTTPException(status_code=409, detail="The player using Command Re-roll has no CP.")
+        rolls_field = f"{action.stage}_rolls"
         results_field = f"{action.stage}_results"
-        if all(pending.result.get(results_field, [])):
-            raise HTTPException(
-                status_code=422,
-                detail=f"There are no failed {action.stage} rolls to re-roll.",
-            )
-        # One Command Re-roll covers every failed die at this stage, whichever weapon rolled it.
+        # Command Re-roll (15.02) re-rolls ONE die. roll_index counts across every
+        # weapon's dice in firing order; find the weapon that rolled it.
+        owner: tuple[int, int] | None = None
+        offset = 0
+        for index, weapon_result in enumerate(pending_weapon_results(pending)):
+            rolls = weapon_result.get(rolls_field, [])
+            results = weapon_result.get(results_field, [])
+            if action.roll_index is None:
+                failed = next((i for i, ok in enumerate(results) if not ok), None)
+                if failed is not None:
+                    owner = (index, failed)
+                    break
+            elif action.roll_index < offset + len(rolls):
+                owner = (index, action.roll_index - offset)
+                break
+            offset += len(rolls)
+        if owner is None:
+            if action.roll_index is None:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"There are no failed {action.stage} rolls to re-roll.",
+                )
+            raise HTTPException(status_code=422, detail=f"There is no {action.stage} roll at that position.")
+
+        def reroll_owner_die(_: int, combat: EngineCombatRerollRequest) -> dict[str, Any]:
+            combat = combat.model_copy(update={"roll_index": owner[1]})
+            return recalculate_combat(combat, reroll_one(command_reroll_index(combat)))
+
         update_weapon_dice(
             session,
             pending,
             action.stage,
-            lambda _, weapon_result: not all(weapon_result.get(results_field, [])),
-            lambda _, request: recalculate_combat(request, reroll_failures),
+            lambda index, _: index == owner[0],
+            reroll_owner_die,
         )
         session.state[cp_field] = int(session.state[cp_field]) - 1
         pending.rerolled_stages.add(action.stage)

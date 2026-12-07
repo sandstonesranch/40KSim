@@ -2137,12 +2137,16 @@ def apply_devastating_mortal_wounds(
     target: BoardUnit,
     remaining_wounds: int,
     mortal_values: list[int],
+    preset_fnp_rolls: list[int] | None = None,
 ) -> tuple[int, list[int], list[bool]]:
     """Inflict Devastating Wounds mortal wounds (core rules 24.10) on a unit that has
     `remaining_wounds` left. Each entry in `mortal_values` is one critical wound: its
     mortal wounds are lost one at a time (Feel No Pain rolled for each) against a
     single model, and whatever is left once that model is destroyed is lost.
+    `preset_fnp_rolls` are Feel No Pain dice already shown to the players; they are
+    used first so re-resolving an attack does not re-roll them.
     Returns (wounds lost, fnp rolls, fnp results)."""
+    preset = list(preset_fnp_rolls or [])
     wounds_per_model = max(1, target.wounds_per_model)
     remaining = max(0, remaining_wounds)
     living_models = math.ceil(remaining / wounds_per_model)
@@ -2158,7 +2162,7 @@ def apply_devastating_mortal_wounds(
             break
         for _ in range(max(0, amount)):
             if target.feel_no_pain is not None:
-                roll = random.randint(1, 6)
+                roll = preset.pop(0) if preset else random.randint(1, 6)
                 fnp_rolls.append(roll)
                 prevented = roll >= target.feel_no_pain
                 fnp_results.append(prevented)
@@ -2853,6 +2857,9 @@ def calculate_shooting(
         "mortal_wounds": mortal_wounds,
         "mortal_damage": mortal_result["damage"],
         "mortal_wound_dice": mortal_wound_dice,
+        "mortal_damage_values": mortal_damage_values,
+        "mortal_fnp_rolls": mortal_result["fnp_rolls"],
+        "critical_wound_on": critical_wound_on,
         "fnp_rolls": normal_fnp_rolls + mortal_result["fnp_rolls"],
         "fnp_results": normal_fnp_results + mortal_result["fnp_results"],
         "fnp_target": mortal_result["fnp_target"],

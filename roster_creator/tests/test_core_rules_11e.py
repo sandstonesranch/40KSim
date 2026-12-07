@@ -116,3 +116,102 @@ def test_heavy_adds_one_to_hit_when_unit_has_not_moved():
 )
 def test_dataset_keyword_conversion_keeps_parameters(raw, expected):
     assert state.dataset_keyword_name(raw) == expected
+
+
+# ───────────── Command Re-roll (15.02) and Re-rolls (01.05.02) ─────────────
+from fastapi import HTTPException  # noqa: E402
+
+from roster_creator.api import EngineCombatRerollRequest, reroll_engine_combat_dice  # noqa: E402
+
+
+def reroll_request(**overrides) -> EngineCombatRerollRequest:
+    values = {
+        "stage": "hit",
+        "player_1_cp": 1,
+        "hit_rolls": [], "hit_results": [], "hit_target": 3,
+        "wound_rolls": [], "wound_results": [], "wound_target": 4,
+        "save_rolls": [], "save_results": [], "save_target": 3,
+        "damage_per_wound": 1,
+        "target_current_wounds": 10, "target_model_count": 1, "target_wounds_per_model": 10,
+        "attacker_name": "Attacker", "target_name": "Defender",
+        **overrides,
+    }
+    return EngineCombatRerollRequest(**values)
+
+
+def reroll(request, roll: int):
+    with patch("roster_creator.api.random.randint", lambda a, b: roll):
+        return reroll_engine_combat_dice(request)
+
+
+# 15.02: "select one of those dice to re-roll" -- never every failed die.
+def test_command_reroll_rerolls_only_one_die():
+    request = reroll_request(hit_rolls=[1, 1, 4], hit_results=[False, False, True])
+    assert reroll(request, 5)["hit_rolls"] == [5, 1, 4]
+
+
+def test_command_reroll_rerolls_the_chosen_die():
+    request = reroll_request(hit_rolls=[1, 1, 4], hit_results=[False, False, True], roll_index=1)
+    assert reroll(request, 5)["hit_rolls"] == [1, 5, 4]
+
+
+def test_command_reroll_rejects_a_die_that_does_not_exist():
+    request = reroll_request(hit_rolls=[1], hit_results=[False], roll_index=3)
+    with pytest.raises(HTTPException) as error:
+        reroll(request, 5)
+    assert error.value.status_code == 422
+
+
+# 01.05.02: a dice can never be re-rolled more than once (Twin-linked already re-rolled it).
+def test_command_reroll_cannot_reroll_a_twin_linked_failed_wound():
+    request = reroll_request(
+        stage="wound", hit_rolls=[4], hit_results=[True],
+        wound_rolls=[2], wound_results=[False], weapon_keywords=["Twin-linked"],
+    )
+    with pytest.raises(HTTPException) as error:
+        reroll(request, 6)
+    assert error.value.status_code == 409
+
+
+# 05.01 applies to re-rolled dice too: an unmodified 6 hits and is a Critical Hit.
+def test_rerolled_six_hits_even_when_bs_is_worse_than_six():
+    request = reroll_request(hit_rolls=[1], hit_results=[False], hit_target=7, weapon_keywords=["Lethal Hits"])
+    result = reroll(request, 6)
+    assert result["hit_results"] == [True]
+    assert result["lethal_wounds"] == 1
+
+
+# 24.03 applies to re-rolled wound dice.
+def test_rerolled_wound_uses_anti_critical_threshold():
+    request = reroll_request(
+        stage="wound", hit_rolls=[4], hit_results=[True],
+        wound_rolls=[1], wound_results=[False], wound_target=6,
+        critical_wound_on=4, weapon_keywords=["Devastating Wounds"],
+    )
+    result = reroll(request, 4)
+    assert result["wound_results"] == [True]
+    assert result["devastating_wounds"] == 1
+
+
+# 24.10 applies to re-rolled wound dice: one model per critical wound.
+def test_rerolled_devastating_wound_damages_at_most_one_model():
+    request = reroll_request(
+        stage="wound", hit_rolls=[4], hit_results=[True],
+        wound_rolls=[1], wound_results=[False], damage_per_wound=3, damage_characteristic="3",
+        weapon_keywords=["Devastating Wounds"],
+        target_current_wounds=5, target_model_count=5, target_wounds_per_model=1,
+    )
+    result = reroll(request, 6)
+    assert result["mortal_wounds"] == 3
+    assert result["mortal_damage"] == 1
+    assert result["target_current_wounds"] == 4
+
+
+# The shot result carries what a later re-roll needs to apply the same rules.
+def test_shot_result_records_critical_wound_threshold_and_mortal_values():
+    target = unit("tank", 2, 20, toughness=12, keywords=["Vehicle"], save=6,
+                  current_wounds=5, max_wounds=5, max_models=5, model_count=5, wounds_per_model=1)
+    gun = weapon(S="3", D="2", keywords=["Anti-Vehicle 4+", "Devastating Wounds"])
+    result = fire(shooter(), target, gun, roll=4)
+    assert result["critical_wound_on"] == 4
+    assert result["mortal_damage_values"] == [2]
