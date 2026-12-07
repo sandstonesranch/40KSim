@@ -978,6 +978,7 @@ def redact_combat_result(pending: PendingCombat) -> dict[str, Any]:
             "mortal_wounds": 0, "mortal_damage": 0, "mortal_wound_dice": [],
             "fnp_rolls": [], "fnp_results": [], "log": "",
             "target_current_wounds": None,
+            "damage_by_unit": {}, "save_allocation": [], "save_targets": [],
         },
     }
     # A volley keeps each weapon's dice too; hide those the same way.

@@ -2,6 +2,7 @@ from dataclasses import InitVar, dataclass, field
 import copy
 import math
 import random
+import types
 import re
 from typing import Any
 
@@ -866,6 +867,30 @@ class GameState:
     counteroffensive_unit_id: str | None = None
     # Team of the unit whose fight was resolved most recently this Fight phase.
     fight_last_unit_team: int | None = None
+
+    def get_attached_leaders(self, bodyguard_id: str) -> list[BoardUnit]:
+        """Every living CHARACTER unit leading `bodyguard_id` (19.01)."""
+        return [
+            unit
+            for unit in (*self.player_1_units, *self.player_2_units)
+            if unit.is_attached_leader and unit.attached_to == bodyguard_id and unit.current_wounds > 0
+        ]
+
+    def attack_target(self, unit: BoardUnit) -> BoardUnit:
+        """An attached unit is one unit (19): attacks on a leader are made against
+        the whole attached unit, represented by its bodyguard unit."""
+        if unit.is_attached_leader and unit.attached_to:
+            bodyguard = next(
+                (
+                    candidate
+                    for candidate in (*self.player_1_units, *self.player_2_units)
+                    if candidate.instance_id == unit.attached_to and candidate.current_wounds > 0
+                ),
+                None,
+            )
+            if bodyguard is not None:
+                return bodyguard
+        return unit
 
     def get_attached_leader(self, bodyguard_id: str) -> BoardUnit | None:
         return next(
@@ -2046,10 +2071,13 @@ def use_explosives(game_state: GameState, attacker: BoardUnit, target: BoardUnit
     if not check_line_of_sight(attacker, target, game_state.terrain):
         raise ValueError("The target unit is not visible to the throwing model.")
     use_stratagem(game_state, attacker.team, "explosives", attacker)
-    result = resolve_grenade_stratagem(attacker, target)
+    target = game_state.attack_target(target)
+    leaders = game_state.get_attached_leaders(target.instance_id)
+    result = resolve_grenade_stratagem(attacker, target, characters=leaders)
     attacker.has_shot = True
-    if target.current_wounds <= 0:
-        resolve_destruction_triggers(game_state, target, attacker.instance_id)
+    for unit in (target, *leaders):
+        if unit.current_wounds <= 0:
+            resolve_destruction_triggers(game_state, unit, attacker.instance_id)
     return result
 
 
@@ -2071,18 +2099,25 @@ def use_crushing_impact(
     rolls = [random.randint(1, 6) for _ in range(max(1, unit.toughness))]
     self_mortals = min(6, sum(roll == 1 for roll in rolls))
     enemy_mortals = min(6, sum(roll >= 5 for roll in rolls))
-    enemy_result = calculate_mortal_wounds(target, enemy_mortals)
-    self_result = calculate_mortal_wounds(unit, self_mortals)
-    if target.current_wounds <= 0:
-        resolve_destruction_triggers(game_state, target, unit.instance_id)
-    if unit.current_wounds <= 0:
-        resolve_destruction_triggers(game_state, unit, target.instance_id)
+    target = game_state.attack_target(target)
+    target_leaders = game_state.get_attached_leaders(target.instance_id)
+    own_leaders = game_state.get_attached_leaders(unit.instance_id)
+    enemy_result = inflict_mortal_wounds(target, enemy_mortals, target_leaders)
+    self_result = inflict_mortal_wounds(unit, self_mortals, own_leaders)
+    for destroyed, destroyer in (
+        *((enemy_unit, unit.instance_id) for enemy_unit in (target, *target_leaders)),
+        *((own_unit, target.instance_id) for own_unit in (unit, *own_leaders)),
+    ):
+        if destroyed.current_wounds <= 0:
+            resolve_destruction_triggers(game_state, destroyed, destroyer)
     return {
         "rolls": rolls,
         "enemy_mortal_wounds": enemy_mortals,
         "enemy_damage": enemy_result["damage"],
         "self_mortal_wounds": self_mortals,
         "self_damage": self_result["damage"],
+        "enemy_damage_by_unit": enemy_result["damage_by_unit"],
+        "self_damage_by_unit": self_result["damage_by_unit"],
         "target_current_wounds": target.current_wounds,
         "unit_current_wounds": unit.current_wounds,
     }
@@ -2545,6 +2580,202 @@ def apply_devastating_mortal_wounds(
     return lost, fnp_rolls, fnp_results
 
 
+def attached_unit_groups(
+    bodyguard: BoardUnit,
+    characters: list[BoardUnit],
+    precision_character_id: str | None = None,
+) -> list[BoardUnit]:
+    """Allocation order for an attached unit (05.03): the bodyguard (non-CHARACTER)
+    group first; CHARACTER groups last, wounded ones before unwounded ones.
+    [PRECISION] (24.28): the selected CHARACTER group is allocated first."""
+    living = [unit for unit in characters if unit.current_wounds > 0]
+    def wounded(unit: BoardUnit) -> bool:
+        return unit.current_wounds % max(1, unit.wounds_per_model) != 0
+    living.sort(key=lambda unit: not wounded(unit))
+    groups = ([bodyguard] if bodyguard.current_wounds > 0 else []) + living
+    if precision_character_id is not None:
+        chosen = [unit for unit in groups if unit.instance_id == precision_character_id]
+        groups = chosen + [unit for unit in groups if unit.instance_id != precision_character_id]
+    return groups
+
+
+def resolve_attached_unit_allocation(
+    groups: list[BoardUnit],
+    save_rolls: list[int],
+    weapon_ap: int,
+    damage_expression: str,
+    mortal_values: list[int],
+    invulnerable_overrides: dict[str, int | None] | None = None,
+    preset_damage: list[int | None] | None = None,
+    preset_mortal_fnp: list[int] | None = None,
+) -> dict[str, Any]:
+    """Save rolls and damage against an attached unit (core rules 05.03, 05.04, 19).
+
+    `groups` is the allocation order (see attached_unit_groups). Save rolls are
+    resolved from the lowest result to the highest; each is checked against the
+    Sv/InSv of the current allocation group, and damage goes to a model in that
+    group (a wounded one first; excess damage is lost). When a group is destroyed
+    the next group becomes the current group. Devastating Wounds mortal wounds
+    (24.10) follow after normal damage, one model per critical wound.
+    Nothing is mutated; the caller applies `damage_by_unit`.
+    """
+    overrides = invulnerable_overrides or {}
+    model_wounds: list[list[int]] = []
+    for group in groups:
+        per_model = max(1, group.wounds_per_model)
+        remaining = max(0, group.current_wounds)
+        count = math.ceil(remaining / per_model)
+        wounds = [per_model] * count
+        excess = count * per_model - remaining
+        if wounds and excess:
+            wounds[0] -= excess
+        model_wounds.append(wounds)
+
+    def current_group() -> int | None:
+        return next((index for index, wounds in enumerate(model_wounds) if wounds), None)
+
+    def save_target(index: int) -> int:
+        group = groups[index]
+        armor = max(2, min(7, int(group.save) - weapon_ap))
+        invulnerable = overrides.get(group.instance_id, group.invulnerable_save)
+        if invulnerable is None:
+            return armor
+        return min(armor, max(2, min(7, int(invulnerable))))
+
+    def lose_wounds(index: int, amount: int, fnp_rolls: list[int], fnp_results: list[bool],
+                    preset: list[int] | None = None) -> int:
+        """Inflict `amount` on one model of the group, wound by wound; returns wounds lost."""
+        group = groups[index]
+        lost = 0
+        for _ in range(max(0, amount)):
+            if group.feel_no_pain is not None:
+                roll = preset.pop(0) if preset else random.randint(1, 6)
+                fnp_rolls.append(roll)
+                prevented = roll >= group.feel_no_pain
+                fnp_results.append(prevented)
+                if prevented:
+                    continue
+            model_wounds[index][0] -= 1
+            lost += 1
+            if model_wounds[index][0] <= 0:
+                model_wounds[index].pop(0)
+                break
+        return lost
+
+    count = len(save_rolls)
+    save_results = [True] * count
+    save_targets = [save_target(0) if groups else 7] * count
+    save_allocation: list[str | None] = [None] * count
+    damage_rolls: list[int | None] = [None] * count
+    damage_values = [0] * count
+    applied_values = [0] * count
+    damage_by_unit = {group.instance_id: 0 for group in groups}
+    fnp_rolls: list[int] = []
+    fnp_results: list[bool] = []
+    for index in sorted(range(count), key=lambda i: save_rolls[i]):
+        group_index = current_group()
+        if group_index is None:
+            continue   # every model is destroyed: excess attacks are lost
+        target_value = save_target(group_index)
+        save_targets[index] = target_value
+        save_allocation[index] = groups[group_index].instance_id
+        roll = save_rolls[index]
+        saved = roll != 1 and roll >= target_value
+        save_results[index] = saved
+        if saved:
+            continue
+        preset = preset_damage[index] if preset_damage and index < len(preset_damage) else None
+        if preset:
+            damage_value = int(preset)
+        else:
+            individual_rolls: list[int] = []
+            damage_value = roll_damage(damage_expression, individual_rolls)
+            damage_rolls[index] = sum(individual_rolls) if individual_rolls else None
+        damage_values[index] = damage_value
+        lost = lose_wounds(group_index, damage_value, fnp_rolls, fnp_results)
+        applied_values[index] = lost
+        damage_by_unit[groups[group_index].instance_id] += lost
+
+    mortal_damage = 0
+    mortal_fnp_rolls: list[int] = []
+    mortal_fnp_results: list[bool] = []
+    preset_fnp = list(preset_mortal_fnp or [])
+    for amount in mortal_values:
+        group_index = current_group()
+        if group_index is None:
+            break
+        lost = lose_wounds(group_index, amount, mortal_fnp_rolls, mortal_fnp_results, preset_fnp)
+        mortal_damage += lost
+        damage_by_unit[groups[group_index].instance_id] += lost
+
+    return {
+        "save_results": save_results,
+        "save_targets": save_targets,
+        "save_allocation": save_allocation,
+        "damage_rolls": damage_rolls,
+        "damage_values": damage_values,
+        "applied_damage_values": applied_values,
+        "damage_by_unit": damage_by_unit,
+        "normal_damage": sum(applied_values),
+        "mortal_damage": mortal_damage,
+        "fnp_rolls": fnp_rolls,
+        "fnp_results": fnp_results,
+        "mortal_fnp_rolls": mortal_fnp_rolls,
+        "mortal_fnp_results": mortal_fnp_results,
+    }
+
+
+def allocate_mortal_wounds_to_attached_unit(
+    bodyguard: BoardUnit,
+    characters: list[BoardUnit],
+    amount: int,
+) -> dict[str, int]:
+    """Mortal wounds (06.02) against an attached unit. Mutates the units; returns damage by unit."""
+    return inflict_mortal_wounds(bodyguard, amount, characters)["damage_by_unit"]
+
+
+def inflict_mortal_wounds(
+    target: BoardUnit,
+    amount: int,
+    characters: list[BoardUnit] | None = None,
+) -> dict[str, Any]:
+    """Mortal wounds on a unit, or on an attached unit when CHARACTERs lead it (19).
+    Same result shape as calculate_mortal_wounds plus `damage_by_unit`."""
+    living = [unit for unit in characters or [] if unit.current_wounds > 0]
+    if not living:
+        result = calculate_mortal_wounds(target, amount)
+        return {**result, "damage_by_unit": {target.instance_id: result["damage"]}}
+    if amount < 0:
+        raise ValueError("Mortal wounds cannot be negative.")
+    groups = attached_unit_groups(target, living)
+    damage_by_unit = {unit.instance_id: 0 for unit in groups}
+    fnp_rolls: list[int] = []
+    fnp_results: list[bool] = []
+    for _ in range(amount):
+        group = next((unit for unit in groups if unit.current_wounds > 0), None)
+        if group is None:
+            break
+        if group.feel_no_pain is not None:
+            roll = random.randint(1, 6)
+            fnp_rolls.append(roll)
+            fnp_results.append(roll >= group.feel_no_pain)
+            if roll >= group.feel_no_pain:
+                continue
+        group.current_wounds -= 1
+        damage_by_unit[group.instance_id] += 1
+    for group in groups:
+        set_model_count(group, math.ceil(max(0, group.current_wounds) / max(1, group.wounds_per_model)))
+    return {
+        "mortal_wounds": amount,
+        "fnp_rolls": fnp_rolls,
+        "fnp_results": fnp_results,
+        "fnp_target": target.feel_no_pain,
+        "damage": sum(damage_by_unit.values()),
+        "current_wounds": target.current_wounds,
+        "damage_by_unit": damage_by_unit,
+    }
+
+
 def calculate_mortal_wounds(target: BoardUnit, amount: int) -> dict[str, Any]:
     if amount < 0:
         raise ValueError("Mortal wound amount cannot be negative.")
@@ -2588,6 +2819,7 @@ def resolve_grenade_stratagem(
     attacker: BoardUnit,
     target: BoardUnit,
     range_inches: float = 8,
+    characters: list[BoardUnit] | None = None,
 ) -> dict[str, Any]:
     if attacker.team == target.team:
         raise ValueError("Grenades must target an enemy unit.")
@@ -2600,10 +2832,11 @@ def resolve_grenade_stratagem(
 
     rolls = [random.randint(1, 6) for _ in range(6)]
     mortal_wounds = sum(roll >= 4 for roll in rolls)
-    mortal_result = calculate_mortal_wounds(target, mortal_wounds)
+    mortal_result = inflict_mortal_wounds(target, mortal_wounds, characters)
     return {
         "rolls": rolls,
         "mortal_wounds": mortal_wounds,
+        "damage_by_unit": mortal_result["damage_by_unit"],
         "fnp_rolls": mortal_result["fnp_rolls"],
         "fnp_results": mortal_result["fnp_results"],
         "fnp_target": mortal_result["fnp_target"],
@@ -2757,6 +2990,99 @@ def apply_detachment_buffs(
     return {"hit_bonus": 0, "modifiers": []}
 
 
+def _resolve_attack_on_attached_unit(
+    *,
+    attacker: BoardUnit,
+    target: BoardUnit,
+    characters: list[BoardUnit],
+    weapon: dict[str, Any],
+    is_melee: bool,
+    terrain_list: list[Terrain] | None,
+    save_rolls: list[int],
+    weapon_ap: int,
+    bodyguard_invulnerable: int | None,
+    damage_expression: str,
+    mortal_damage_values: list[int],
+    mortal_wound_dice: list[int],
+    partial: dict[str, Any],
+) -> dict[str, Any]:
+    """Finish an attack whose target unit is led by one or more CHARACTERs (19, 05.03)."""
+    raw_keywords = weapon.get("keywords", [])
+    raw_keywords = raw_keywords if isinstance(raw_keywords, list) else [raw_keywords]
+    has_precision = any(
+        isinstance(keyword, str) and keyword.strip().casefold() == "precision" for keyword in raw_keywords
+    )
+    precision_character = None
+    if has_precision:
+        # 24.28: the attacker picks a CHARACTER group visible to the attacking models.
+        precision_character = next(
+            (
+                unit for unit in characters
+                if is_melee or not terrain_list or check_line_of_sight(attacker, unit, terrain_list)
+            ),
+            None,
+        )
+    groups = attached_unit_groups(
+        target,
+        characters,
+        precision_character.instance_id if precision_character else None,
+    )
+    allocation = resolve_attached_unit_allocation(
+        groups,
+        save_rolls,
+        weapon_ap,
+        damage_expression,
+        mortal_damage_values,
+        invulnerable_overrides={target.instance_id: bodyguard_invulnerable},
+    )
+    damage_by_unit = allocation["damage_by_unit"]
+    damage = sum(damage_by_unit.values())
+    failed_saves = sum(not saved for saved in allocation["save_results"])
+    modifiers = list(partial["modifiers"])
+    names = ", ".join(unit.name for unit in characters)
+    modifiers.append(f"Attached unit: {target.name} led by {names} (CHARACTER models are allocated attacks last)")
+    if precision_character is not None:
+        modifiers.append(f"Precision: attacks allocated to {precision_character.name} first")
+    character_damage = ", ".join(
+        f"{unit.name} {damage_by_unit.get(unit.instance_id, 0)}" for unit in characters
+        if damage_by_unit.get(unit.instance_id, 0)
+    )
+    wound_label = "wound" if failed_saves == 1 else "wounds"
+    log = (
+        f"{attacker.name} caused {failed_saves} unsaved {wound_label} ({damage} damage) to "
+        f"{target.name}'s attached unit"
+        + (f"; {character_damage} damage to CHARACTERs." if character_damage else ".")
+    )
+    return {
+        **partial,
+        "modifiers": modifiers,
+        "save_rolls": save_rolls,
+        "save_results": allocation["save_results"],
+        "save_target": allocation["save_targets"][0] if allocation["save_targets"] else 7,
+        "save_targets": allocation["save_targets"],
+        "save_allocation": allocation["save_allocation"],
+        "failed_saves": failed_saves,
+        "damage_rolls": allocation["damage_rolls"],
+        "damage_values": allocation["damage_values"],
+        "applied_damage_values": allocation["applied_damage_values"],
+        "damage": damage,
+        "damage_by_unit": damage_by_unit,
+        "target_current_wounds": target.current_wounds - damage_by_unit.get(target.instance_id, 0),
+        "mortal_damage": allocation["mortal_damage"],
+        "mortal_wound_dice": mortal_wound_dice,
+        "mortal_damage_values": mortal_damage_values,
+        "mortal_fnp_rolls": allocation["mortal_fnp_rolls"],
+        "fnp_rolls": allocation["fnp_rolls"] + allocation["mortal_fnp_rolls"],
+        "fnp_results": allocation["fnp_results"] + allocation["mortal_fnp_results"],
+        "fnp_target": target.feel_no_pain,
+        "weapon_ap": weapon_ap,
+        "attached_character_ids": [unit.instance_id for unit in characters],
+        "precision_character_id": precision_character.instance_id if precision_character else None,
+        "bodyguard_invulnerable_save": bodyguard_invulnerable,
+        "log": log,
+    }
+
+
 def calculate_shooting(
     attacker: BoardUnit,
     target: BoardUnit,
@@ -2772,6 +3098,7 @@ def calculate_shooting(
     distance: float | None = None,
     firing_models: int | None = None,
     target_smokescreen: bool = False,
+    attached_characters: list[BoardUnit] | None = None,
 ) -> dict[str, Any]:
     """Resolve one weapon profile. `distance` is the range measured when the unit chose its
     target, and `firing_models` is how many of its models carry the weapon (all by default)."""
@@ -2806,8 +3133,22 @@ def calculate_shooting(
             mortal_wound_spec = weapon.get("damage", weapon.get("D", "1"))
         mortal_wound_dice: list[int] = []
         mortal_wounds = roll_damage(str(mortal_wound_spec), mortal_wound_dice)
-        mortal_result = calculate_mortal_wounds(target, mortal_wounds)
+        # 19: an attached unit takes mortal wounds bodyguard first, then CHARACTERs
+        # (copies: damage is applied by the caller from damage_by_unit).
+        mortal_characters = [
+            copy.deepcopy(unit) for unit in attached_characters or [] if unit.current_wounds > 0
+        ]
+        mortal_result = inflict_mortal_wounds(target, mortal_wounds, mortal_characters)
+        attached_extras = (
+            {
+                "damage_by_unit": mortal_result["damage_by_unit"],
+                "attached_character_ids": [unit.instance_id for unit in mortal_characters],
+            }
+            if mortal_characters
+            else {}
+        )
         return {
+            **attached_extras,
             "attack_rolls": [],
             "hit_rolls": [],
             "hit_results": [],
@@ -3051,6 +3392,9 @@ def calculate_shooting(
     hit_skill = max(2, hit_skill + int(in_cover) - min(1, hit_bonus))
     strength = characteristic(weapon.get("S"), 4) + int(waaagh_buff_active)
     toughness = max(1, target.toughness)
+    if target.current_wounds <= 0 and any(unit.current_wounds > 0 for unit in attached_characters or []):
+        # 19.02: with no bodyguard models left, use the highest T of the leader models.
+        toughness = max(1, max(unit.toughness for unit in attached_characters or [] if unit.current_wounds > 0))
     if strength >= toughness * 2:
         wound_target = 2
     elif strength > toughness:
@@ -3082,7 +3426,16 @@ def calculate_shooting(
     )
     additional_hits = critical_hits * sustained_hits
     lethal_wounds = critical_hits if lethal_hits else 0
-    critical_wound_on = anti_critical_wound_threshold(weapon, target)
+    # 19: a CHARACTER leading the target forms one attached unit with it.
+    living_characters = [unit for unit in (attached_characters or []) if unit.current_wounds > 0]
+    anti_target: Any = target
+    if living_characters:
+        # 19.03: an attached unit has all the keywords of all its component units.
+        anti_target = types.SimpleNamespace(
+            keywords=[keyword for unit in (target, *living_characters) for keyword in unit.keywords],
+            faction_keywords=[],
+        )
+    critical_wound_on = anti_critical_wound_threshold(weapon, anti_target)
     if critical_wound_on < 6:
         modifiers.append(f"Anti: unmodified Wound rolls of {critical_wound_on}+ are Critical Wounds")
 
@@ -3165,6 +3518,42 @@ def calculate_shooting(
         individual_rolls: list[int] = []
         mortal_damage_values.append(roll_damage(damage_expression, individual_rolls))
         mortal_wound_dice.extend(individual_rolls)
+    mortal_wounds = sum(mortal_damage_values)
+    if living_characters:
+        return _resolve_attack_on_attached_unit(
+            attacker=attacker,
+            target=target,
+            characters=living_characters,
+            weapon=weapon,
+            is_melee=is_melee,
+            terrain_list=terrain_list,
+            save_rolls=save_rolls,
+            weapon_ap=weapon_ap,
+            bodyguard_invulnerable=invulnerable_save,
+            damage_expression=damage_expression,
+            mortal_damage_values=mortal_damage_values,
+            mortal_wound_dice=mortal_wound_dice,
+            partial={
+                "attack_rolls": attack_rolls,
+                "hit_rolls": hit_rolls,
+                "hit_results": hit_results,
+                "hits": sum(hit_results) + additional_hits,
+                "additional_hits": additional_hits,
+                "hit_target": hit_skill,
+                "modifiers": modifiers,
+                "wound_rolls": wound_rolls,
+                "wound_results": wound_results,
+                "wounds": wounds,
+                "lethal_wounds": lethal_wounds,
+                "devastating_wounds": devastating_wound_count,
+                "wound_target": wound_target,
+                "critical_wound_on": critical_wound_on,
+                "damage_per_wound": damage_per_wound,
+                "damage_characteristic": damage_expression,
+                "mortal_wounds": mortal_wounds,
+                "weapon_keywords": weapon.get("keywords", []),
+            },
+        )
     for saved in save_results:
         if saved:
             damage_rolls.append(None)
@@ -3174,7 +3563,6 @@ def calculate_shooting(
         damage_value = roll_damage(damage_expression, individual_rolls)
         damage_rolls.append(sum(individual_rolls) if individual_rolls else None)
         damage_values.append(damage_value)
-    mortal_wounds = sum(mortal_damage_values)
     (
         normal_damage,
         applied_damage_values,
@@ -3258,7 +3646,8 @@ def resolve_melee(
     waaagh_active: bool = False,
     kata_stance: str | None = None,
     doctrina_imperative: str | None = None,
-) -> dict[str, int | str | list[int] | list[bool] | list[str]]:
+    attached_characters: list[BoardUnit] | None = None,
+) -> dict[str, Any]:
     melee_weapon = {**weapon, "range": "Melee"}
     return calculate_shooting(
         attacker,
@@ -3270,6 +3659,7 @@ def resolve_melee(
         waaagh_active=waaagh_active,
         kata_stance=kata_stance,
         doctrina_imperative=doctrina_imperative,
+        attached_characters=attached_characters,
     )
 
 
@@ -3383,6 +3773,13 @@ def combine_weapon_results(results: list[dict[str, Any]]) -> dict[str, Any]:
     ) if len(weapon_results) > 1 else weapon_results[0].get("log", "")
     combined.pop("weapon_name", None)
     combined["weapon_names"] = [result.get("weapon_name", "Weapon") for result in weapon_results]
+    if any("damage_by_unit" in result for result in weapon_results):
+        # Attacks on an attached unit (19): damage per component unit, all weapons added up.
+        damage_by_unit: dict[str, int] = {}
+        for result in weapon_results:
+            for unit_id, amount in (result.get("damage_by_unit") or {}).items():
+                damage_by_unit[unit_id] = damage_by_unit.get(unit_id, 0) + int(amount)
+        combined["damage_by_unit"] = damage_by_unit
     combined["weapon_results"] = weapon_results
     return combined
 
@@ -3405,6 +3802,7 @@ def calculate_shooting_volley(
     if distance is None:
         distance = get_closest_model_distance(attacker, target)
     remaining_target = copy.deepcopy(target)
+    remaining_characters = copy.deepcopy(options.pop("attached_characters", None) or [])
     results: list[dict[str, Any]] = []
     for weapon in weapons:
         wounds_before = remaining_target.current_wounds
@@ -3415,9 +3813,21 @@ def calculate_shooting_volley(
             {key: value for key, value in weapon.items() if key != "models_equipped"},
             distance=distance,
             firing_models=int(equipped) if isinstance(equipped, int) else None,
+            attached_characters=remaining_characters,
             **options,
         )
-        remaining_target.current_wounds = max(0, wounds_before - int(result.get("damage", 0) or 0))
+        damage_by_unit = result.get("damage_by_unit")
+        if damage_by_unit is not None:
+            # Attached unit (19): each weapon sees the CHARACTERs as earlier weapons left them.
+            for character in remaining_characters:
+                character.current_wounds = max(
+                    0, character.current_wounds - int(damage_by_unit.get(character.instance_id, 0))
+                )
+            remaining_target.current_wounds = max(
+                0, wounds_before - int(damage_by_unit.get(remaining_target.instance_id, 0))
+            )
+        else:
+            remaining_target.current_wounds = max(0, wounds_before - int(result.get("damage", 0) or 0))
         set_model_count(
             remaining_target,
             math.ceil(remaining_target.current_wounds / max(1, remaining_target.wounds_per_model)),

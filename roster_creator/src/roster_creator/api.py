@@ -33,6 +33,8 @@ from .validator import (
 )
 from .ai.advisor import get_suggestions
 from .engine.state import (
+    attached_unit_groups,
+    resolve_attached_unit_allocation,
     BoardUnit,
     Model,
     ArmyRule,
@@ -1085,6 +1087,8 @@ class EngineShootRequest(BaseModel):
     target_has_character_keyword: bool = False
     target_bodyguard_alive: bool = False
     target_smokescreen: bool = False
+    # 19: CHARACTER units leading the target (stored unit dicts); one attached unit.
+    target_attached_characters: list[dict[str, Any]] = Field(default_factory=list)
     attacker_x: float = 0.0
     attacker_y: float = 0.0
     target_x: float = 0.0
@@ -1148,6 +1152,12 @@ class EngineCombatRerollRequest(BaseModel):
     # One entry per Devastating Wounds critical wound, and the FNP dice already shown for them.
     mortal_damage_values: list[int] = Field(default_factory=list)
     mortal_fnp_rolls: list[int] = Field(default_factory=list)
+    # Attached unit (19): [bodyguard, *characters] as they were before this weapon,
+    # so saves and damage are re-allocated with the 05.03 allocation order.
+    attached_units: list[dict[str, Any]] = Field(default_factory=list)
+    precision_character_id: str | None = None
+    weapon_ap: int = 0
+    bodyguard_invulnerable_save: int | None = None
 
 
 class EngineChargeRequest(EngineEndTurnRequest):
@@ -2820,6 +2830,7 @@ def resolve_engine_movement_overwatch(request: EngineMovementOverwatchRequest):
         use_stratagem(game_state, defending_player, "fire-overwatch", shooter)
     except ValueError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
+    target = game_state.attack_target(target)
     try:
         overwatch_result = calculate_shooting_volley(
             shooter,
@@ -2829,32 +2840,17 @@ def resolve_engine_movement_overwatch(request: EngineMovementOverwatchRequest):
             overwatch=True,
             waaagh_active=game_state.waaagh_active,
             terrain_list=game_state.terrain,
+            attached_characters=game_state.get_attached_leaders(target.instance_id),
         )
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
-    target.current_wounds = max(0, target.current_wounds - int(overwatch_result["damage"]))
-    set_model_count(
-        target,
-        min(
-            get_model_count(target),
-            math.ceil(target.current_wounds / max(1, target.wounds_per_model)),
-        ),
+    _, _, secondary_objectives_completed = apply_damage_to_units(
+        game_state,
+        overwatch_result.get("damage_by_unit") or {target.instance_id: int(overwatch_result["damage"])},
+        shooter.team,
+        shooter.instance_id,
     )
-    secondary_objectives_completed: list[dict[str, Any]] = []
-    if target.current_wounds <= 0:
-        register_unit_destruction(
-            game_state,
-            shooter.team,
-            target.faction_id,
-            target.instance_id,
-            destroyer_id=shooter.instance_id,
-        )
-        secondary_objectives_completed = score_secondary_missions(
-            game_state,
-            shooter.team,
-            target,
-        )
     return {
         "overwatch_prompt": False,
         "overwatch_result": overwatch_result,
@@ -3243,12 +3239,16 @@ def shoot_engine_attack(request: EngineShootRequest):
                 "mortal_damage": pact_damage,
                 "attacker_current_wounds": attacker.current_wounds,
             }
+        target_characters = [
+            BoardUnit(**{**unit, "team": 2}) for unit in request.target_attached_characters
+        ]
         if is_melee:
             melee_result = resolve_melee(
                 attacker,
                 target,
                 attack_weapons[0],
                 attached_leader,
+                attached_characters=target_characters,
                 detachment_id=request.attacker_detachment_id,
                 has_attached_character=request.attacker_has_attached_character,
                 waaagh_active=request.waaagh_active,
@@ -3273,6 +3273,7 @@ def shoot_engine_attack(request: EngineShootRequest):
             kata_stance=request.kata_stance,
             doctrina_imperative=request.doctrina_imperative,
             target_smokescreen=request.target_smokescreen,
+            attached_characters=target_characters,
         )
         attacker.has_shot = True
         result["has_shot"] = attacker.has_shot
@@ -3438,6 +3439,8 @@ def recalculate_combat(
     def save_succeeds(roll: int) -> bool:
         return roll != 1 and roll >= request.save_target
 
+    attached = [BoardUnit(**{**unit, "team": 2}) for unit in request.attached_units]
+
     def roll_saves(count: int) -> tuple[list[int], list[bool]]:
         rolls = [random.randint(1, 6) for _ in range(max(0, count))]
         return rolls, [save_succeeds(roll) for roll in rolls]
@@ -3478,8 +3481,31 @@ def recalculate_combat(
 
     hits = sum(hit_results) + additional_hits
     wounds = sum(wound_results) + lethal_wounds
-    failed_saves = sum(not saved for saved in save_results)
     damage_expression = request.damage_characteristic or str(request.damage_per_wound)
+    if attached:
+        return recalculate_attached_unit_damage(
+            request, attached, damage_expression,
+            {
+                "attack_rolls": request.attack_rolls,
+                "hit_rolls": hit_rolls,
+                "hit_results": hit_results,
+                "hits": hits,
+                "additional_hits": additional_hits,
+                "hit_target": request.hit_target,
+                "wound_rolls": wound_rolls,
+                "wound_results": wound_results,
+                "wounds": wounds,
+                "lethal_wounds": lethal_wounds,
+                "devastating_wounds": devastating_wound_count,
+                "wound_target": request.wound_target,
+                "critical_wound_on": critical_wound_on,
+                "damage_per_wound": request.damage_per_wound,
+                "damage_characteristic": damage_expression,
+                "modifiers": request.modifiers,
+            },
+            save_rolls,
+        )
+    failed_saves = sum(not saved for saved in save_results)
 
     # Devastating Wounds: keep the mortal wounds already rolled when only saves change.
     if request.stage == "save":
@@ -3591,6 +3617,74 @@ def recalculate_combat(
         ),
     }
     return result
+
+
+def recalculate_attached_unit_damage(
+    request: EngineCombatRerollRequest,
+    attached: list[BoardUnit],
+    damage_expression: str,
+    partial: dict[str, Any],
+    save_rolls: list[int],
+) -> dict[str, Any]:
+    """Re-resolve saves and damage against an attached unit (05.03, 19) after a re-roll.
+    Mortal wounds and damage already rolled are kept when only saves changed."""
+    bodyguard, characters = attached[0], attached[1:]
+    groups = attached_unit_groups(bodyguard, characters, request.precision_character_id)
+    keep_rolled = request.stage == "save"
+    if keep_rolled:
+        mortal_wound_dice = list(request.mortal_wound_dice)
+        mortal_damage_values = list(request.mortal_damage_values)
+    else:
+        mortal_wound_dice = []
+        mortal_damage_values = []
+        for _ in range(partial["devastating_wounds"]):
+            individual_rolls: list[int] = []
+            mortal_damage_values.append(roll_damage(damage_expression, individual_rolls))
+            mortal_wound_dice.extend(individual_rolls)
+    preset_damage: list[int | None] | None = None
+    if keep_rolled and request.damage_values:
+        preset_damage = [value or None for value in request.damage_values]
+    allocation = resolve_attached_unit_allocation(
+        groups,
+        save_rolls,
+        request.weapon_ap,
+        damage_expression,
+        mortal_damage_values,
+        invulnerable_overrides={bodyguard.instance_id: request.bodyguard_invulnerable_save},
+        preset_damage=preset_damage,
+        preset_mortal_fnp=list(request.mortal_fnp_rolls) if keep_rolled else None,
+    )
+    damage_by_unit = allocation["damage_by_unit"]
+    damage = sum(damage_by_unit.values())
+    failed_saves = sum(not saved for saved in allocation["save_results"])
+    wound_label = "wound" if failed_saves == 1 else "wounds"
+    return {
+        **partial,
+        "save_rolls": save_rolls,
+        "save_results": allocation["save_results"],
+        "save_target": allocation["save_targets"][0] if allocation["save_targets"] else request.save_target,
+        "save_targets": allocation["save_targets"],
+        "save_allocation": allocation["save_allocation"],
+        "failed_saves": failed_saves,
+        "damage_rolls": allocation["damage_rolls"],
+        "damage_values": allocation["damage_values"],
+        "applied_damage_values": allocation["applied_damage_values"],
+        "damage": damage,
+        "damage_by_unit": damage_by_unit,
+        "target_current_wounds": request.target_current_wounds - damage_by_unit.get(bodyguard.instance_id, 0),
+        "mortal_wounds": sum(mortal_damage_values),
+        "mortal_damage": allocation["mortal_damage"],
+        "mortal_wound_dice": mortal_wound_dice,
+        "mortal_damage_values": mortal_damage_values,
+        "mortal_fnp_rolls": allocation["mortal_fnp_rolls"],
+        "fnp_rolls": allocation["fnp_rolls"] + allocation["mortal_fnp_rolls"],
+        "fnp_results": allocation["fnp_results"] + allocation["mortal_fnp_results"],
+        "fnp_target": request.target_feel_no_pain,
+        "log": (
+            f"{request.attacker_name} caused {failed_saves} unsaved {wound_label} "
+            f"({damage} damage) to {request.target_name}'s attached unit."
+        ),
+    }
 
 
 def spend_engine_miracle_die(request: EngineSpendMiracleDieRequest):
@@ -4256,6 +4350,92 @@ def find_unit(state: dict[str, Any], unit_id: str) -> dict[str, Any]:
     return unit
 
 
+def attached_characters_of(state: dict[str, Any], bodyguard_id: str) -> list[dict[str, Any]]:
+    """Living CHARACTER units leading `bodyguard_id` (19.01)."""
+    return [
+        unit for unit in all_units(state)
+        if unit.get("is_attached_leader")
+        and unit.get("attached_to") == bodyguard_id
+        and unit.get("current_wounds", 0) > 0
+    ]
+
+
+def attached_unit_parts(state: dict[str, Any], unit: dict[str, Any]) -> list[dict[str, Any]]:
+    """A unit plus the CHARACTERs leading it: together they are one unit (19)."""
+    return [unit, *attached_characters_of(state, str(unit.get("instance_id")))]
+
+
+def attached_unit_ids(state: dict[str, Any], unit: dict[str, Any]) -> list[str]:
+    return [str(part.get("instance_id")) for part in attached_unit_parts(state, unit)]
+
+
+def attack_target_id(state: dict[str, Any], target_id: str) -> str:
+    """Attacks on a leader are made against its whole attached unit (19), stored
+    under the bodyguard unit, while any bodyguard model is alive."""
+    target = find_unit(state, target_id)
+    bodyguard_id = target.get("attached_to")
+    if target.get("is_attached_leader") and bodyguard_id:
+        bodyguard = next(
+            (
+                unit for unit in all_units(state)
+                if unit.get("instance_id") == bodyguard_id and unit.get("current_wounds", 0) > 0
+            ),
+            None,
+        )
+        if bodyguard is not None:
+            return str(bodyguard["instance_id"])
+    return target_id
+
+
+def apply_damage_to_units(
+    game_state: GameState,
+    damage_by_unit: dict[str, int],
+    attacker_team: int,
+    attacker_id: str | None,
+) -> tuple[int, list[str], list[dict[str, Any]]]:
+    """Apply damage to each component unit of an attack's target (an attached unit
+    has several). Returns (damage applied, destroyed unit ids, secondaries scored)."""
+    applied = 0
+    destroyed_ids: list[str] = []
+    secondaries: list[dict[str, Any]] = []
+    for unit_id, amount in damage_by_unit.items():
+        team_units = next(
+            (
+                units for units in (game_state.player_1_units, game_state.player_2_units)
+                if any(unit.instance_id == unit_id for unit in units)
+            ),
+            None,
+        )
+        if team_units is None:
+            continue
+        unit = next(unit for unit in team_units if unit.instance_id == unit_id)
+        if unit.current_wounds <= 0:
+            continue
+        damage = max(0, min(unit.current_wounds, int(amount or 0)))
+        applied += damage
+        remaining = unit.current_wounds - damage
+        if remaining > 0:
+            unit.current_wounds = remaining
+            set_model_count(unit, math.ceil(remaining / max(1, unit.wounds_per_model)))
+            continue
+        register_unit_destruction(
+            game_state,
+            attacker_team,
+            unit.faction_id,
+            unit.instance_id,
+            destroyer_id=attacker_id,
+        )
+        # Cult Ambush can send the unit to Reserves instead of destroying it.
+        if not unit.is_in_reserves:
+            team_units.remove(unit)
+            game_state.fight_available_unit_ids = [
+                fight_id for fight_id in game_state.fight_available_unit_ids if fight_id != unit.instance_id
+            ]
+            destroyed_ids.append(unit.instance_id)
+            secondaries.extend(score_secondary_missions(game_state, attacker_team, unit))
+    return applied, destroyed_ids, secondaries
+
+
 def unit_distance(first: dict[str, Any], second: dict[str, Any]) -> float:
     return math.hypot(first.get("x", 0) - second.get("x", 0), first.get("y", 0) - second.get("y", 0))
 
@@ -4317,36 +4497,16 @@ def commit_pending_combat(session: GameSession) -> dict[str, Any] | None:
             "secondary_objectives_completed": [],
         }
 
-    damage = max(0, min(target.current_wounds, int(pending.result.get("damage", 0) or 0)))
-    remaining = target.current_wounds - damage
-    destroyed = False
-    secondary_objectives_completed: list[dict[str, Any]] = []
-    if remaining <= 0:
-        register_unit_destruction(
-            game_state,
-            pending.attacker_team,
-            target.faction_id,
-            target.instance_id,
-            destroyer_id=pending.attacker_id,
-        )
-        # Cult Ambush can send the unit to Reserves instead of destroying it.
-        if not target.is_in_reserves:
-            team_units.remove(target)
-            game_state.fight_available_unit_ids = [
-                unit_id for unit_id in game_state.fight_available_unit_ids if unit_id != target.instance_id
-            ]
-            destroyed = True
-            secondary_objectives_completed = score_secondary_missions(
-                game_state,
-                pending.attacker_team,
-                target,
-            )
-    else:
-        target.current_wounds = remaining
-        set_model_count(
-            target,
-            math.ceil(remaining / max(1, target.wounds_per_model)),
-        )
+    damage_by_unit = pending.result.get("damage_by_unit") or {
+        target.instance_id: int(pending.result.get("damage", 0) or 0)
+    }
+    damage, destroyed_ids, secondary_objectives_completed = apply_damage_to_units(
+        game_state,
+        {str(unit_id): int(amount) for unit_id, amount in damage_by_unit.items()},
+        pending.attacker_team,
+        pending.attacker_id,
+    )
+    destroyed = target.instance_id in destroyed_ids
 
     new_state = asdict(game_state)
     store_state(session, new_state)
@@ -4354,6 +4514,7 @@ def commit_pending_combat(session: GameSession) -> dict[str, Any] | None:
         "damage_applied": damage,
         "target_id": pending.target_id,
         "target_destroyed": destroyed,
+        "destroyed_unit_ids": destroyed_ids,
         "game_state": new_state,
         "secondary_objectives_completed": secondary_objectives_completed,
     }
@@ -4416,15 +4577,45 @@ def update_weapon_dice(
     Each recalculated weapon sees the target as the weapons before it left it.
     """
     remaining = int(find_unit(session.state, pending.target_id).get("current_wounds", 0))
+    # Attached unit (19): every component unit's wounds as the weapons before left them.
+    parts = {
+        str(unit["instance_id"]): copy.deepcopy(unit)
+        for unit in all_units(session.state)
+        if unit.get("instance_id") in set(pending_attached_ids(pending))
+    }
     updated: list[dict[str, Any]] = []
     for index, weapon_result in enumerate(pending_weapon_results(pending)):
         if should_update(index, weapon_result):
             request = build_combat_dice_request(session, pending, stage, weapon_result, remaining)
+            if weapon_result.get("attached_character_ids"):
+                request = request.model_copy(update={
+                    "attached_units": [
+                        parts[unit_id] for unit_id in (pending.target_id, *weapon_result["attached_character_ids"])
+                        if unit_id in parts
+                    ],
+                    "precision_character_id": weapon_result.get("precision_character_id"),
+                    "weapon_ap": int(weapon_result.get("weapon_ap", 0) or 0),
+                    "bodyguard_invulnerable_save": weapon_result.get("bodyguard_invulnerable_save"),
+                })
             weapon_result = {**weapon_result, **recalculate(index, request)}
-        remaining = max(0, remaining - int(weapon_result.get("damage", 0) or 0))
+        damage_by_unit = weapon_result.get("damage_by_unit")
+        if damage_by_unit is not None:
+            for unit_id, amount in damage_by_unit.items():
+                if unit_id in parts:
+                    parts[unit_id]["current_wounds"] = max(0, int(parts[unit_id].get("current_wounds", 0)) - int(amount))
+            remaining = int(parts.get(pending.target_id, {}).get("current_wounds", remaining))
+        else:
+            remaining = max(0, remaining - int(weapon_result.get("damage", 0) or 0))
         weapon_result["target_current_wounds"] = remaining
         updated.append(weapon_result)
     store_weapon_results(pending, updated)
+
+
+def pending_attached_ids(pending: PendingCombat) -> list[str]:
+    ids = [pending.target_id]
+    for weapon_result in pending_weapon_results(pending):
+        ids.extend(weapon_result.get("attached_character_ids") or [])
+    return ids
 
 
 def build_combat_dice_request(
@@ -4505,7 +4696,7 @@ def build_shoot_request(session: GameSession, action: ShootActionData) -> tuple[
         is_melee = False
         hydrated_attacker = BoardUnit(**attacker)
         engaged_with = engaged_enemy_ids(state, attacker)
-        if engaged_with and target.get("instance_id") not in engaged_with:
+        if engaged_with and not set(attached_unit_ids(state, target)) & set(engaged_with):
             raise HTTPException(
                 status_code=422,
                 detail="A unit in Engagement Range can only shoot at the enemy units it is engaged with.",
@@ -4544,7 +4735,7 @@ def build_shoot_request(session: GameSession, action: ShootActionData) -> tuple[
             raise HTTPException(status_code=409, detail="This unit is not eligible to fight right now.")
         if action.attacker_id in session.melee_attackers:
             raise HTTPException(status_code=409, detail="This unit has already made its melee attacks.")
-        if not units_engaged(attacker, target):
+        if not any(units_engaged(attacker, part) for part in attached_unit_parts(state, target)):
             raise HTTPException(status_code=422, detail="Target is not within Engagement Range.")
     else:
         require_phase(state, "Shooting", "Ranged attacks are made in the Shooting phase.")
@@ -4625,6 +4816,9 @@ def build_shoot_request(session: GameSession, action: ShootActionData) -> tuple[
         "target_has_character_keyword": has_keyword(target, "CHARACTER"),
         "target_bodyguard_alive": bodyguard_alive,
         "target_smokescreen": not is_melee and stratagem_targets_unit_this_phase(state, "smokescreen", target["instance_id"]),
+        "target_attached_characters": [
+            copy.deepcopy(unit) for unit in attached_characters_of(state, target["instance_id"])
+        ],
         "attacker_x": attacker.get("x", 0.0),
         "attacker_y": attacker.get("y", 0.0),
         "target_x": target.get("x", 0.0),
@@ -5656,6 +5850,7 @@ def engine_shoot(request: EngineActionRequest = Depends(authenticated_engine_act
     with session.lock:
         begin_action(session, request)
         action = parse_model(ShootActionData, request.action_data)
+        action.target_id = attack_target_id(session.state, action.target_id)
         shoot_request, is_melee = build_shoot_request(session, action)
         result = shoot_engine_attack(shoot_request)
         attacker = find_unit(session.state, action.attacker_id)
