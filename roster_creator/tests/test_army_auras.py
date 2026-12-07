@@ -531,9 +531,10 @@ class TestOverwatchJudgementTokens:
         assert by_id["shooter"]["judgement_tokens"] == 3
 
     def test_overwatch_that_does_not_kill_gives_no_token(self):
+        # 15.08/15.09: shooter and target must both be unengaged, so keep them 15" apart.
         by_id = overwatch(
             votann("charger", current_wounds=5),
-            make_unit("shooter", team=2, x=5.0),
+            make_unit("shooter", team=2, x=15.0),
             damage=1,
         )
 
@@ -551,13 +552,14 @@ class TestOverwatchJudgementTokens:
 
 class TestGrenadeJudgementTokens:
     def test_grenade_kill_gives_the_thrower_the_token(self):
-        thrower = make_unit("thrower", team=1)
-        victim = votann("victim", team=2, x=5.0, current_wounds=1, max_wounds=1, model_count=1)
+        thrower = make_unit("thrower", team=1, keywords=["Grenades"])
+        # 15.05: thrower and target must both be unengaged, and within 8".
+        victim = votann("victim", team=2, x=9.0, current_wounds=1, max_wounds=1, model_count=1)
         with patch.object(engine_state.random, "randint", return_value=6):
             result = resolve_engine_grenade(EngineGrenadeRequest(
                 **request_state(
                     [thrower],
-                    [victim, make_unit("bystander", team=2, x=6.0)],
+                    [victim, make_unit("bystander", team=2, x=12.0)],
                     phase="Shooting",
                     player_1_cp=1,
                 ),

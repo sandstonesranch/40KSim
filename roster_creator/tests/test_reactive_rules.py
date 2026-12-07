@@ -171,7 +171,7 @@ class TestTeleportAssault:
             [knight("a")],
             active_army_rules=[GK_RULE],
             teleport_assault_available=True,
-        )))
+        )))["game_state"]
 
         assert result["teleport_assault_available"] is False
 
@@ -409,7 +409,7 @@ class TestCultAmbush:
         assert result["cult_ambush_log"] == []
 
     def test_grenade_kill_triggers_it(self):
-        thrower = make_unit("thrower", team=2)
+        thrower = make_unit("thrower", team=2, keywords=["Grenades"])
         victim = cultist(x=5.0, current_wounds=1, max_wounds=1, max_models=1, model_count=1)
         with patch.object(engine_state.random, "randint", return_value=6):
             result = resolve_engine_grenade(EngineGrenadeRequest(
@@ -452,7 +452,8 @@ class TestCultAmbushDuringACharge:
             ))
 
     def test_overwatch_kill_can_return_the_charger_to_reserves(self):
-        shooter = make_unit("shooter", team=2, x=5.0, weapons=[dict(GUN)])
+        # 15.08/15.09: shooter and target must both be unengaged.
+        shooter = make_unit("shooter", team=2, x=15.0, weapons=[dict(GUN)])
         charger = cultist()
         charger.has_moved = True
         outcome = {"damage": charger.current_wounds, "mortal_damage": 0}

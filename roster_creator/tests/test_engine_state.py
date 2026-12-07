@@ -29,7 +29,6 @@ from roster_creator.engine.state import (
     create_game_from_rosters,
     get_deployment_zones,
     get_model_count,
-    get_heroic_intervention_candidates,
     has_infiltrators_keyword,
     is_within_infiltrator_exclusion_zone,
     get_objectives_for_map,
@@ -74,6 +73,8 @@ from roster_creator.api import (
     resolve_engine_heroic_intervention,
     start_engine_fight,
     score_engine_primary,
+    resolve_engine_battle_shock_tests,
+    EngineBattleShockRequest,
     get_factions,
     get_engine_faction_rules,
     prepare_roster_enhancements,
@@ -1238,6 +1239,7 @@ def test_battle_shocked_unit_cannot_use_the_grenade_stratagem():
         player_1_units=[{
             "instance_id": "grenadier",
             "name": "Grenadier",
+            "keywords": ["Grenades"],
             "team": 1,
             "current_wounds": 1,
             "max_wounds": 1,
@@ -1261,7 +1263,7 @@ def test_battle_shocked_unit_cannot_use_the_grenade_stratagem():
     )
 
     with patch("roster_creator.engine.state.random.randint") as roll:
-        with pytest.raises(HTTPException, match="cannot use Stratagems"):
+        with pytest.raises(HTTPException, match="cannot be targeted by Stratagems"):
             resolve_engine_grenade(request)
 
     roll.assert_not_called()
@@ -1481,7 +1483,7 @@ def test_score_primary_endpoint_scores_command_phase_and_advances_to_movement():
             "is_deployed": True,
         }],
         player_2_units=[],
-    ))
+    ))["game_state"]
 
     assert result["phase"] == "Movement"
     assert result["player_1_vp"] == 5
@@ -2618,11 +2620,18 @@ def test_end_turn_runs_battle_shock_checks_and_returns_updated_unit_flags():
         }],
     )
 
-    with patch("roster_creator.engine.state.random.randint", side_effect=[2, 3]):
-        updated_state = end_engine_turn(request)
+    updated_state = end_engine_turn(request)
 
-    assert updated_state["player_1_units"][0]["is_battle_shocked"] is False
-    assert updated_state["player_2_units"][0]["is_battle_shocked"] is True
+    # The test waits for player 2's Battle-shock step, so Insane Bravery can be used first.
+    assert updated_state["battle_shock_pending_unit_ids"] == ["healthy"]
+    assert updated_state["player_2_units"][0]["is_battle_shocked"] is False
+
+    with patch("roster_creator.engine.state.random.randint", side_effect=[2, 3]):
+        tested = resolve_engine_battle_shock_tests(EngineBattleShockRequest(**updated_state))
+
+    assert tested["game_state"]["player_1_units"][0]["is_battle_shocked"] is False
+    assert tested["game_state"]["player_2_units"][0]["is_battle_shocked"] is True
+    assert tested["game_state"]["battle_shock_pending_unit_ids"] == []
 
 
 def test_end_turn_scores_objectives_for_the_player_whose_turn_is_ending():
@@ -3039,133 +3048,6 @@ def test_charge_endpoint_rejects_requests_outside_charge_phase():
         resolve_engine_charge(request)
 
 
-def test_successful_charge_prompts_and_resolves_heroic_intervention():
-    request = EngineChargeRequest(
-        turn=1,
-        phase="Charge",
-        active_player=1,
-        player_2_cp=1,
-        player_1_units=[{
-            "instance_id": "charger",
-            "name": "Charger",
-            "team": 1,
-            "current_wounds": 5,
-            "max_wounds": 5,
-            "x": 10,
-            "y": 10,
-            "is_deployed": True,
-        }],
-        player_2_units=[{
-            "instance_id": "charged",
-            "name": "Charged Unit",
-            "team": 2,
-            "current_wounds": 5,
-            "max_wounds": 5,
-            "x": 15,
-            "y": 10,
-            "is_deployed": True,
-        }, {
-            "instance_id": "character",
-            "name": "Defending Character",
-            "team": 2,
-            "current_wounds": 5,
-            "max_wounds": 5,
-            "x": 18,
-            "y": 12,
-            "keywords": ["Character"],
-            "is_deployed": True,
-        }],
-        attacker_id="charger",
-        attacker_name="Charger",
-        target_id="charged",
-        target_name="Charged Unit",
-        distance=5,
-    )
-    with patch(
-        "roster_creator.engine.state.random.randint",
-        side_effect=[6, 6],
-    ):
-        charge_result = resolve_engine_charge(request)
-
-    assert charge_result["charge_result"]["success"] is True
-    assert charge_result["heroic_intervention_candidates"] == [{
-        "instance_id": "character",
-        "name": "Defending Character",
-    }]
-    no_cp_request = request.model_copy(update={"player_2_cp": 0})
-    with patch(
-        "roster_creator.engine.state.random.randint",
-        side_effect=[6, 6],
-    ):
-        no_cp_charge_result = resolve_engine_charge(no_cp_request)
-    assert no_cp_charge_result["heroic_intervention_candidates"] == []
-
-    heroic_request = EngineHeroicInterventionRequest(
-        **charge_result["game_state"],
-        charged_unit_id="charged",
-        charging_unit_id="charger",
-        character_id="character",
-    )
-    heroic_state = resolve_engine_heroic_intervention(heroic_request)
-    character = heroic_state["player_2_units"][1]
-
-    assert heroic_state["player_2_cp"] == 0
-    assert character["has_charged"] is True
-    assert character["is_in_melee"] is True
-    assert character["x"] == pytest.approx(15)
-    assert character["y"] == pytest.approx(10)
-    assert math.hypot(
-        character["x"] - heroic_state["player_1_units"][0]["x"],
-        character["y"] - heroic_state["player_1_units"][0]["y"],
-    ) == pytest.approx(2)
-
-
-def test_heroic_intervention_distance_is_measured_from_the_charging_unit():
-    charged_unit = BoardUnit(
-        "charged",
-        "Charged Unit",
-        2,
-        5,
-        5,
-        x=15,
-        y=10,
-        is_deployed=True,
-    )
-    charging_unit = BoardUnit(
-        "charger",
-        "Charging Unit",
-        1,
-        5,
-        5,
-        x=16,
-        y=10,
-        is_deployed=True,
-    )
-    character = BoardUnit(
-        "character",
-        "Defending Character",
-        2,
-        5,
-        5,
-        # Bases are measured edge to edge: 6" from the charged unit, 7" from the charger.
-        x=8,
-        y=10,
-        is_deployed=True,
-        keywords=["CHARACTER"],
-    )
-    game_state = GameState(
-        player_2_cp=1,
-        player_1_units=[charging_unit],
-        player_2_units=[charged_unit, character],
-    )
-
-    assert get_heroic_intervention_candidates(
-        game_state,
-        charged_unit,
-        charging_unit,
-    ) == []
-
-
 def test_grenade_stratagem_rolls_six_dice_and_each_four_plus_causes_one_mortal_wound():
     request = EngineGrenadeRequest(
         turn=1,
@@ -3175,6 +3057,7 @@ def test_grenade_stratagem_rolls_six_dice_and_each_four_plus_causes_one_mortal_w
         player_1_units=[{
             "instance_id": "grenadier",
             "name": "Grenadier",
+            "keywords": ["Grenades"],
             "team": 1,
             "current_wounds": 3,
             "max_wounds": 3,
@@ -3224,6 +3107,7 @@ def test_grenade_stratagem_cannot_target_a_unit_in_engagement_range():
         player_1_units=[{
             "instance_id": "grenadier",
             "name": "Grenadier",
+            "keywords": ["Grenades"],
             "team": 1,
             "current_wounds": 1,
             "max_wounds": 1,
@@ -3246,7 +3130,7 @@ def test_grenade_stratagem_cannot_target_a_unit_in_engagement_range():
     )
 
     with patch("roster_creator.engine.state.random.randint") as roll_die:
-        with pytest.raises(HTTPException, match="within Engagement Range"):
+        with pytest.raises(HTTPException, match="unengaged"):
             resolve_engine_grenade(request)
 
     roll_die.assert_not_called()
@@ -3261,6 +3145,7 @@ def test_grenade_stratagem_rejects_targets_outside_eight_inches_without_rolling(
         player_1_units=[{
             "instance_id": "grenadier",
             "name": "Grenadier",
+            "keywords": ["Grenades"],
             "team": 1,
             "current_wounds": 3,
             "max_wounds": 3,
@@ -3284,7 +3169,7 @@ def test_grenade_stratagem_rejects_targets_outside_eight_inches_without_rolling(
     )
 
     with patch("roster_creator.engine.state.random.randint") as roll_die:
-        with pytest.raises(HTTPException, match="outside Grenade range"):
+        with pytest.raises(HTTPException, match="not within 8"):
             resolve_engine_grenade(request)
 
     roll_die.assert_not_called()
@@ -3298,6 +3183,7 @@ def test_grenade_stratagem_requires_command_points():
         player_1_units=[{
             "instance_id": "grenadier",
             "name": "Grenadier",
+            "keywords": ["Grenades"],
             "team": 1,
             "current_wounds": 3,
             "max_wounds": 3,
@@ -3321,7 +3207,7 @@ def test_grenade_stratagem_requires_command_points():
     )
 
     with patch("roster_creator.engine.state.random.randint") as roll_die:
-        with pytest.raises(HTTPException, match="no CP for Grenades"):
+        with pytest.raises(HTTPException, match="costs 1 CP"):
             resolve_engine_grenade(request)
 
     roll_die.assert_not_called()

@@ -5,6 +5,8 @@ import pytest
 from fastapi import HTTPException
 
 from roster_creator.api import (
+    EngineBattleShockRequest,
+    resolve_engine_battle_shock_tests,
     EngineChargeRequest,
     EngineCombatRerollRequest,
     EngineEndTurnRequest,
@@ -664,13 +666,15 @@ class TestPowerFromPain:
     def shock(self, roll: int, team: int, pain_player: int = 1) -> dict:
         wounded = make_unit("wounded", team=team, current_wounds=1, model_count=1, leadership=7)
         with patch.object(engine_state.random, "randint", return_value=roll):
-            return end_engine_turn(EngineEndTurnRequest(**request_state(
+            state = end_engine_turn(EngineEndTurnRequest(**request_state(
                 [wounded] if team == 1 else [],
                 [wounded] if team == 2 else [],
                 phase="Fight",
                 active_player=3 - team,
                 pain_player=pain_player,
             )))
+            # Tests are taken in the incoming player's Battle-shock step.
+            return resolve_engine_battle_shock_tests(EngineBattleShockRequest(**state))["game_state"]
 
     def test_enemy_failing_battle_shock_awards_a_token(self):
         result = self.shock(roll=1, team=2)

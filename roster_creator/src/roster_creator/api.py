@@ -51,9 +51,25 @@ from .engine.state import (
     SYNAPTIC_IMPERATIVES,
     Terrain,
     model_elevation_is_supported,
-    apply_heroic_intervention,
     apply_damage_by_model_with_fnp,
     apply_devastating_mortal_wounds,
+    heroic_intervention_candidates,
+    queue_battle_shock_tests,
+    record_stratagem_use,
+    resolve_battle_shock_tests,
+    stratagem_phase_key,
+    stratagem_used_this_phase,
+    unit_has_keyword,
+    unit_is_engaged,
+    use_counteroffensive,
+    use_crushing_impact,
+    use_epic_challenge,
+    use_explosives,
+    use_heroic_intervention,
+    use_rapid_ingress,
+    use_smokescreen,
+    use_stratagem,
+    EPIC_CHALLENGE_BUFF,
     calculate_shooting,
     calculate_shooting_volley,
     combine_weapon_results,
@@ -95,7 +111,6 @@ from .engine.state import (
     register_unit_destruction,
     resolve_destruction_triggers,
     teleport_assault,
-    get_heroic_intervention_candidates,
     has_infiltrators_keyword,
     is_ork_unit,
     is_within_infiltrator_exclusion_zone,
@@ -964,6 +979,10 @@ class EngineEndTurnRequest(BaseModel):
     fight_pile_in_player: int | None = Field(default=None, ge=1, le=2)
     fight_pile_in_unit_ids: list[str] = Field(default_factory=list)
     winner: Optional[str] = None
+    stratagems_used: list[dict[str, Any]] = Field(default_factory=list)
+    battle_shock_pending_unit_ids: list[str] = Field(default_factory=list)
+    counteroffensive_unit_id: str | None = None
+    fight_last_unit_team: int | None = Field(default=None, ge=1, le=2)
 
 
 class EngineReanimationRequest(EngineEndTurnRequest):
@@ -1065,6 +1084,7 @@ class EngineShootRequest(BaseModel):
     target_is_attached_leader: bool = False
     target_has_character_keyword: bool = False
     target_bodyguard_alive: bool = False
+    target_smokescreen: bool = False
     attacker_x: float = 0.0
     attacker_y: float = 0.0
     target_x: float = 0.0
@@ -1193,9 +1213,29 @@ class EngineUnitDestroyedRequest(EngineEndTurnRequest):
 
 
 class EngineHeroicInterventionRequest(EngineEndTurnRequest):
-    charged_unit_id: str
-    charging_unit_id: str
-    character_id: str
+    # HEROIC INTERVENTION (15.11): the intervening unit, its charge target and mode.
+    unit_id: str
+    target_id: str
+    mode: Literal["leap-to-defend", "into-the-fray"] = "leap-to-defend"
+
+
+class EngineStratagemUnitRequest(EngineEndTurnRequest):
+    unit_id: str
+
+
+class EngineStratagemTargetRequest(EngineEndTurnRequest):
+    unit_id: str
+    target_id: str
+
+
+class EngineRapidIngressRequest(EngineEndTurnRequest):
+    unit_id: str
+    x: float = Field(ge=0, le=82)
+    y: float = Field(ge=0, le=58)
+
+
+class EngineBattleShockRequest(EngineEndTurnRequest):
+    insane_bravery_unit_id: str | None = None
 
 
 class EngineGrenadeRequest(EngineEndTurnRequest):
@@ -2625,16 +2665,38 @@ def activate_engine_army_rule(request: EngineActivateArmyRuleRequest):
     return asdict(game_state)
 
 
+def overwatch_target_ok(game_state: GameState, shooter: BoardUnit, target: BoardUnit) -> bool:
+    """SNAP SHOOTING (15.09): one visible, eligible enemy unit within 24"."""
+    return (
+        target.team != shooter.team
+        and target.current_wounds > 0
+        and target.is_deployed
+        and not target.is_in_reserves
+        and not target.is_embarked
+        and not unit_is_engaged(game_state, target)
+        and get_closest_model_distance(shooter, target) <= 24
+        and check_line_of_sight(shooter, target, game_state.terrain)
+    )
+
+
+def overwatch_shooter_ok(game_state: GameState, shooter: BoardUnit) -> bool:
+    """FIRE OVERWATCH (15.08): one friendly unengaged unit, excluding TITANIC units."""
+    return (
+        shooter.current_wounds > 0
+        and shooter.is_deployed
+        and not shooter.is_in_reserves
+        and not shooter.is_embarked
+        and not shooter.is_battle_shocked
+        and not unit_has_keyword(shooter, "TITANIC")
+        and not unit_is_engaged(game_state, shooter)
+    )
+
+
 def movement_overwatch_options(game_state: GameState) -> list[dict[str, str]]:
     moved_units = [
         unit
         for unit in (*game_state.player_1_units, *game_state.player_2_units)
         if unit.team == game_state.active_player
-        and unit.has_moved
-        and not unit.remained_stationary
-        and unit.is_deployed
-        and not unit.is_in_reserves
-        and unit.current_wounds > 0
     ]
     defending_player = 3 - game_state.active_player
     defending_units = (
@@ -2642,20 +2704,11 @@ def movement_overwatch_options(game_state: GameState) -> list[dict[str, str]]:
     )
     options: list[dict[str, str]] = []
     for shooter in defending_units:
-        if (
-            shooter.current_wounds <= 0
-            or not shooter.is_deployed
-            or shooter.is_in_reserves
-            or shooter.is_battle_shocked
-        ):
+        if not overwatch_shooter_ok(game_state, shooter):
             continue
-        weapons = select_shooting_weapons(
-            shooter,
-            shooter.weapons,
-            in_engagement_range=shooter.is_in_melee,
-        )
+        weapons = select_shooting_weapons(shooter, shooter.weapons, in_engagement_range=False)
         for target in moved_units:
-            if not check_line_of_sight(shooter, target, game_state.terrain):
+            if not overwatch_target_ok(game_state, shooter, target):
                 continue
             distance = get_closest_model_distance(shooter, target)
             if any(
@@ -2731,36 +2784,31 @@ def resolve_engine_movement_overwatch(request: EngineMovementOverwatchRequest):
         or target is None
         or shooter.team != defending_player
         or target.team != game_state.active_player
-        or not target.has_moved
-        or target.remained_stationary
-        or not target.is_deployed
-        or target.is_in_reserves
-        or target.current_wounds <= 0
-        or shooter.current_wounds <= 0
-        or not shooter.is_deployed
-        or shooter.is_in_reserves
     ):
-        raise HTTPException(status_code=422, detail="Choose a living defending unit and a living enemy unit that moved this phase.")
+        raise HTTPException(status_code=422, detail="Choose one of your units and an enemy unit.")
     if shooter.is_battle_shocked:
         raise HTTPException(
             status_code=409,
             detail="Battle-shocked units cannot use Stratagems.",
         )
-    defending_cp = (
-        game_state.player_1_cp if defending_player == 1 else game_state.player_2_cp
-    )
-    if defending_cp < 1:
-        raise HTTPException(status_code=409, detail="The defending player has no CP for Overwatch.")
+    if not overwatch_shooter_ok(game_state, shooter):
+        raise HTTPException(
+            status_code=422,
+            detail="Fire Overwatch targets an unengaged unit on the battlefield (not TITANIC).",
+        )
+    if not overwatch_target_ok(game_state, shooter, target):
+        raise HTTPException(
+            status_code=422,
+            detail="Snap shooting can only target a visible, unengaged enemy unit within 24\".",
+        )
 
     distance = get_closest_model_distance(shooter, target)
-    if not check_line_of_sight(shooter, target, game_state.terrain):
-        raise HTTPException(status_code=422, detail="Line of Sight blocked by terrain.")
     weapons = [
         weapon
         for weapon in select_shooting_weapons(
             shooter,
             shooter.weapons,
-            in_engagement_range=shooter.is_in_melee,
+            in_engagement_range=False,
         )
         if (weapon_range := get_weapon_range(weapon)) is None
         or distance <= weapon_range
@@ -2768,10 +2816,10 @@ def resolve_engine_movement_overwatch(request: EngineMovementOverwatchRequest):
     if not weapons:
         raise HTTPException(status_code=422, detail="The selected unit has no ranged weapon in range for Overwatch.")
 
-    if defending_player == 1:
-        game_state.player_1_cp -= 1
-    else:
-        game_state.player_2_cp -= 1
+    try:
+        use_stratagem(game_state, defending_player, "fire-overwatch", shooter)
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
     try:
         overwatch_result = calculate_shooting_volley(
             shooter,
@@ -2821,6 +2869,8 @@ def start_engine_fight(request: EngineEndTurnRequest):
     game_state = build_engine_game_state(state_data)
     for unit in [*game_state.player_1_units, *game_state.player_2_units]:
         unit.has_fought = False
+    game_state.counteroffensive_unit_id = None
+    game_state.fight_last_unit_team = None
     units = [*game_state.player_1_units, *game_state.player_2_units]
     game_state.fight_pile_in_unit_ids = [
         unit.instance_id
@@ -2859,10 +2909,13 @@ def score_engine_primary(request: EngineEndTurnRequest):
             detail="Primary objectives can only be scored at the end of the Command phase.",
         )
     game_state = build_engine_game_state(request.model_dump())
+    battle_shock_results = (
+        resolve_battle_shock_tests(game_state) if game_state.battle_shock_pending_unit_ids else []
+    )
     calculate_primary_score(game_state, request.active_player)
     game_state.phase = "Movement"
     game_state.teleport_assault_available = False
-    return asdict(game_state)
+    return {"game_state": asdict(game_state), "battle_shock_results": battle_shock_results}
 
 
 def activate_engine_fight_unit(request: EngineFightActivationRequest):
@@ -2939,9 +2992,14 @@ def end_engine_turn(request: EngineEndTurnRequest):
     # apply to this Command phase's tests.
     game_state.synaptic_imperative = None
     game_state.aura_log = get_active_auras(game_state, next_active_player, "Command")
-    for unit in incoming_units:
-        if check_battle_shock(unit):
-            award_pain_token(game_state, unit)
+    # Battle-shock step: tests wait for the incoming player, who may use INSANE
+    # BRAVERY (15.04) before rolling. Scoring resolves any tests left untaken.
+    queue_battle_shock_tests(game_state, next_active_player)
+    for unit in [*game_state.player_1_units, *game_state.player_2_units]:
+        if EPIC_CHALLENGE_BUFF in unit.turn_buffs:
+            unit.turn_buffs.remove(EPIC_CHALLENGE_BUFF)
+    game_state.counteroffensive_unit_id = None
+    game_state.fight_last_unit_team = None
     outgoing_units = (
         game_state.player_1_units
         if request.active_player == 1
@@ -3214,6 +3272,7 @@ def shoot_engine_attack(request: EngineShootRequest):
             terrain_list=terrain,
             kata_stance=request.kata_stance,
             doctrina_imperative=request.doctrina_imperative,
+            target_smokescreen=request.target_smokescreen,
         )
         attacker.has_shot = True
         result["has_shot"] = attacker.has_shot
@@ -3664,6 +3723,11 @@ def resolve_engine_charge(request: EngineChargeRequest):
     )
     if attacker is None or target is None:
         raise HTTPException(status_code=404, detail="Charging or target unit was not found.")
+    if stratagem_used_this_phase(game_state, "heroic-intervention"):
+        raise HTTPException(
+            status_code=409,
+            detail="Heroic Intervention is used at the end of the Charge phase; no more charges can be made.",
+        )
     if request.fate_die is not None and (
         request.active_player not in (game_state.fate_dice_player, game_state.miracle_dice_player)
         or (
@@ -3742,139 +3806,17 @@ def resolve_engine_charge(request: EngineChargeRequest):
         "overwatch_prompt": False,
         "overwatch_result": None,
         "charge_result": charge_result,
+        # HEROIC INTERVENTION (15.11): the defender's units that could intervene
+        # at the end of this Charge phase, if they have the CP.
         "heroic_intervention_candidates": [
-            {
-                "instance_id": character.instance_id,
-                "name": character.name,
-            }
-            for character in (
-                get_heroic_intervention_candidates(game_state, target, attacker)
-                if charge_result["success"]
+            {"instance_id": unit.instance_id, "name": unit.name}
+            for unit in (
+                heroic_intervention_candidates(game_state, 3 - request.active_player)
+                if (game_state.player_1_cp if request.active_player == 2 else game_state.player_2_cp) >= 1
                 else []
             )
         ],
         "game_state": asdict(game_state),
-    }
-
-
-def resolve_engine_heroic_intervention(
-    request: EngineHeroicInterventionRequest,
-):
-    if request.phase != "Charge":
-        raise HTTPException(
-            status_code=409,
-            detail="Heroic Intervention can only be resolved during the Charge phase.",
-        )
-    game_state = build_engine_game_state(request.model_dump(
-        exclude={"charged_unit_id", "charging_unit_id", "character_id"}
-    ))
-    units = [*game_state.player_1_units, *game_state.player_2_units]
-    charged_unit = next(
-        (unit for unit in units if unit.instance_id == request.charged_unit_id),
-        None,
-    )
-    charging_unit = next(
-        (unit for unit in units if unit.instance_id == request.charging_unit_id),
-        None,
-    )
-    character = next(
-        (unit for unit in units if unit.instance_id == request.character_id),
-        None,
-    )
-    if charged_unit is None or charging_unit is None or character is None:
-        raise HTTPException(status_code=404, detail="A Heroic Intervention unit was not found.")
-    if (
-        charging_unit.team != request.active_player
-        or charged_unit.team == charging_unit.team
-        or not charging_unit.has_charged
-        or charging_unit.current_wounds <= 0
-        or charged_unit.current_wounds <= 0
-        or not charging_unit.is_deployed
-        or not charged_unit.is_deployed
-    ):
-        raise HTTPException(status_code=422, detail="Invalid Heroic Intervention charge.")
-    defender_cp = (
-        game_state.player_1_cp if character.team == 1 else game_state.player_2_cp
-    )
-    if defender_cp < 1:
-        raise HTTPException(
-            status_code=409,
-            detail="The defending player has no CP for Heroic Intervention.",
-        )
-    try:
-        apply_heroic_intervention(
-            game_state,
-            character,
-            charged_unit,
-            charging_unit,
-        )
-    except ValueError as error:
-        raise HTTPException(status_code=422, detail=str(error)) from error
-    return asdict(game_state)
-
-
-def resolve_engine_grenade(request: EngineGrenadeRequest):
-    if request.phase != "Shooting":
-        raise HTTPException(
-            status_code=409,
-            detail="Grenades can only be used during the Shooting phase.",
-        )
-    game_state = build_engine_game_state(
-        request.model_dump(exclude={"attacker_id", "target_id"})
-    )
-    units = [*game_state.player_1_units, *game_state.player_2_units]
-    attacker = next(
-        (unit for unit in units if unit.instance_id == request.attacker_id),
-        None,
-    )
-    target = next(
-        (unit for unit in units if unit.instance_id == request.target_id),
-        None,
-    )
-    if attacker is None or target is None:
-        raise HTTPException(status_code=404, detail="A Grenade unit was not found.")
-    if attacker.is_battle_shocked:
-        raise HTTPException(
-            status_code=409,
-            detail="Battle-shocked units cannot use Stratagems.",
-        )
-    if (
-        attacker.team != request.active_player
-        or target.team == attacker.team
-        or not attacker.is_deployed
-        or not target.is_deployed
-        or attacker.is_embarked
-        or target.is_embarked
-    ):
-        raise HTTPException(status_code=422, detail="Invalid Grenade attacker or target.")
-    if within_engagement_range(attacker, target):
-        raise HTTPException(
-            status_code=422,
-            detail="Grenades cannot target a unit within Engagement Range of the throwing unit.",
-        )
-    if get_closest_model_distance(attacker, target) > 8:
-        raise HTTPException(
-            status_code=422,
-            detail="The target unit is outside Grenade range (8 inches).",
-        )
-    if attacker.team == 1:
-        if game_state.player_1_cp < 1:
-            raise HTTPException(status_code=409, detail="The attacking player has no CP for Grenades.")
-        game_state.player_1_cp -= 1
-    else:
-        if game_state.player_2_cp < 1:
-            raise HTTPException(status_code=409, detail="The attacking player has no CP for Grenades.")
-        game_state.player_2_cp -= 1
-
-    try:
-        grenade_result = resolve_grenade_stratagem(attacker, target)
-    except ValueError as error:
-        raise HTTPException(status_code=422, detail=str(error)) from error
-    if target.current_wounds <= 0:
-        resolve_destruction_triggers(game_state, target, attacker.instance_id)
-    return {
-        "game_state": asdict(game_state),
-        "grenade_result": grenade_result,
     }
 
 
@@ -4089,6 +4031,7 @@ def authenticated_engine_action(
             "passenger_id",
             "destroyer_id",
             "character_id",
+            "insane_bravery_unit_id",
         )
         actor_ids = [
             request.action_data[field]
@@ -4681,6 +4624,7 @@ def build_shoot_request(session: GameSession, action: ShootActionData) -> tuple[
         "target_is_attached_leader": target.get("is_attached_leader", False),
         "target_has_character_keyword": has_keyword(target, "CHARACTER"),
         "target_bodyguard_alive": bodyguard_alive,
+        "target_smokescreen": not is_melee and stratagem_targets_unit_this_phase(state, "smokescreen", target["instance_id"]),
         "attacker_x": attacker.get("x", 0.0),
         "attacker_y": attacker.get("y", 0.0),
         "target_x": target.get("x", 0.0),
@@ -4940,6 +4884,122 @@ def rotate_player_token(
     return {"game_id": game_id, "player_id": player_id, "player_token": new_token}
 
 
+def _stratagem_state_error(error: ValueError) -> HTTPException:
+    return HTTPException(status_code=409, detail=str(error))
+
+
+def _find_state_unit(game_state: GameState, unit_id: str | None, label: str = "Unit") -> BoardUnit:
+    unit = next(
+        (unit for unit in (*game_state.player_1_units, *game_state.player_2_units) if unit.instance_id == unit_id),
+        None,
+    )
+    if unit is None:
+        raise HTTPException(status_code=404, detail=f"{label} not found.")
+    return unit
+
+
+def stratagem_targets_unit_this_phase(state: dict[str, Any], stratagem_id: str, unit_id: str) -> bool:
+    """True if a Stratagem targeted this unit in the current phase of a stored state."""
+    key = stratagem_phase_key(state.get("turn", 1), state.get("active_player", 1), state.get("phase", ""))
+    return any(
+        entry.get("stratagem_id") == stratagem_id
+        and entry.get("unit_id") == unit_id
+        and stratagem_phase_key(entry.get("turn", 0), entry.get("active_player", 0), entry.get("phase", "")) == key
+        for entry in state.get("stratagems_used", [])
+    )
+
+
+def resolve_engine_heroic_intervention(request: EngineHeroicInterventionRequest):
+    """HEROIC INTERVENTION (15.11)."""
+    game_state = build_engine_game_state(request.model_dump(exclude={"unit_id", "target_id", "mode"}))
+    unit = _find_state_unit(game_state, request.unit_id, "Heroic Intervention unit")
+    target = _find_state_unit(game_state, request.target_id, "Charge target")
+    try:
+        result = use_heroic_intervention(game_state, unit, target, request.mode)
+    except ValueError as error:
+        raise _stratagem_state_error(error) from error
+    return {"game_state": asdict(game_state), "heroic_intervention_result": result}
+
+
+def resolve_engine_grenade(request: EngineGrenadeRequest):
+    """EXPLOSIVES (15.05). The Grenade stratagem is the same stratagem."""
+    game_state = build_engine_game_state(request.model_dump(exclude={"attacker_id", "target_id"}))
+    attacker = _find_state_unit(game_state, request.attacker_id, "Explosives unit")
+    target = _find_state_unit(game_state, request.target_id, "Explosives target")
+    try:
+        result = use_explosives(game_state, attacker, target)
+    except ValueError as error:
+        raise _stratagem_state_error(error) from error
+    return {"game_state": asdict(game_state), "grenade_result": result}
+
+
+def use_engine_smokescreen(request: EngineStratagemUnitRequest):
+    game_state = build_engine_game_state(request.model_dump(exclude={"unit_id"}))
+    unit = _find_state_unit(game_state, request.unit_id)
+    try:
+        use_smokescreen(game_state, unit)
+    except ValueError as error:
+        raise _stratagem_state_error(error) from error
+    return asdict(game_state)
+
+
+def use_engine_epic_challenge(request: EngineStratagemUnitRequest):
+    game_state = build_engine_game_state(request.model_dump(exclude={"unit_id"}))
+    unit = _find_state_unit(game_state, request.unit_id)
+    try:
+        use_epic_challenge(game_state, unit)
+    except ValueError as error:
+        raise _stratagem_state_error(error) from error
+    return asdict(game_state)
+
+
+def use_engine_counteroffensive(request: EngineStratagemUnitRequest):
+    game_state = build_engine_game_state(request.model_dump(exclude={"unit_id"}))
+    unit = _find_state_unit(game_state, request.unit_id)
+    try:
+        use_counteroffensive(game_state, unit)
+    except ValueError as error:
+        raise _stratagem_state_error(error) from error
+    return asdict(game_state)
+
+
+def use_engine_crushing_impact(request: EngineStratagemTargetRequest):
+    game_state = build_engine_game_state(request.model_dump(exclude={"unit_id", "target_id"}))
+    unit = _find_state_unit(game_state, request.unit_id)
+    target = _find_state_unit(game_state, request.target_id, "Target")
+    try:
+        result = use_crushing_impact(game_state, unit, target)
+    except ValueError as error:
+        raise _stratagem_state_error(error) from error
+    return {"game_state": asdict(game_state), "crushing_impact_result": result}
+
+
+def use_engine_rapid_ingress(request: EngineRapidIngressRequest):
+    game_state = build_engine_game_state(request.model_dump(exclude={"unit_id", "x", "y"}))
+    unit = _find_state_unit(game_state, request.unit_id)
+    try:
+        use_rapid_ingress(game_state, unit, request.x, request.y)
+    except ValueError as error:
+        raise _stratagem_state_error(error) from error
+    return asdict(game_state)
+
+
+def resolve_engine_battle_shock_tests(request: EngineBattleShockRequest):
+    """Battle-shock step of the Command phase, with optional INSANE BRAVERY (15.04)."""
+    if request.phase != "Command":
+        raise HTTPException(status_code=409, detail="Battle-shock tests are taken in the Command phase.")
+    game_state = build_engine_game_state(request.model_dump(exclude={"insane_bravery_unit_id"}))
+    if request.insane_bravery_unit_id is not None:
+        unit = _find_state_unit(game_state, request.insane_bravery_unit_id)
+        if unit.team != game_state.active_player:
+            raise HTTPException(status_code=409, detail="Insane Bravery targets one of your own units.")
+    try:
+        results = resolve_battle_shock_tests(game_state, request.insane_bravery_unit_id)
+    except ValueError as error:
+        raise _stratagem_state_error(error) from error
+    return {"game_state": asdict(game_state), "battle_shock_results": results}
+
+
 SIMPLE_STATE_ACTIONS: dict[str, tuple[type[BaseModel], Callable[[Any], Any]]] = {
     "deploy-unit": (EngineDeployUnitRequest, deploy_engine_unit),
     "fight-move": (EngineFightMoveRequest, move_engine_fight_unit),
@@ -4958,6 +5018,13 @@ SIMPLE_STATE_ACTIONS: dict[str, tuple[type[BaseModel], Callable[[Any], Any]]] = 
     "spend-fate-die": (EngineSpendFateDieRequest, spend_engine_fate_die),
     "spend-blood-tithe": (EngineSpendBloodTitheRequest, spend_engine_blood_tithe),
     "grenade": (EngineGrenadeRequest, resolve_engine_grenade),
+    "explosives": (EngineGrenadeRequest, resolve_engine_grenade),
+    "smokescreen": (EngineStratagemUnitRequest, use_engine_smokescreen),
+    "epic-challenge": (EngineStratagemUnitRequest, use_engine_epic_challenge),
+    "counteroffensive": (EngineStratagemUnitRequest, use_engine_counteroffensive),
+    "crushing-impact": (EngineStratagemTargetRequest, use_engine_crushing_impact),
+    "rapid-ingress": (EngineRapidIngressRequest, use_engine_rapid_ingress),
+    "battle-shock-tests": (EngineBattleShockRequest, resolve_engine_battle_shock_tests),
 }
 
 
@@ -5573,16 +5640,12 @@ def engine_heroic_intervention(request: EngineActionRequest = Depends(authentica
     session = get_session(request.game_id)
     with session.lock:
         begin_action(session, request)
-        charging_unit_id = request.action_data.get("charging_unit_id")
-        if charging_unit_id in session.heroic_interventions:
-            raise HTTPException(status_code=409, detail="A Heroic Intervention was already made against this charge.")
         state, extras = run_state_action(
             session,
             EngineHeroicInterventionRequest,
             resolve_engine_heroic_intervention,
             request.action_data,
         )
-        session.heroic_interventions.add(str(charging_unit_id))
         return respond(session, state, extras, player_id=request.player_id)
 
 
@@ -5666,6 +5729,24 @@ def engine_combat_reroll(request: EngineActionRequest = Depends(authenticated_en
         cp_field = f"player_{rerolling_player}_cp"
         if int(session.state.get(cp_field, 0)) < 1:
             raise HTTPException(status_code=409, detail="The player using Command Re-roll has no CP.")
+        stratagem_unit = find_unit(session.state, stratagem_unit_id)
+        stratagem_log = list(session.state.get("stratagems_used", []))
+        try:
+            # Core rules 15.01: once per phase per player, one Stratagem per unit per phase.
+            record_stratagem_use(
+                stratagem_log,
+                player=rerolling_player,
+                stratagem_id="command-re-roll",
+                turn=int(session.state.get("turn", 1)),
+                active_player=int(session.state.get("active_player", 1)),
+                phase=str(session.state.get("phase", "")),
+                cp_available=int(session.state.get(cp_field, 0)),
+                unit_id=stratagem_unit_id,
+                unit_name=str(stratagem_unit.get("name", "")),
+                unit_battle_shocked=bool(stratagem_unit.get("is_battle_shocked")),
+            )
+        except ValueError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
         rolls_field = f"{action.stage}_rolls"
         results_field = f"{action.stage}_results"
         # Command Re-roll (15.02) re-rolls ONE die. roll_index counts across every
@@ -5704,6 +5785,7 @@ def engine_combat_reroll(request: EngineActionRequest = Depends(authenticated_en
             reroll_owner_die,
         )
         session.state[cp_field] = int(session.state[cp_field]) - 1
+        session.state["stratagems_used"] = stratagem_log
         pending.rerolled_stages.add(action.stage)
         return respond(
             session,

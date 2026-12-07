@@ -879,15 +879,10 @@ class TestMovementOverwatch:
         assert result["game_state"]["phase"] == "Shooting"
         assert result["game_state"]["player_2_cp"] == 1
 
-    def test_a_unit_that_remained_stationary_does_not_trigger_overwatch(self):
-        stationary = make_unit(
-            "stationary",
-            1,
-            x=20,
-            has_moved=True,
-            remained_stationary=True,
-        )
-        shooter = make_unit("shooter", 2, x=12)
+    def test_no_overwatch_prompt_without_an_enemy_unit_within_24_inches(self):
+        # 15.09 snap shooting: only a visible enemy unit within 24" can be targeted.
+        stationary = make_unit("far-away", 1, x=60, has_moved=True)
+        shooter = make_unit("shooter", 2, x=12, weapons=[GUN])
         game_id = new_game(
             [stationary],
             [shooter],

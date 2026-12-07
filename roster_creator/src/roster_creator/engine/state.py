@@ -857,6 +857,15 @@ class GameState:
     winner: str | None = None
     aura_log: list[dict[str, Any]] = field(default_factory=list)
     cult_ambush_log: list[dict[str, Any]] = field(default_factory=list)
+    # Core rules 15.01: every Stratagem used, keyed by phase, for the once-per-phase,
+    # one-per-unit-per-phase and once-per-battle restrictions.
+    stratagems_used: list[dict[str, Any]] = field(default_factory=list)
+    # Units that must take a Battle-shock test in this Command phase (08, 15.04).
+    battle_shock_pending_unit_ids: list[str] = field(default_factory=list)
+    # Counteroffensive (15.12): the unit that must be selected to fight next.
+    counteroffensive_unit_id: str | None = None
+    # Team of the unit whose fight was resolved most recently this Fight phase.
+    fight_last_unit_team: int | None = None
 
     def get_attached_leader(self, bodyguard_id: str) -> BoardUnit | None:
         return next(
@@ -1676,73 +1685,6 @@ def resolve_charge(
     }
 
 
-def get_heroic_intervention_candidates(
-    game_state: GameState,
-    charged_unit: BoardUnit,
-    charging_unit: BoardUnit | None = None,
-) -> list[BoardUnit]:
-    defender_cp = (
-        game_state.player_1_cp if charged_unit.team == 1 else game_state.player_2_cp
-    )
-    if defender_cp < 1:
-        return []
-
-    defending_units = (
-        game_state.player_1_units
-        if charged_unit.team == 1
-        else game_state.player_2_units
-    )
-    return [
-        unit
-        for unit in defending_units
-        if unit.current_wounds > 0
-        and unit.is_deployed
-        and not unit.is_embarked
-        and not unit.is_battle_shocked
-        and any("CHARACTER" in keyword.upper() for keyword in unit.keywords)
-        and get_closest_model_distance(unit, charging_unit or charged_unit) <= 6
-        and (charging_unit is None or not within_engagement_range(unit, charging_unit))
-    ]
-
-
-def apply_heroic_intervention(
-    game_state: GameState,
-    character: BoardUnit,
-    charged_unit: BoardUnit,
-    charging_unit: BoardUnit,
-) -> None:
-    if character.team != charged_unit.team or character.team == charging_unit.team:
-        raise ValueError("Heroic Intervention must be made by the defending player.")
-    if not within_engagement_range(charged_unit, charging_unit):
-        raise ValueError("The charged unit is not within Engagement Range.")
-    if character not in get_heroic_intervention_candidates(
-        game_state,
-        charged_unit,
-        charging_unit,
-    ):
-        raise ValueError("This Character is not eligible for Heroic Intervention.")
-
-    dx = charged_unit.x - charging_unit.x
-    dy = charged_unit.y - charging_unit.y
-    separation = math.hypot(dx, dy)
-    if separation == 0:
-        dx, dy, separation = 1, 0, 1
-    destination_x = charging_unit.x + dx / separation * 2
-    destination_y = charging_unit.y + dy / separation * 2
-    translate_unit_models(
-        character,
-        destination_x - character.x,
-        destination_y - character.y,
-    )
-    character.has_charged = True
-    character.is_in_melee = True
-    charging_unit.is_in_melee = True
-    if character.team == 1:
-        game_state.player_1_cp -= 1
-    else:
-        game_state.player_2_cp -= 1
-
-
 def refresh_fight_activations(
     game_state: GameState,
     preferred_player: int | None = None,
@@ -1767,6 +1709,17 @@ def refresh_fight_activations(
         unit.is_in_melee = engaged
         if engaged and not unit.has_fought:
             engaged_units.append(unit)
+
+    # COUNTEROFFENSIVE (15.12): that unit has Fights First and must fight next.
+    counteroffensive = next(
+        (unit for unit in engaged_units if unit.instance_id == game_state.counteroffensive_unit_id),
+        None,
+    )
+    if counteroffensive is not None:
+        game_state.fight_available_unit_ids = [counteroffensive.instance_id]
+        game_state.fight_active_player = counteroffensive.team
+        return
+    game_state.counteroffensive_unit_id = None
 
     fights_first_units = [unit for unit in engaged_units if unit.has_charged]
     selectable_units = fights_first_units or engaged_units
@@ -1798,6 +1751,9 @@ def complete_fight_activation(game_state: GameState, unit_id: str) -> None:
         raise ValueError("Select an eligible unit for the active fight player.")
 
     unit.has_fought = True
+    game_state.fight_last_unit_team = unit.team
+    if game_state.counteroffensive_unit_id == unit.instance_id:
+        game_state.counteroffensive_unit_id = None
     refresh_fight_activations(game_state, preferred_player=3 - unit.team)
 
 
@@ -1850,6 +1806,419 @@ def check_battle_shock(unit: BoardUnit) -> bool:
     test_result = random.randint(1, 6) + random.randint(1, 6) + shadow_bonus
     set_battle_shocked(unit, test_result < leadership)
     return unit.is_battle_shocked
+
+
+# ───────────────────────── Core Stratagems (11e core rules 15) ─────────────────────────
+
+CORE_STRATAGEMS: dict[str, tuple[str, int]] = {
+    "command-re-roll": ("Command Re-roll", 1),
+    "epic-challenge": ("Epic Challenge", 1),
+    "insane-bravery": ("Insane Bravery", 1),
+    "explosives": ("Explosives", 1),
+    "crushing-impact": ("Crushing Impact", 1),
+    "rapid-ingress": ("Rapid Ingress", 1),
+    "fire-overwatch": ("Fire Overwatch", 1),
+    "smokescreen": ("Smokescreen", 1),
+    "heroic-intervention": ("Heroic Intervention", 1),
+    "counteroffensive": ("Counteroffensive", 2),
+}
+ONCE_PER_BATTLE_STRATAGEMS = frozenset({"insane-bravery"})
+EPIC_CHALLENGE_BUFF = "epic-challenge"
+HEROIC_INTERVENTION_MODES = {"leap-to-defend": 0, "into-the-fray": 1}   # extra CP
+
+
+def stratagem_phase_key(turn: int, active_player: int, phase: str) -> tuple[int, int, str]:
+    # "Overwatch" is the engine's end-of-Movement-phase step.
+    return int(turn), int(active_player), "Movement" if phase == "Overwatch" else str(phase)
+
+
+def record_stratagem_use(
+    log: list[dict[str, Any]],
+    *,
+    player: int,
+    stratagem_id: str,
+    turn: int,
+    active_player: int,
+    phase: str,
+    cp_available: int,
+    unit_id: str | None = None,
+    unit_name: str = "",
+    unit_battle_shocked: bool = False,
+    extra_cost: int = 0,
+) -> int:
+    """Check core rules 15.01 for one Stratagem use and record it. Returns the CP cost.
+
+    - Each player cannot use the same Stratagem more than once in the same phase.
+    - Each player cannot target the same unit with more than one Stratagem in a phase.
+    - A battle-shocked unit cannot be targeted by its controlling player's Stratagems.
+    - Once-per-battle Stratagems (Insane Bravery) can only be used once per battle.
+    """
+    name, base_cost = CORE_STRATAGEMS[stratagem_id]
+    cost = base_cost + extra_cost
+    key = stratagem_phase_key(turn, active_player, phase)
+    for entry in log:
+        if int(entry.get("player", 0)) != player:
+            continue
+        if stratagem_id in ONCE_PER_BATTLE_STRATAGEMS and entry.get("stratagem_id") == stratagem_id:
+            raise ValueError(f"{name} can only be used once per battle.")
+        same_phase = stratagem_phase_key(
+            entry.get("turn", 0), entry.get("active_player", 0), entry.get("phase", "")
+        ) == key
+        if not same_phase:
+            continue
+        if entry.get("stratagem_id") == stratagem_id:
+            raise ValueError(f"{name} has already been used this phase.")
+        if unit_id is not None and entry.get("unit_id") == unit_id:
+            raise ValueError(f"{unit_name or 'That unit'} has already been targeted by a Stratagem this phase.")
+    if unit_battle_shocked:
+        raise ValueError("Battle-shocked units cannot be targeted by Stratagems.")
+    if cp_available < cost:
+        raise ValueError(f"{name} costs {cost} CP.")
+    log.append({
+        "player": player,
+        "stratagem_id": stratagem_id,
+        "name": name,
+        "cost": cost,
+        "unit_id": unit_id,
+        "turn": key[0],
+        "active_player": key[1],
+        "phase": key[2],
+    })
+    return cost
+
+
+def use_stratagem(
+    game_state: GameState,
+    player: int,
+    stratagem_id: str,
+    unit: BoardUnit | None = None,
+    extra_cost: int = 0,
+) -> int:
+    """Validate, record and pay for a Stratagem on a GameState (15.01)."""
+    cost = record_stratagem_use(
+        game_state.stratagems_used,
+        player=player,
+        stratagem_id=stratagem_id,
+        turn=game_state.turn,
+        active_player=game_state.active_player,
+        phase=game_state.phase,
+        cp_available=game_state.player_1_cp if player == 1 else game_state.player_2_cp,
+        unit_id=unit.instance_id if unit is not None else None,
+        unit_name=unit.name if unit is not None else "",
+        unit_battle_shocked=unit.is_battle_shocked if unit is not None else False,
+        extra_cost=extra_cost,
+    )
+    if player == 1:
+        game_state.player_1_cp -= cost
+    else:
+        game_state.player_2_cp -= cost
+    return cost
+
+
+def stratagem_active_on(game_state: GameState, stratagem_id: str, unit_id: str) -> bool:
+    """True if the Stratagem targeted this unit in the current phase."""
+    key = stratagem_phase_key(game_state.turn, game_state.active_player, game_state.phase)
+    return any(
+        entry.get("stratagem_id") == stratagem_id
+        and entry.get("unit_id") == unit_id
+        and stratagem_phase_key(entry.get("turn", 0), entry.get("active_player", 0), entry.get("phase", "")) == key
+        for entry in game_state.stratagems_used
+    )
+
+
+def stratagem_used_this_phase(game_state: GameState, stratagem_id: str) -> bool:
+    key = stratagem_phase_key(game_state.turn, game_state.active_player, game_state.phase)
+    return any(
+        entry.get("stratagem_id") == stratagem_id
+        and stratagem_phase_key(entry.get("turn", 0), entry.get("active_player", 0), entry.get("phase", "")) == key
+        for entry in game_state.stratagems_used
+    )
+
+
+def unit_has_keyword(unit: BoardUnit, *keywords: str) -> bool:
+    wanted = {keyword.casefold() for keyword in keywords}
+    return any(str(keyword).strip().casefold() in wanted for keyword in unit.keywords)
+
+
+def _all_units(game_state: GameState) -> list[BoardUnit]:
+    return [*game_state.player_1_units, *game_state.player_2_units]
+
+
+def _on_battlefield(unit: BoardUnit) -> bool:
+    return (
+        unit.current_wounds > 0
+        and unit.is_deployed
+        and not unit.is_in_reserves
+        and not unit.is_embarked
+    )
+
+
+def unit_is_engaged(game_state: GameState, unit: BoardUnit) -> bool:
+    return any(
+        other.team != unit.team and _on_battlefield(other) and within_engagement_range(unit, other)
+        for other in _all_units(game_state)
+    )
+
+
+def needs_battle_shock_test(unit: BoardUnit) -> bool:
+    """Below Half-strength units on the battlefield take a Battle-shock test (08.03)."""
+    if unit.current_wounds <= 0 or unit.max_wounds <= 0:
+        return False
+    return get_model_count(unit) * 2 < max(1, unit.max_models)
+
+
+def queue_battle_shock_tests(game_state: GameState, player: int) -> None:
+    """Start of a Command phase: battle-shock from the last turn ends, and every
+    Below Half-strength unit waits for its test so Insane Bravery can be used first."""
+    units = game_state.player_1_units if player == 1 else game_state.player_2_units
+    game_state.battle_shock_pending_unit_ids = []
+    for unit in units:
+        set_battle_shocked(unit, False)
+        if needs_battle_shock_test(unit):
+            game_state.battle_shock_pending_unit_ids.append(unit.instance_id)
+
+
+def resolve_battle_shock_tests(
+    game_state: GameState,
+    insane_bravery_unit_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Battle-shock step (08.03) with optional INSANE BRAVERY (15.04): that unit's
+    roll is automatically successful. Returns one result per tested unit."""
+    pending = list(game_state.battle_shock_pending_unit_ids)
+    if insane_bravery_unit_id is not None and insane_bravery_unit_id not in pending:
+        raise ValueError("Insane Bravery can only target a unit that is about to take a Battle-shock test.")
+    units = {unit.instance_id: unit for unit in _all_units(game_state)}
+    results: list[dict[str, Any]] = []
+    if insane_bravery_unit_id is not None:
+        brave = units[insane_bravery_unit_id]
+        use_stratagem(game_state, brave.team, "insane-bravery", brave)
+    for unit_id in pending:
+        unit = units.get(unit_id)
+        if unit is None:
+            continue
+        if unit_id == insane_bravery_unit_id:
+            set_battle_shocked(unit, False)
+            results.append({"unit_id": unit_id, "name": unit.name, "battle_shocked": False, "insane_bravery": True})
+            continue
+        shocked = check_battle_shock(unit)
+        if shocked:
+            award_pain_token(game_state, unit)
+        results.append({"unit_id": unit_id, "name": unit.name, "battle_shocked": shocked, "insane_bravery": False})
+    game_state.battle_shock_pending_unit_ids = []
+    return results
+
+
+def use_smokescreen(game_state: GameState, unit: BoardUnit) -> None:
+    """SMOKESCREEN (15.10): start of the opponent's Shooting phase, one SMOKE unit."""
+    if game_state.phase != "Shooting" or unit.team == game_state.active_player:
+        raise ValueError("Smokescreen is used at the start of your opponent's Shooting phase.")
+    if any(other.has_shot for other in _all_units(game_state) if other.team == game_state.active_player):
+        raise ValueError("Smokescreen must be used at the start of the Shooting phase, before any unit shoots.")
+    if not unit_has_keyword(unit, "SMOKE"):
+        raise ValueError("Smokescreen can only target a SMOKE unit.")
+    if not _on_battlefield(unit):
+        raise ValueError("Smokescreen can only target a unit on the battlefield.")
+    use_stratagem(game_state, unit.team, "smokescreen", unit)
+
+
+def has_smokescreen(game_state: GameState, unit_id: str) -> bool:
+    return game_state.phase == "Shooting" and stratagem_active_on(game_state, "smokescreen", unit_id)
+
+
+def use_explosives(game_state: GameState, attacker: BoardUnit, target: BoardUnit) -> dict[str, Any]:
+    """EXPLOSIVES (15.05; the Grenade stratagem is the same stratagem)."""
+    if game_state.phase != "Shooting" or attacker.team != game_state.active_player:
+        raise ValueError("Explosives can only be used in your Shooting phase.")
+    if not unit_has_keyword(attacker, "EXPLOSIVES", "GRENADES"):
+        raise ValueError("Explosives can only target an EXPLOSIVES or GRENADES unit.")
+    if not _on_battlefield(attacker) or not _on_battlefield(target) or target.team == attacker.team:
+        raise ValueError("Choose one of your units on the battlefield and an enemy unit.")
+    if attacker.has_shot:
+        raise ValueError("That unit is not eligible to shoot (it has already shot).")
+    if attacker.has_advanced:
+        raise ValueError("Explosives cannot be used by a unit that made an Advance move this turn.")
+    if unit_is_engaged(game_state, attacker):
+        raise ValueError("Explosives must be used by an unengaged unit.")
+    if unit_is_engaged(game_state, target):
+        raise ValueError("Explosives must target an unengaged enemy unit.")
+    if get_closest_model_distance(attacker, target) > 8:
+        raise ValueError("The target unit is not within 8\" of the throwing model.")
+    if not check_line_of_sight(attacker, target, game_state.terrain):
+        raise ValueError("The target unit is not visible to the throwing model.")
+    use_stratagem(game_state, attacker.team, "explosives", attacker)
+    result = resolve_grenade_stratagem(attacker, target)
+    attacker.has_shot = True
+    if target.current_wounds <= 0:
+        resolve_destruction_triggers(game_state, target, attacker.instance_id)
+    return result
+
+
+def use_crushing_impact(
+    game_state: GameState,
+    unit: BoardUnit,
+    target: BoardUnit,
+) -> dict[str, Any]:
+    """CRUSHING IMPACT (15.06; the Tank Shock stratagem is the same stratagem)."""
+    if game_state.phase != "Charge" or unit.team != game_state.active_player:
+        raise ValueError("Crushing Impact is used in your Charge phase.")
+    if not unit_has_keyword(unit, "MONSTER", "VEHICLE"):
+        raise ValueError("Crushing Impact can only target a MONSTER or VEHICLE unit.")
+    if not unit.has_charged:
+        raise ValueError("Crushing Impact is used just after the unit ends a charge move.")
+    if target.team == unit.team or not _on_battlefield(target) or not within_engagement_range(unit, target):
+        raise ValueError("Select an enemy unit engaged with your unit.")
+    use_stratagem(game_state, unit.team, "crushing-impact", unit)
+    rolls = [random.randint(1, 6) for _ in range(max(1, unit.toughness))]
+    self_mortals = min(6, sum(roll == 1 for roll in rolls))
+    enemy_mortals = min(6, sum(roll >= 5 for roll in rolls))
+    enemy_result = calculate_mortal_wounds(target, enemy_mortals)
+    self_result = calculate_mortal_wounds(unit, self_mortals)
+    if target.current_wounds <= 0:
+        resolve_destruction_triggers(game_state, target, unit.instance_id)
+    if unit.current_wounds <= 0:
+        resolve_destruction_triggers(game_state, unit, target.instance_id)
+    return {
+        "rolls": rolls,
+        "enemy_mortal_wounds": enemy_mortals,
+        "enemy_damage": enemy_result["damage"],
+        "self_mortal_wounds": self_mortals,
+        "self_damage": self_result["damage"],
+        "target_current_wounds": target.current_wounds,
+        "unit_current_wounds": unit.current_wounds,
+    }
+
+
+def use_epic_challenge(game_state: GameState, unit: BoardUnit) -> None:
+    """EPIC CHALLENGE (15.03): just after a CHARACTER unit is selected to fight, one
+    CHARACTER model's melee weapons gain [PRECISION] until the end of the phase."""
+    if game_state.phase != "Fight":
+        raise ValueError("Epic Challenge is used in the Fight phase.")
+    if not unit_has_keyword(unit, "CHARACTER"):
+        raise ValueError("Epic Challenge can only target a CHARACTER unit.")
+    if unit.instance_id not in game_state.fight_available_unit_ids or unit.team != game_state.fight_active_player:
+        raise ValueError("Epic Challenge is used just after the CHARACTER unit is selected to fight.")
+    use_stratagem(game_state, unit.team, "epic-challenge", unit)
+    if EPIC_CHALLENGE_BUFF not in unit.turn_buffs:
+        unit.turn_buffs.append(EPIC_CHALLENGE_BUFF)
+
+
+def use_counteroffensive(game_state: GameState, unit: BoardUnit) -> None:
+    """COUNTEROFFENSIVE (15.12): Fight step of the opponent's Fight phase, just after an
+    enemy unit resolved its attacks: the unit gains Fights First and fights next."""
+    if game_state.phase != "Fight" or unit.team == game_state.active_player:
+        raise ValueError("Counteroffensive is used in your opponent's Fight phase.")
+    if game_state.fight_pile_in_player is not None:
+        raise ValueError("Counteroffensive is used in the Fight step, after Pile-In moves.")
+    if game_state.fight_last_unit_team != 3 - unit.team:
+        raise ValueError("Counteroffensive is used just after an enemy unit has resolved its attacks.")
+    if unit.has_fought or not _on_battlefield(unit) or not (unit_is_engaged(game_state, unit) or unit.has_charged):
+        raise ValueError("Counteroffensive must target a unit that is eligible to fight.")
+    use_stratagem(game_state, unit.team, "counteroffensive", unit)
+    game_state.counteroffensive_unit_id = unit.instance_id
+    refresh_fight_activations(game_state, preferred_player=unit.team)
+
+
+def heroic_intervention_candidates(game_state: GameState, player: int) -> list[BoardUnit]:
+    """Units that may be targeted by HEROIC INTERVENTION (15.11)."""
+    units = game_state.player_1_units if player == 1 else game_state.player_2_units
+    enemies = [unit for unit in _all_units(game_state) if unit.team != player and _on_battlefield(unit)]
+    return [
+        unit
+        for unit in units
+        if _on_battlefield(unit)
+        and not unit.is_battle_shocked
+        and not unit_is_engaged(game_state, unit)
+        and (not unit_has_keyword(unit, "VEHICLE") or unit_has_keyword(unit, "CHARACTER", "WALKER"))
+        and any(get_closest_model_distance(unit, enemy) <= 12 for enemy in enemies)
+    ]
+
+
+def use_heroic_intervention(
+    game_state: GameState,
+    unit: BoardUnit,
+    target: BoardUnit,
+    mode: str,
+    dice_rolls: list[int] | None = None,
+) -> dict[str, Any]:
+    """HEROIC INTERVENTION (15.11): end of the opponent's Charge phase, the unit
+    resolves a charge in one of two modes (Into the Fray costs +1CP)."""
+    if mode not in HEROIC_INTERVENTION_MODES:
+        raise ValueError("Choose Leap to Defend or Into the Fray.")
+    if game_state.phase != "Charge" or unit.team == game_state.active_player:
+        raise ValueError("Heroic Intervention is used at the end of your opponent's Charge phase.")
+    if unit not in heroic_intervention_candidates(game_state, unit.team):
+        raise ValueError(
+            "Heroic Intervention needs an unengaged unit within 12\" of an enemy unit "
+            "(VEHICLE units only if they are CHARACTER or WALKER units)."
+        )
+    if target.team == unit.team or not _on_battlefield(target):
+        raise ValueError("Select an enemy unit as the charge target.")
+    if mode == "leap-to-defend" and not target.has_charged:
+        raise ValueError("Leap to Defend can only target an enemy unit that made a charge move this phase.")
+    distance = get_closest_model_distance(unit, target)
+    if mode == "into-the-fray" and distance > 6:
+        raise ValueError("Into the Fray can only target an enemy unit within 6\".")
+    use_stratagem(game_state, unit.team, "heroic-intervention", unit, HEROIC_INTERVENTION_MODES[mode])
+    rolls = list(dice_rolls) if dice_rolls else [random.randint(1, 6), random.randint(1, 6)]
+    total = sum(rolls)
+    if mode == "into-the-fray":
+        total = min(total, 6)
+    success = total >= max(0, distance - ENGAGEMENT_RANGE_INCHES)
+    if success:
+        dx, dy = unit.x - target.x, unit.y - target.y
+        separation = math.hypot(dx, dy) or 1
+        translate_unit_models(
+            unit,
+            target.x + dx / separation * ENGAGEMENT_RANGE_INCHES - unit.x,
+            target.y + dy / separation * ENGAGEMENT_RANGE_INCHES - unit.y,
+        )
+        unit.has_charged = True
+        unit.is_in_melee = True
+        target.is_in_melee = True
+    return {"mode": mode, "rolls": rolls, "total": total, "success": success}
+
+
+INGRESS_SETUP_DISTANCE_PX = 60          # 6" from a battlefield edge (20.04)
+INGRESS_ENEMY_DISTANCE_PX = 80          # more than 8" from every enemy unit (20.04)
+BATTLEFIELD_WIDTH_PX = 900
+BATTLEFIELD_HEIGHT_PX = 660
+
+
+def use_rapid_ingress(game_state: GameState, unit: BoardUnit, x: float, y: float) -> None:
+    """RAPID INGRESS (15.07): end of the opponent's Movement phase, a unit in strategic
+    reserves makes an ingress move (20.04). Not in the first battle round."""
+    if game_state.phase not in ("Movement", "Overwatch") or unit.team == game_state.active_player:
+        raise ValueError("Rapid Ingress is used at the end of your opponent's Movement phase.")
+    if game_state.turn < 2:
+        raise ValueError("Rapid Ingress cannot be used during the first battle round.")
+    if not unit.is_in_reserves or unit.is_deployed or unit.current_wounds <= 0:
+        raise ValueError("Rapid Ingress can only target a unit in strategic reserves.")
+    if unit_has_keyword(unit, "AIRCRAFT"):
+        raise ValueError("Rapid Ingress cannot target AIRCRAFT units.")
+    # Same placement convention as reserve arrival: (x, y) in inches, unit centre at +4".
+    center_x, center_y = x * 10 + 40, y * 10 + 40
+    if not (0 <= center_x <= BATTLEFIELD_WIDTH_PX and 0 <= center_y <= BATTLEFIELD_HEIGHT_PX):
+        raise ValueError("The unit must be set up on the battlefield.")
+    edge_distance = min(center_x, BATTLEFIELD_WIDTH_PX - center_x, center_y, BATTLEFIELD_HEIGHT_PX - center_y)
+    if edge_distance > INGRESS_SETUP_DISTANCE_PX:
+        raise ValueError("An ingress move sets the unit up within 6\" of a battlefield edge.")
+    for enemy in _all_units(game_state):
+        if enemy.team == unit.team or not _on_battlefield(enemy):
+            continue
+        if math.hypot(center_x - (enemy.x * 10 + 40), center_y - (enemy.y * 10 + 40)) <= INGRESS_ENEMY_DISTANCE_PX:
+            raise ValueError("An ingress move sets the unit up more than 8\" from all enemy units.")
+    if game_state.turn < 3:
+        zones = get_deployment_zones(game_state.deployment_map)
+        enemy_zone = zones[0] if unit.team == 2 else zones[1]
+        if (
+            enemy_zone["x"] <= center_x <= enemy_zone["x"] + enemy_zone["width"]
+            and enemy_zone["y"] <= center_y <= enemy_zone["y"] + enemy_zone["height"]
+        ):
+            raise ValueError("Before the third battle round, an ingress move cannot set up in your opponent's deployment zone.")
+    use_stratagem(game_state, unit.team, "rapid-ingress", unit)
+    translate_unit_models(unit, x - unit.x, y - unit.y)
+    unit.is_deployed = True
+    unit.is_in_reserves = False
 
 
 def calculate_primary_score(game_state: GameState, active_player: int) -> int:
@@ -2402,6 +2771,7 @@ def calculate_shooting(
     doctrina_imperative: str | None = None,
     distance: float | None = None,
     firing_models: int | None = None,
+    target_smokescreen: bool = False,
 ) -> dict[str, Any]:
     """Resolve one weapon profile. `distance` is the range measured when the unit chose its
     target, and `firing_models` is how many of its models carry the weapon (all by default)."""
@@ -2542,6 +2912,12 @@ def calculate_shooting(
     if blast_value is not None:
         weapon_attacks += (get_model_count(target) // 5) * blast_value
     is_melee = str(weapon.get("range", "")).casefold() == "melee"
+    if is_melee and EPIC_CHALLENGE_BUFF in attacker.turn_buffs:
+        # EPIC CHALLENGE (15.03): this CHARACTER's melee weapons have [PRECISION].
+        existing = weapon.get("keywords", [])
+        existing = existing if isinstance(existing, list) else [existing]
+        if not any(isinstance(k, str) and k.strip().casefold() == "precision" for k in existing):
+            weapon = {**weapon, "keywords": [*existing, "Precision"]}
     # Rapid Fire's half range is measured from the closest models, like weapon range.
     if distance is None:
         distance = get_closest_model_distance(attacker, target)
@@ -2648,10 +3024,14 @@ def calculate_shooting(
         not is_melee
         and not overwatch
         and not ignores_cover
-        and target_has_cover(target, terrain_list or [])
+        and (target_smokescreen or target_has_cover(target, terrain_list or []))
     )
     if in_cover:
-        modifiers.append("Benefit of Cover: -1 Ballistic Skill")
+        modifiers.append(
+            "Benefit of Cover (Smokescreen): -1 Ballistic Skill"
+            if target_smokescreen
+            else "Benefit of Cover: -1 Ballistic Skill"
+        )
     heavy = weapon_keyword_value(weapon, "heavy") is not None
     # [HEAVY] (24.16): unengaged, not set up this turn, no model moved more than 3".
     # Move distance is not tracked per unit, so only a unit that has not moved qualifies.

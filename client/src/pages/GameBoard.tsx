@@ -20,6 +20,7 @@ import {
 } from '../constants/gameBoard';
 import { getClosestModelDistance, hasLineOfSight, isWithinEngagementRange } from '../utils/lineOfSight';
 import CopyJoinCodeButton from '../components/CopyJoinCodeButton';
+import { CoreStratagems } from '../components/CoreStratagems';
 import {
   ACTIVE_GAME_SESSION_KEY,
   checkSavedSession,
@@ -367,6 +368,9 @@ export type GameState = {
   fight_pile_in_player: number | null;
   fight_pile_in_unit_ids: string[];
   winner: string | null;
+  // Core rules 15.01 bookkeeping and the Command phase Battle-shock step (15.04).
+  stratagems_used?: Array<{ player: number; stratagem_id: string; name: string; unit_id: string | null; turn: number; phase: string }>;
+  battle_shock_pending_unit_ids?: string[];
 };
 
 type DeploymentMap = 'Dawn of War' | 'Hammer and Anvil' | 'Search and Destroy';
@@ -1019,7 +1023,7 @@ export default function GameBoard() {
   const [fightMoveUnit, setFightMoveUnit] = useState<BoardUnit | null>(null);
   const [fightMovePhase, setFightMovePhase] = useState<'pile-in' | 'consolidation' | null>(null);
   const [chargeResolution, setChargeResolution] = useState<ChargeResolution | null>(null);
-  const [isResolvingHeroicIntervention, setIsResolvingHeroicIntervention] = useState(false);
+  const [isUsingStratagem, setIsUsingStratagem] = useState(false);
   const [overwatchPrompt, setOverwatchPrompt] = useState<OverwatchPrompt | null>(null);
   const [overwatchReport, setOverwatchReport] = useState<OverwatchReport | null>(null);
   const [selectedOverwatchOption, setSelectedOverwatchOption] = useState('');
@@ -1276,7 +1280,7 @@ export default function GameBoard() {
     };
   }, [selectedWeaponKeywordKey]);
 
-  function appendCombatLog(category: 'Shooting' | 'Charge' | 'Fight' | 'Damage' | 'Movement' | 'Aura' | 'Reserves' | 'Army Rule' | 'Secondary', message: string) {
+  function appendCombatLog(category: 'Shooting' | 'Charge' | 'Fight' | 'Damage' | 'Movement' | 'Aura' | 'Reserves' | 'Army Rule' | 'Secondary' | 'Stratagem', message: string) {
     const turn = gameState?.turn ?? 1;
     setCombatLog(entries => [...entries, `[Turn ${turn} - ${category}] ${message}`]);
   }
@@ -2866,31 +2870,37 @@ export default function GameBoard() {
     }
   }
 
-  async function resolveHeroicIntervention(character: HeroicInterventionCandidate) {
-    if (!chargeResolution || !gameState || isResolvingHeroicIntervention) return;
-
-    setIsResolvingHeroicIntervention(true);
+  // Core Stratagems (11e core rules 15): the server checks every restriction.
+  async function runStratagem(action: string, data: Record<string, unknown>, label: string) {
+    if (!gameState || isUsingStratagem) return;
+    setIsUsingStratagem(true);
     setError(null);
     try {
-      await engineAction('heroic-intervention', {
-        charged_unit_id: chargeResolution.target_id,
-        charging_unit_id: chargeResolution.attacker_id,
-        character_id: character.instance_id,
-      });
-      setChargeResolution(null);
-      appendCombatLog(
-        'Charge',
-        `${character.name} used Heroic Intervention and moved into Engagement Range of ${chargeResolution.attacker_name}.`,
-      );
+      const result = await engineAction<{
+        battle_shock_results?: Array<{ name: string; battle_shocked: boolean; insane_bravery: boolean }>;
+        grenade_result?: { mortal_wounds: number; damage: number };
+        crushing_impact_result?: { enemy_damage: number; self_damage: number };
+        heroic_intervention_result?: { rolls: number[]; total: number; success: boolean };
+      }>(action, data);
+      const details: string[] = [];
+      for (const test of result.battle_shock_results ?? []) {
+        details.push(`${test.name} ${test.insane_bravery ? 'passed (Insane Bravery)' : test.battle_shocked ? 'is Battle-shocked' : 'passed'}`);
+      }
+      if (result.grenade_result) details.push(`${result.grenade_result.mortal_wounds} mortal wound(s), ${result.grenade_result.damage} damage`);
+      if (result.crushing_impact_result) details.push(`${result.crushing_impact_result.enemy_damage} damage dealt, ${result.crushing_impact_result.self_damage} taken`);
+      if (result.heroic_intervention_result) {
+        const charge = result.heroic_intervention_result;
+        details.push(`charge roll ${charge.rolls.join('+')} = ${charge.total}: ${charge.success ? 'success' : 'failed'}`);
+      }
+      appendCombatLog('Stratagem', `${label}${details.length ? `: ${details.join('; ')}` : ' used.'}`);
+      setStratagemToast(`${label} used!`);
     } catch (requestError) {
-      console.error('Failed to resolve Heroic Intervention', requestError);
-      setError(
-        requestError instanceof Error
-          ? requestError.message
-          : 'Could not resolve Heroic Intervention.',
-      );
+      console.error(`Failed to use ${label}`, requestError);
+      if (!(requestError instanceof StaleViewError)) {
+        setError(requestError instanceof Error ? requestError.message : `Could not use ${label}.`);
+      }
     } finally {
-      setIsResolvingHeroicIntervention(false);
+      setIsUsingStratagem(false);
     }
   }
 
@@ -3846,7 +3856,11 @@ export default function GameBoard() {
                       className="game-stratagems"
                       onClick={() => setShowStratagemModal(true)}
                     >
-                      STRATAGEMS
+                      {gameState.phase === 'Command'
+                        && gameState.active_player === playerId
+                        && (gameState.battle_shock_pending_unit_ids?.length ?? 0) > 0
+                        ? `BATTLE-SHOCK TESTS (${gameState.battle_shock_pending_unit_ids?.length})`
+                        : 'STRATAGEMS'}
                     </button>
                     {gameState.phase !== 'Fight' && (
                       <button
@@ -5159,37 +5173,14 @@ export default function GameBoard() {
             <p className="game-charge-total">
               TOTAL {chargeResolution.total} · DISTANCE {chargeResolution.distance.toFixed(1)}"
             </p>
-            {chargeResolution.heroic_intervention_candidates.length > 0 ? (
-              <>
-                {chargeResolution.heroic_intervention_candidates.map(character => (
-                  <div className="game-turn-controls" key={character.instance_id}>
-                    <p>
-                      Heroic Intervention? (1 CP): move {character.name} into Engagement Range?
-                    </p>
-                    <button
-                      type="button"
-                      className="game-apply-damage"
-                      disabled={isResolvingHeroicIntervention}
-                      onClick={() => void resolveHeroicIntervention(character)}
-                    >
-                      {isResolvingHeroicIntervention ? 'RESOLVING...' : 'YES · SPEND 1 CP'}
-                    </button>
-                  </div>
-                ))}
-                <button
-                  type="button"
-                  className="game-apply-damage"
-                  disabled={isResolvingHeroicIntervention}
-                  onClick={() => setChargeResolution(null)}
-                >
-                  NO · CONTINUE
-                </button>
-              </>
-            ) : (
-              <button type="button" className="game-apply-damage" onClick={() => setChargeResolution(null)}>
-                CONTINUE
-              </button>
+            {chargeResolution.heroic_intervention_candidates.length > 0 && (
+              <p>
+                Your opponent may use Heroic Intervention from STRATAGEMS before the Charge phase ends.
+              </p>
             )}
+            <button type="button" className="game-apply-damage" onClick={() => setChargeResolution(null)}>
+              CONTINUE
+            </button>
           </section>
         </div>
       )}
@@ -5213,30 +5204,14 @@ export default function GameBoard() {
             <span className="game-inspector-kicker">COMMAND // STRATAGEM PROTOCOLS</span>
             <h2 id="game-stratagem-title">STRATAGEMS</h2>
             <p className="game-stratagem-cp">
-              PLAYER {gameState.active_player} CP: {getActivePlayerCP(gameState)}
+              PLAYER {playerId} CP: {playerId === 1 ? gameState.player_1_cp : gameState.player_2_cp}
             </p>
-            <article className="game-stratagem-card">
-              <div>
-                <h3>COMMAND RE-ROLL</h3>
-                <p>Use this to re-roll a single dice.</p>
-              </div>
-              <button
-                type="button"
-                disabled
-                title="Use the Command Re-roll control in the active Hit, Wound, or Save step."
-              >
-                AVAILABLE IN DICE TRAY
-              </button>
-            </article>
-            <article className="game-stratagem-card unavailable">
-              <div>
-                <h3>FIRE OVERWATCH</h3>
-                <p>Offered automatically when an eligible enemy charge is declared.</p>
-              </div>
-              <button type="button" disabled>
-                AUTO-PROMPT · 1 CP
-              </button>
-            </article>
+            <CoreStratagems
+              gameState={gameState}
+              playerId={playerId}
+              busy={isUsingStratagem}
+              runStratagem={runStratagem}
+            />
           </section>
         </div>
       )}
