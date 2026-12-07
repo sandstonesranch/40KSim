@@ -1884,12 +1884,10 @@ async def get_keyword_definition(keyword_name: str):
 
 @app.post("/api/mathhammer")
 def calculate_mathhammer(request: MathhammerRequest):
+    # Only the wh40kdc dataset (11th edition) is authoritative. The MCP
+    # units.json entries carry 10th-edition stats and are plain dicts with no
+    # weapon objects, so they must never feed the damage calculator.
     attacker = ds.units.find(request.attacker_id)
-    if not attacker:
-        # Fallback to MCP unit lookup
-        mcp_lookup = getattr(app.state, 'mcp_unit_lookup', {})
-        normalized = normalize_name(request.attacker_id).lower()
-        attacker = mcp_lookup.get(normalized) or mcp_lookup.get(request.attacker_id.lower())
     if not attacker:
         raise HTTPException(status_code=404, detail="Attacker datasheet not found")
     
