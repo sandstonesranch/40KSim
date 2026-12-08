@@ -80,6 +80,7 @@ type BoardModel = {
   z?: number;
   wounds: number;
   base_size: number;
+  wargear?: string[];
 };
 
 type BoardUnit = {
@@ -4353,7 +4354,11 @@ export default function GameBoard() {
               {selectedUnit.team === playerId
                 && (selectedUnit.models ?? []).filter(model => model.wounds > 0).length > 1 && (() => {
                 const order = selectedUnit.casualty_order ?? [];
-                const label = (modelId: string) => `Model ${modelId.split('model-').pop() ?? modelId}`;
+                const label = (modelId: string) => {
+                  const base = `Model ${modelId.split('model-').pop() ?? modelId}`;
+                  const wargear = (selectedUnit.models ?? []).find(model => model.model_id === modelId)?.wargear ?? [];
+                  return wargear.length > 0 ? `${base} (${wargear.join(', ')})` : base;
+                };
                 const picked = pickedModel?.unitId === selectedUnit.instance_id ? pickedModel.modelId : null;
                 const canMark = picked !== null && !order.includes(picked)
                   && (selectedUnit.models ?? []).some(model => model.model_id === picked && model.wounds > 0);

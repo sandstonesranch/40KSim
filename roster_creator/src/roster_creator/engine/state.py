@@ -423,6 +423,9 @@ class Model:
     wounds: int
     base_size: float = 1.0
     z: float = 0.0
+    # Names of the LIMITED weapons (those with `models_equipped`) this model carries. The
+    # defender picks which model is removed (05.04), and its wargear goes with it.
+    wargear: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.base_size) or self.base_size <= 0:
@@ -577,6 +580,61 @@ def unit_model_height(unit: BoardUnit) -> float:
 
 def get_model_count(unit: BoardUnit) -> int:
     return sum(model.wounds > 0 for model in unit.models)
+
+
+def model_carries(model: Model, weapon_name: str) -> bool:
+    """Whether the model carries the weapon. A multi-profile weapon's profiles are named
+    "<weapon> - <profile>", and the model lists the weapon by its base name."""
+    return any(
+        weapon_name == carried or weapon_name.startswith(f"{carried} - ")
+        for carried in model.wargear
+    )
+
+
+def weapon_firing_models(unit: BoardUnit, weapon: dict[str, Any]) -> int | None:
+    """How many models attack with the weapon: None when every model carries it.
+
+    A limited weapon (`models_equipped`) is fired by the living models that carry it, so
+    losing the carrier loses the weapon (05.04); 0 means it cannot attack. Units with no
+    per-model wargear (legacy state) keep the weapon's `models_equipped` count.
+    """
+    equipped = weapon.get("models_equipped")
+    if not isinstance(equipped, int) or isinstance(equipped, bool):
+        return None
+    if not any(model.wargear for model in unit.models):
+        return equipped
+    name = str(weapon.get("name", ""))
+    return sum(1 for model in unit.models if model.wounds > 0 and model_carries(model, name))
+
+
+def assign_model_wargear(
+    unit: BoardUnit,
+    limited_defaults: dict[str, int],
+    selections: list[list[str]],
+) -> None:
+    """Hand the unit's limited weapons to specific models, deterministically.
+
+    A default weapon still carried by k models goes to models 1..k. Each selected copy goes
+    to the next model after those (components of one "A + B" selection share a model), and
+    copies beyond the last model land on it.
+    """
+    models = unit.models
+    if not models:
+        return
+
+    def give(model: Model, name: str) -> None:
+        if name not in model.wargear:
+            model.wargear.append(name)
+
+    for name, carriers in limited_defaults.items():
+        for model in models[:max(0, carriers)]:
+            give(model, name)
+    cursor = min((carriers for carriers in limited_defaults.values() if carriers > 0), default=0)
+    for names in selections:
+        model = models[min(cursor, len(models) - 1)]
+        for name in names:
+            give(model, name)
+        cursor += 1
 
 
 def order_casualties(unit: BoardUnit) -> None:
@@ -3706,10 +3764,18 @@ def resolve_melee(
     precision_character_id: str | None = None,
 ) -> dict[str, Any]:
     melee_weapon = {**weapon, "range": "Melee"}
+    firing_models = weapon_firing_models(attacker, weapon)
+    if firing_models == 0:
+        # 05.04: the weapon went with its carrier.
+        raise ValueError(f"No living model in this unit carries {weapon.get('name', 'that weapon')}.")
+    # Legacy units (no per-model wargear) have always fought with every model.
+    if not any(model.wargear for model in attacker.models):
+        firing_models = None
     return calculate_shooting(
         attacker,
         target,
         melee_weapon,
+        firing_models=firing_models,
         attached_leader=attached_leader,
         detachment_id=detachment_id,
         has_attached_character=has_attached_character,
@@ -3769,8 +3835,19 @@ def select_shooting_weapons(
         )
     return [
         {key: value for key, value in weapon.items() if not (key == "models_equipped" and value is None)}
-        for weapon in merged.values()
+        for weapon in (
+            # 05.04: a limited weapon fires from the living models that carry it.
+            _with_living_carriers(attacker, weapon) for weapon in merged.values()
+        )
+        if weapon is not None
     ]
+
+
+def _with_living_carriers(attacker: BoardUnit, weapon: dict[str, Any]) -> dict[str, Any] | None:
+    carriers = weapon_firing_models(attacker, weapon)
+    if carriers is None or carriers == weapon.get("models_equipped"):
+        return weapon
+    return {**weapon, "models_equipped": carriers} if carriers > 0 else None
 
 
 CONCATENATED_COMBAT_FIELDS = (
@@ -3864,13 +3941,15 @@ def calculate_shooting_volley(
     results: list[dict[str, Any]] = []
     for weapon in weapons:
         wounds_before = remaining_target.current_wounds
-        equipped = weapon.get("models_equipped")
+        equipped = weapon_firing_models(attacker, weapon)
+        if equipped == 0:
+            continue  # 05.04: no living model carries this weapon, so it cannot fire.
         result = calculate_shooting(
             attacker,
             remaining_target,
             {key: value for key, value in weapon.items() if key != "models_equipped"},
             distance=distance,
-            firing_models=int(equipped) if isinstance(equipped, int) else None,
+            firing_models=equipped,
             attached_characters=remaining_characters,
             **options,
         )
@@ -3894,10 +3973,12 @@ def calculate_shooting_volley(
         result["weapon_name"] = str(weapon.get("name", "Weapon"))
         result["models_firing"] = (
             get_model_count(attacker)
-            if not isinstance(equipped, int)
+            if equipped is None
             else max(1, min(equipped, get_model_count(attacker)))
         )
         results.append(result)
+    if not results:
+        raise ValueError("No living model in the unit carries a weapon that can fire.")
     return combine_weapon_results(results)
 
 
@@ -4438,6 +4519,8 @@ def create_game_from_rosters(
                 weapon_name_key(weapon.name): weapon for weapon in unit.weapons
             }
             weapons: list[dict[str, str | int]] = []
+            limited_defaults: dict[str, int] = {}
+            model_selections: list[list[str]] = []
             seen_weapon_names: set[str] = set()
             for weapon in unit.weapons:
                 weapon_key = weapon_name_key(weapon.name)
@@ -4456,6 +4539,8 @@ def create_game_from_rosters(
                     continue
                 seen_weapon_names.add(weapon_key)
                 if weapon_key in replaced_weapon_names:
+                    # Limited default weapon: only the models that kept it carry it (05.04).
+                    limited_defaults[weapon.name] = models_still_equipped
                     weapons.extend(
                         {**profile, "models_equipped": models_still_equipped}
                         for profile in weapon_profiles(weapon)
@@ -4480,6 +4565,12 @@ def create_game_from_rosters(
                             f"Roster entry '{instance_id}' selected unknown weapon '{component_name}'."
                         )
                     resolved_weapons.append((weapon, component_name))
+                for _ in range(quantity):
+                    # Each copy is carried by one model; "A + B" components share it (05.04).
+                    model_selections.append([
+                        str(getattr(weapon, "name", None) or component_name)
+                        for weapon, component_name in resolved_weapons
+                    ])
                 for weapon, component_name in resolved_weapons:
                     # Each copy is carried by one model.
                     for _ in range(quantity):
@@ -4565,44 +4656,45 @@ def create_game_from_rosters(
                 raise ValueError(
                     f"Roster entry '{instance_id}' must have a non-negative integer points value."
                 )
-            units.append(
-                BoardUnit(
-                    instance_id=instance_id,
-                    name=unit.name,
-                    team=team_id,
-                    faction_id=str(roster_dict.get("faction_id", "")),
-                    current_wounds=max_wounds,
-                    max_wounds=max_wounds,
-                    points=points_value,
-                    toughness=toughness,
-                    base_size=base_size,
-                    x=0.0,
-                    y=0.0,
-                    weapons=weapons,
-                    stats=unit_stats,
-                    feel_no_pain=feel_no_pain,
-                    attached_to=attached_to,
-                    keywords=unit_keywords,
-                    max_models=size,
-                    objective_control=objective_control,
-                    save=save,
-                    invulnerable_save=invulnerable_save,
-                    is_deployed=False,
-                    movement=movement,
-                    wounds_per_model=wounds_per_model,
-                    leadership=leadership,
-                    is_attached_leader=attached_to is not None,
-                    enhancement=enhancement,
-                    enhancement_id=enhancement_id,
-                    attacks_bonus=enhancement_effects["attacks_bonus"],
-                    enhancement_modifiers=enhancement_effects["modifiers"],
-                    capacity=capacity,
-                    has_orders_ability=any(
-                        str(getattr(ability, "name", "")).casefold() == "orders"
-                        for ability in getattr(unit, "abilities", [])
-                    ),
-                )
+            board_unit = BoardUnit(
+                instance_id=instance_id,
+                name=unit.name,
+                team=team_id,
+                faction_id=str(roster_dict.get("faction_id", "")),
+                current_wounds=max_wounds,
+                max_wounds=max_wounds,
+                points=points_value,
+                toughness=toughness,
+                base_size=base_size,
+                x=0.0,
+                y=0.0,
+                weapons=weapons,
+                stats=unit_stats,
+                feel_no_pain=feel_no_pain,
+                attached_to=attached_to,
+                keywords=unit_keywords,
+                max_models=size,
+                objective_control=objective_control,
+                save=save,
+                invulnerable_save=invulnerable_save,
+                is_deployed=False,
+                movement=movement,
+                wounds_per_model=wounds_per_model,
+                leadership=leadership,
+                is_attached_leader=attached_to is not None,
+                enhancement=enhancement,
+                enhancement_id=enhancement_id,
+                attacks_bonus=enhancement_effects["attacks_bonus"],
+                enhancement_modifiers=enhancement_effects["modifiers"],
+                capacity=capacity,
+                has_orders_ability=any(
+                    str(getattr(ability, "name", "")).casefold() == "orders"
+                    for ability in getattr(unit, "abilities", [])
+                ),
             )
+            # 05.04: limited weapons belong to specific models, so casualties can remove them.
+            assign_model_wargear(board_unit, limited_defaults, model_selections)
+            units.append(board_unit)
 
         return units
 
