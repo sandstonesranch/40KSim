@@ -250,3 +250,64 @@ def test_rendax_katah_does_not_apply_to_ranged_attacks():
     target = unit("target", 2, 20, keywords=["Vehicle"])
     result = fire(shooter(), target, weapon(), roll=6, kata_stance="Rendax")
     assert result["lethal_wounds"] == 0
+
+
+# Martial Ka'tah, DACATARAI (11e): "Your unit's melee attacks that target an enemy unit (excluding
+# MONSTER / VEHICLE units) can re-roll hit rolls of 1." It never adds Attacks (the pre-11e stance did).
+def fire_sequence(attacker, target, gun, rolls, **kwargs) -> dict:
+    queue = list(rolls)
+    with patch.object(state.random, "randint", lambda a, b: queue.pop(0) if queue else 3):
+        return calculate_shooting(attacker, target, gun, distance=10.0, **kwargs)
+
+
+def test_dacatarai_katah_does_not_add_attacks():
+    target = unit("target", 2, 20, keywords=["Infantry"])
+    result = fire(shooter(), target, melee_weapon(A="2"), roll=1, kata_stance="Dacatarai")
+    assert len(result["hit_rolls"]) == 2
+
+
+def test_dacatarai_katah_rerolls_hit_rolls_of_one_in_melee():
+    target = unit("target", 2, 20, keywords=["Infantry"])
+    # First hit die is a 1 and is re-rolled into a 6.
+    result = fire_sequence(shooter(), target, melee_weapon(), [1, 6, 3, 3], kata_stance="Dacatarai")
+    assert result["hit_rolls"] == [6]
+    assert result["hits"] == 1
+
+
+def test_dacatarai_katah_rerolls_a_one_only_once():
+    target = unit("target", 2, 20, keywords=["Infantry"])
+    result = fire_sequence(shooter(), target, melee_weapon(), [1, 1, 6, 6], kata_stance="Dacatarai")
+    assert result["hit_rolls"] == [1]
+    assert result["hits"] == 0
+
+
+def test_dacatarai_katah_does_not_reroll_other_failed_hits():
+    target = unit("target", 2, 20, keywords=["Infantry"])
+    result = fire_sequence(shooter(), target, melee_weapon(), [2, 6, 6], kata_stance="Dacatarai")
+    assert result["hit_rolls"] == [2]
+    assert result["hits"] == 0
+
+
+@pytest.mark.parametrize("keywords", [["Vehicle"], ["Monster"]])
+def test_dacatarai_katah_does_not_reroll_against_monster_and_vehicle(keywords):
+    target = unit("target", 2, 20, keywords=keywords)
+    result = fire_sequence(shooter(), target, melee_weapon(), [1, 6, 6, 6], kata_stance="Dacatarai")
+    assert result["hit_rolls"] == [1]
+
+
+def test_dacatarai_katah_respects_keywords_of_attached_character():
+    # 19.03: an attached unit has the keywords of all its components, so a Vehicle leader excludes it.
+    target = unit("target", 2, 20, keywords=["Infantry"])
+    leader = unit("leader", 2, 20, keywords=["Character", "Vehicle"])
+    result = fire_sequence(
+        shooter(), target, melee_weapon(), [1, 6, 6, 6],
+        kata_stance="Dacatarai", attached_characters=[leader],
+    )
+    assert result["hit_rolls"] == [1]
+
+
+def test_dacatarai_katah_does_not_apply_to_ranged_attacks():
+    target = unit("target", 2, 20, keywords=["Infantry"])
+    result = fire_sequence(shooter(), target, weapon(), [1, 6, 6, 6], kata_stance="Dacatarai")
+    assert result["hit_rolls"] == [1]
+

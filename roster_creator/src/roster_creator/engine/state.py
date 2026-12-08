@@ -3357,8 +3357,6 @@ def calculate_shooting(
     if waaagh_buff_active:
         weapon_attacks += 1
     weapon_attacks += attack_bonus
-    if kata_stance == "Dacatarai":
-        weapon_attacks += 1
     blast_value = weapon_keyword_value(weapon, "blast")
     if blast_value is not None:
         weapon_attacks += (get_model_count(target) // 5) * blast_value
@@ -3522,6 +3520,21 @@ def calculate_shooting(
 
     torrent = not overwatch and weapon_keyword_value(weapon, "torrent") is not None
     hit_rolls = [] if torrent else [random.randint(1, 6) for _ in range(total_attacks)]
+    if kata_stance == "Dacatarai" and is_melee and not torrent:
+        # Martial Ka'tah, DACATARAI (11e): melee attacks against a unit that is not a MONSTER / VEHICLE
+        # can re-roll hit rolls of 1 (it never adds Attacks). An attached unit (19.03) has the keywords of
+        # all its living components, so one MONSTER / VEHICLE component excludes it.
+        dacatarai_targets = [target, *(unit for unit in (attached_characters or []) if unit.current_wounds > 0)]
+        dacatarai_excluded = any(
+            {"monster", "vehicle"} & {str(keyword).strip().casefold() for keyword in unit.keywords}
+            for unit in dacatarai_targets
+        )
+        if not dacatarai_excluded:
+            dacatarai_rerolled = [index for index, roll in enumerate(hit_rolls) if roll == 1]
+            for index in dacatarai_rerolled:
+                hit_rolls[index] = random.randint(1, 6)
+            if dacatarai_rerolled:
+                modifiers.append("Dacatarai Ka'tah: re-rolled hit rolls of 1")
     # 05.01: unmodified 1 fails, unmodified 6 is always a Critical Hit.
     # 15.09 snap shooting: hits only on an unmodified 6, and those are not Critical Hits.
     hit_results = (
