@@ -215,3 +215,38 @@ def test_shot_result_records_critical_wound_threshold_and_mortal_values():
     result = fire(shooter(), target, gun, roll=4)
     assert result["critical_wound_on"] == 4
     assert result["mortal_damage_values"] == [2]
+
+
+# Martial Ka'tah (Adeptus Custodes army rule, 11e): RENDAX = "Your unit's melee attacks have
+# [Lethal Hits: Monster/Vehicle]". It never changes AP (the pre-11e stance did, and with the
+# wrong sign: weapon_ap += 1 made AP -2 into -1).
+def melee_weapon(**overrides) -> dict:
+    return weapon(range="Melee", WS="3+", AP="-2", **overrides)
+
+
+def test_rendax_katah_does_not_change_melee_ap():
+    target = unit("target", 2, 20, save=3, keywords=["Infantry"])
+    plain = fire(shooter(), target, melee_weapon(), roll=1)
+    rendax = fire(shooter(), target, melee_weapon(), roll=1, kata_stance="Rendax")
+    assert plain["save_target"] == 5
+    assert rendax["save_target"] == plain["save_target"]
+    assert not any("AP" in text for text in rendax["modifiers"])
+
+
+@pytest.mark.parametrize("keywords", [["Vehicle"], ["Monster"]])
+def test_rendax_katah_gives_lethal_hits_against_monster_and_vehicle(keywords):
+    target = unit("target", 2, 20, keywords=keywords)
+    result = fire(shooter(), target, melee_weapon(), roll=6, kata_stance="Rendax")
+    assert result["lethal_wounds"] == 1
+
+
+def test_rendax_katah_gives_no_lethal_hits_against_other_targets():
+    target = unit("target", 2, 20, keywords=["Infantry"])
+    result = fire(shooter(), target, melee_weapon(), roll=6, kata_stance="Rendax")
+    assert result["lethal_wounds"] == 0
+
+
+def test_rendax_katah_does_not_apply_to_ranged_attacks():
+    target = unit("target", 2, 20, keywords=["Vehicle"])
+    result = fire(shooter(), target, weapon(), roll=6, kata_stance="Rendax")
+    assert result["lethal_wounds"] == 0

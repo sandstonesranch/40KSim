@@ -3538,7 +3538,22 @@ def calculate_shooting(
         else sum(roll == 6 for roll in hit_rolls)
     )
     additional_hits = critical_hits * sustained_hits
-    lethal_wounds = critical_hits if lethal_hits else 0
+    rendax_lethal_hits = False
+    if kata_stance == "Rendax" and is_melee and not lethal_hits:
+        # Martial Ka'tah, RENDAX (11e): the unit's melee attacks have [Lethal Hits: Monster/Vehicle].
+        # An attached unit (19.03) has the keywords of all its living components.
+        rendax_targets = [target, *(unit for unit in (attached_characters or []) if unit.current_wounds > 0)]
+        rendax_lethal_hits = any(
+            {"monster", "vehicle"}
+            & {
+                str(keyword).strip().casefold()
+                for keyword in unit.keywords
+            }
+            for unit in rendax_targets
+        )
+        if rendax_lethal_hits:
+            modifiers.append("Rendax Ka'tah: Lethal Hits against MONSTER / VEHICLE")
+    lethal_wounds = critical_hits if (lethal_hits or rendax_lethal_hits) else 0
     # 19: a CHARACTER leading the target forms one attached unit with it.
     living_characters = [unit for unit in (attached_characters or []) if unit.current_wounds > 0]
     anti_target: Any = target
@@ -3574,9 +3589,6 @@ def calculate_shooting(
     armor_save = max(2, min(7, characteristic(target.save, 3)))
     ap_match = re.search(r"-?\d+", str(weapon.get("AP", 0)))
     weapon_ap = int(ap_match.group()) if ap_match else 0
-    if kata_stance == "Rendax" and is_melee:
-        weapon_ap += 1
-        modifiers.append("Rendax Stance: improved melee AP")
     if ap_match:
         armor_save = max(2, min(7, armor_save - weapon_ap))
     effective_invulnerable_save = target.invulnerable_save
