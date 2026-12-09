@@ -326,19 +326,20 @@ def test_wave_one_rules_are_attached_to_the_matching_player_and_prompt_at_comman
         ("adeptus-astartes", 1),
         ("adeptus-custodes", 2),
     ]
-    assert game_state.trigger_army_rules(2) == [{
-        "faction_id": "adeptus-custodes",
-        "rule_name": "Martial Ka'tah",
-        "choice_key": "kata_stance",
-        "choices": ["Rendax", "Dacatarai"],
-        "player_id": 2,
+    # Martial Ka'tah is no longer an army-wide choice: nothing to prompt, units are readied instead.
+    assert game_state.trigger_army_rules(2) == []
+    assert game_state.trigger_army_rules(1) == [{
+        "faction_id": "adeptus-astartes",
+        "rule_name": "Combat Doctrines",
+        "choice_key": "doctrine",
+        "choices": ["Assault", "Devastator", "Tactical"],
+        "player_id": 1,
     }]
 
 
 @pytest.mark.parametrize(
     ("faction_id", "army_rule", "choice", "field"),
     [
-        ("adeptus-custodes", "martial-katah", "Rendax", "kata_stance"),
         ("adeptus-mechanicus", "doctrina-imperatives", "Protector", "doctrina_imperative"),
     ],
 )
@@ -374,21 +375,21 @@ def test_end_turn_triggers_incoming_players_army_rule_choice():
         player_1_units=[],
         player_2_units=[],
         active_army_rules=[{
-            "faction_id": "adeptus-custodes",
-            "name": "Martial Ka'tah",
-            "description": FACTION_RULES["adeptus-custodes"]["desc"],
+            "faction_id": "adeptus-astartes",
+            "name": "Combat Doctrines",
+            "description": FACTION_RULES["adeptus-astartes"]["desc"],
             "owner_player_id": 1,
-            "choice_key": "kata_stance",
-            "choices": ["Rendax", "Dacatarai"],
+            "choice_key": "doctrine",
+            "choices": ["Assault", "Devastator", "Tactical"],
         }],
     ))
 
     assert result["active_player"] == 1
     assert result["pending_army_rule_choices"] == [{
-        "faction_id": "adeptus-custodes",
-        "rule_name": "Martial Ka'tah",
-        "choice_key": "kata_stance",
-        "choices": ["Rendax", "Dacatarai"],
+        "faction_id": "adeptus-astartes",
+        "rule_name": "Combat Doctrines",
+        "choice_key": "doctrine",
+        "choices": ["Assault", "Devastator", "Tactical"],
         "player_id": 1,
     }]
 

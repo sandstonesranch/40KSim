@@ -91,6 +91,11 @@ from .engine.state import (
     ORDER_ADVANCE_BONUS,
     FIRST_PLAYER,
     award_pain_token,
+    clear_katah_effects,
+    katah_move_bonus,
+    katah_pile_in_penalty,
+    katah_range_bonus,
+    use_katah,
     grant_miracle_die,
     issue_order,
     spend_miracle_die,
@@ -917,7 +922,6 @@ class EngineEndTurnRequest(BaseModel):
     player_2_detachment_id: str = "none"
     waaagh_active: bool = False
     active_doctrine: Literal["Assault", "Devastator", "Tactical"] | None = None
-    kata_stance: str | None = None
     doctrina_imperative: str | None = None
     synaptic_imperative: str | None = None
     active_army_rules: list[dict[str, Any]] = Field(default_factory=list)
@@ -987,6 +991,8 @@ class EngineEndTurnRequest(BaseModel):
     battle_shock_pending_unit_ids: list[str] = Field(default_factory=list)
     counteroffensive_unit_id: str | None = None
     fight_last_unit_team: int | None = Field(default=None, ge=1, le=2)
+    # Martial Ka'tah selections; must be declared here or STATE_FIELDS drops them between actions.
+    katah_log: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class EngineReanimationRequest(EngineEndTurnRequest):
@@ -1003,7 +1009,6 @@ class EngineActivateArmyRuleRequest(EngineEndTurnRequest):
     army_rule: Literal[
         "waaagh",
         "combat-doctrine",
-        "martial-katah",
         "doctrina-imperatives",
         "synaptic-imperatives",
     ]
@@ -1067,6 +1072,7 @@ class EngineShootRequest(BaseModel):
     target_judgement_tokens: int = Field(default=0, ge=0, le=3)
     dark_pact_choice: Literal["Lethal Hits", "Sustained Hits"] | None = None
     kata_stance: str | None = None
+    target_katah: str | None = None
     doctrina_imperative: str | None = None
     waaagh_active: bool = False
     active_doctrine: Literal["Assault", "Devastator", "Tactical"] | None = None
@@ -1116,6 +1122,19 @@ def get_weapon_range(weapon: dict[str, Any]) -> float | None:
         if range_match:
             return float(range_match.group())
     return None
+
+
+def weapon_with_range_bonus(weapon: dict[str, Any], bonus: float) -> dict[str, Any]:
+    """A copy of `weapon` whose Range characteristic is raised by `bonus` inches (no-op for melee or 0)."""
+    if not bonus or get_weapon_range(weapon) is None:
+        return weapon
+    raw_range = weapon["range"]
+    if isinstance(raw_range, (int, float)) and not isinstance(raw_range, bool):
+        return {**weapon, "range": raw_range + bonus}
+    return {
+        **weapon,
+        "range": re.sub(r"\d+(?:\.\d+)?", lambda match: f"{float(match.group()) + bonus:g}", str(raw_range), count=1),
+    }
 
 
 class EngineCombatRerollRequest(BaseModel):
@@ -1242,6 +1261,14 @@ class EngineStratagemUnitRequest(EngineEndTurnRequest):
 class EngineStratagemTargetRequest(EngineEndTurnRequest):
     unit_id: str
     target_id: str
+
+
+class EngineUseKatahRequest(EngineEndTurnRequest):
+    """Martial Ka'tah: a readied Adeptus Custodes unit selects one ka'tah ability. `target_id` is the
+    enemy unit for a Favoured Ka'tah effect that picks one (Emperor's Chosen + Rendax, Shadowkeepers + Kaptaris)."""
+    unit_id: str
+    katah: str
+    target_id: str | None = None
 
 
 class EngineRapidIngressRequest(EngineEndTurnRequest):
@@ -2312,6 +2339,11 @@ def move_engine_unit(request: EngineMoveUnitRequest):
         raise HTTPException(status_code=422, detail="Unit must remain fully on the battlefield.")
 
     movement_allowance = float(selected_unit.get("movement", 6.0))
+    # Solar Watch + Calistus (Favoured Ka'tah): the unit has +2" M.
+    movement_allowance += katah_move_bonus(
+        selected_unit.get("katah_active"),
+        request.player_1_detachment_id if request.active_player == 1 else request.player_2_detachment_id,
+    )
     turn_buffs = selected_unit.get("turn_buffs", [])
     if request.advance_move:
         # Move! Move! Move! replaces the Advance roll with a flat bonus.
@@ -2459,8 +2491,19 @@ def move_engine_fight_unit(request: EngineFightMoveRequest):
         request.x - moving_data.get("x", 0),
         request.y - moving_data.get("y", 0),
     )
-    if distance_moved > 3:
-        raise HTTPException(status_code=422, detail="Pile-In and Consolidation moves are limited to 3 inches.")
+    # Dread Host + Dacatarai (Favoured Ka'tah): when an enemy unit engaged with the ka'tah unit makes a
+    # pile-in / consolidation move, -2" from that move.
+    detachment_by_team = {1: request.player_1_detachment_id, 2: request.player_2_detachment_id}
+    move_limit = 3.0 - max(
+        (
+            katah_pile_in_penalty(enemy_data.get("katah_active"), detachment_by_team.get(int(enemy_data.get("team", 0)), "none"))
+            for enemy_data in enemies
+            if units_engaged(moving_data, enemy_data)
+        ),
+        default=0.0,
+    )
+    if distance_moved > move_limit:
+        raise HTTPException(status_code=422, detail=f"Pile-In and Consolidation moves are limited to {move_limit:g} inches.")
 
     # Measured between the closest models, like Engagement Range.
     def nearest_enemy_distance(unit: dict[str, Any]) -> float:
@@ -2609,7 +2652,6 @@ def activate_engine_army_rule(request: EngineActivateArmyRuleRequest):
     )
     faction_by_rule = {
         "combat-doctrine": "adeptus-astartes",
-        "martial-katah": "adeptus-custodes",
         "doctrina-imperatives": "adeptus-mechanicus",
         "synaptic-imperatives": "tyranids",
         "waaagh": "orks",
@@ -2640,7 +2682,6 @@ def activate_engine_army_rule(request: EngineActivateArmyRuleRequest):
         choice = request.doctrine if request.army_rule == "combat-doctrine" else request.choice
         valid_choices = {
             "combat-doctrine": {"Assault", "Devastator", "Tactical"},
-            "martial-katah": {"Rendax", "Dacatarai"},
             "doctrina-imperatives": {"Protector", "Conqueror"},
             "synaptic-imperatives": set(SYNAPTIC_IMPERATIVES),
         }[request.army_rule]
@@ -2651,7 +2692,6 @@ def activate_engine_army_rule(request: EngineActivateArmyRuleRequest):
             )
         selected_already = (
             game_state.active_doctrine if request.army_rule == "combat-doctrine"
-            else game_state.kata_stance if request.army_rule == "martial-katah"
             else game_state.synaptic_imperative if request.army_rule == "synaptic-imperatives"
             else game_state.doctrina_imperative
         )
@@ -2662,8 +2702,6 @@ def activate_engine_army_rule(request: EngineActivateArmyRuleRequest):
             )
         if request.army_rule == "combat-doctrine":
             game_state.active_doctrine = choice
-        elif request.army_rule == "martial-katah":
-            game_state.kata_stance = choice
         elif request.army_rule == "synaptic-imperatives":
             game_state.synaptic_imperative = choice
             # Refresh only: Command-phase healing already ran when the phase began.
@@ -3022,7 +3060,7 @@ def end_engine_turn(request: EngineEndTurnRequest):
 
     game_state.waaagh_active = False
     game_state.active_doctrine = None
-    game_state.kata_stance = None
+    clear_katah_effects(game_state)      # ka'tah effects last until the end of the turn
     game_state.doctrina_imperative = None
     game_state.reanimation_used = False
     game_state.trigger_army_rules(next_active_player)
@@ -3109,6 +3147,10 @@ def shoot_engine_attack(request: EngineShootRequest):
     is_melee = bool(melee_weapons)
     if is_melee and len(weapons) > 1:
         raise HTTPException(status_code=422, detail="A melee attack uses one weapon at a time.")
+    if not is_melee:
+        # Aquilan Shield + Salvus (Favoured Ka'tah): the unit's ranged attacks have +6" R.
+        range_bonus = katah_range_bonus(request.kata_stance, request.attacker_detachment_id)
+        weapons = [weapon_with_range_bonus(weapon, range_bonus) for weapon in weapons]
     if not is_melee and request.attacker_has_shot:
         raise HTTPException(
             status_code=409,
@@ -3157,6 +3199,7 @@ def shoot_engine_attack(request: EngineShootRequest):
         enhancement=request.attacker_enhancement,
         attacks_bonus=request.attacker_attacks_bonus,
         has_shot=request.attacker_has_shot,
+        katah_active=request.kata_stance,
     )
     print(f"Attacker Model Count: {get_model_count(attacker)}")
     attached_leader = (
@@ -3193,6 +3236,7 @@ def shoot_engine_attack(request: EngineShootRequest):
         x=request.target_x,
         y=request.target_y,
         z=request.target_z,
+        katah_active=request.target_katah,
     )
     try:
         # A weapon is in range when the closest models are within its range.
@@ -4853,7 +4897,8 @@ def build_shoot_request(session: GameSession, action: ShootActionData) -> tuple[
         "target_active_auras": target.get("active_auras", []),
         "target_judgement_tokens": target.get("judgement_tokens", 0),
         "dark_pact_choice": action.dark_pact_choice,
-        "kata_stance": state.get("kata_stance"),
+        "kata_stance": attacker.get("katah_active"),
+        "target_katah": target.get("katah_active"),
         "doctrina_imperative": state.get("doctrina_imperative"),
         "waaagh_active": state.get("waaagh_active", False),
         "active_doctrine": state.get("active_doctrine"),
@@ -5230,6 +5275,18 @@ def use_engine_crushing_impact(request: EngineStratagemTargetRequest):
     return {"game_state": asdict(game_state), "crushing_impact_result": result}
 
 
+def use_engine_katah(request: EngineUseKatahRequest):
+    """Martial Ka'tah (11e): a readied unit selects a ka'tah ability."""
+    game_state = build_engine_game_state(request.model_dump(exclude={"unit_id", "katah", "target_id"}))
+    unit = _find_state_unit(game_state, request.unit_id)
+    target = _find_state_unit(game_state, request.target_id, "Target") if request.target_id else None
+    try:
+        result = use_katah(game_state, unit, request.katah, target)
+    except ValueError as error:
+        raise _stratagem_state_error(error) from error
+    return {"game_state": asdict(game_state), "katah_result": result}
+
+
 def use_engine_rapid_ingress(request: EngineRapidIngressRequest):
     game_state = build_engine_game_state(request.model_dump(exclude={"unit_id", "x", "y"}))
     unit = _find_state_unit(game_state, request.unit_id)
@@ -5279,6 +5336,7 @@ SIMPLE_STATE_ACTIONS: dict[str, tuple[type[BaseModel], Callable[[Any], Any]]] = 
     "epic-challenge": (EngineStratagemUnitRequest, use_engine_epic_challenge),
     "counteroffensive": (EngineStratagemUnitRequest, use_engine_counteroffensive),
     "crushing-impact": (EngineStratagemTargetRequest, use_engine_crushing_impact),
+    "use-katah": (EngineUseKatahRequest, use_engine_katah),
     "rapid-ingress": (EngineRapidIngressRequest, use_engine_rapid_ingress),
     "battle-shock-tests": (EngineBattleShockRequest, resolve_engine_battle_shock_tests),
 }

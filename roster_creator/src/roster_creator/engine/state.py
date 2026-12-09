@@ -140,7 +140,7 @@ FACTION_RULES = {
     },
     "adeptus-custodes": {
         "name": "Martial Ka'tah",
-        "desc": "At the start of your Command phase, select a Martial Ka'tah stance for your Adeptus Custodes units.",
+        "desc": "At the start of your Command phase your Adeptus Custodes units are readied. A readied unit can select one ka'tah ability (Conservai, Calistus, Salvus, Dacatarai, Kaptaris, Rendax) and is then no longer readied.",
     },
     "chaos-space-marines": {
         "name": "Dark Pacts",
@@ -285,8 +285,8 @@ def army_rule_for_faction(faction_id: str) -> ArmyRule | None:
         return None
     if faction_id == "adeptus-astartes":
         return ChoiceArmyRule(faction_id, rule["name"], rule["desc"], 1, "doctrine", ("Assault", "Devastator", "Tactical"))
-    if faction_id == "adeptus-custodes":
-        return ChoiceArmyRule(faction_id, rule["name"], rule["desc"], 1, "kata_stance", ("Rendax", "Dacatarai"))
+    # Adeptus Custodes (Martial Ka'tah) is not an army-wide choice: each readied unit selects its own
+    # ka'tah when that ka'tah's timing comes up (see use_katah).
     if faction_id == "adeptus-mechanicus":
         return ChoiceArmyRule(faction_id, rule["name"], rule["desc"], 1, "doctrina", ("Protector", "Conqueror"))
     if faction_id == "tyranids":
@@ -493,6 +493,10 @@ class BoardUnit:
     has_ambushed: bool = False
     turn_buffs: list[str] = field(default_factory=list)
     has_orders_ability: bool = False
+    # Martial Ka'tah (Adeptus Custodes): readied at the start of its owner's Command phase; selecting a
+    # ka'tah un-readies the unit and `katah_active` holds it until the end of the turn.
+    katah_readied: bool = False
+    katah_active: str | None = None
 
     def __post_init__(self, model_count: int | None) -> None:
         if not self.models:
@@ -876,7 +880,6 @@ class GameState:
     player_2_detachment_id: str = "none"
     waaagh_active: bool = False
     active_doctrine: str | None = None
-    kata_stance: str | None = None
     doctrina_imperative: str | None = None
     synaptic_imperative: str | None = None
     active_army_rules: list[ArmyRule] = field(default_factory=list)
@@ -949,6 +952,8 @@ class GameState:
     counteroffensive_unit_id: str | None = None
     # Team of the unit whose fight was resolved most recently this Fight phase.
     fight_last_unit_team: int | None = None
+    # Martial Ka'tah selections (one entry per use): audit trail and per-phase limits.
+    katah_log: list[dict[str, Any]] = field(default_factory=list)
 
     def attached_components(self, unit: BoardUnit) -> list[BoardUnit]:
         """Living component units of the attached unit `unit` belongs to (19.01).
@@ -1021,6 +1026,7 @@ class GameState:
             if (choice := rule.trigger_phase_start(self, player_id)) is not None
         ]
         self.pending_army_rule_choices = choices
+        ready_martial_katah_units(self, player_id)
         return choices
 
     def trigger_reanimation(self) -> list[dict[str, str | int]]:
@@ -2129,6 +2135,222 @@ def resolve_battle_shock_tests(
         results.append({"unit_id": unit_id, "name": unit.name, "battle_shocked": shocked, "insane_bravery": False})
     game_state.battle_shock_pending_unit_ids = []
     return results
+
+
+KATAH_NAMES = ("Conservai", "Calistus", "Salvus", "Dacatarai", "Kaptaris", "Rendax")
+
+# Every detachment tagged "Unique: Shield Host" states one Favoured Ka'tah; a unit selecting that ka'tah
+# gets the detachment's additional effect (Wahapedia wh40k11ed, Adeptus Custodes detachment rules).
+FAVOURED_KATAH = {
+    "aquilan-shield": "Salvus",          # ranged attacks +6" R
+    "dread-host": "Dacatarai",           # enemy units engaged with the unit: -2" pile-in / consolidation
+    "emperors-chosen": "Rendax",         # mortal wounds on one engaged MONSTER / VEHICLE
+    "emissaries-imperatus": "Conservai", # advance / fall-back no longer stops the unit starting an action
+    "shadowkeepers": "Kaptaris",         # one engaged enemy unit makes a battle-shock roll at -1
+    "solar-watch": "Calistus",           # +2" M
+}
+
+# What the engine does with each ka'tah. "applied" effects change dice, movement or ranges; "tracked"
+# ones are recorded but have no engine hook because the engine does not model that mechanic.
+KATAH_ENGINE_EFFECT = {
+    "Conservai": "tracked: the engine does not model actions (08 / 15 'start an action')",
+    "Calistus": "tracked: the engine does not stop units moving through models, so there is nothing to lift",
+    "Salvus": "applied: ignores negative modifiers to ranged BS / hit / wound rolls",
+    "Dacatarai": "applied: re-roll melee hit rolls of 1 against non-MONSTER / VEHICLE units",
+    "Kaptaris": "applied: melee attacks against the unit have -1 to hit",
+    "Rendax": "applied: melee attacks have [Lethal Hits] against MONSTER / VEHICLE units",
+}
+KATAH_ENGINE_EFFECT_FAVOURED = {
+    "Conservai": "tracked: the engine does not model actions",
+    "Calistus": "applied: +2\" M",
+    "Salvus": "applied: ranged attacks +6\" R",
+    "Dacatarai": "applied: -2\" to pile-in / consolidation of engaged enemy units",
+    "Kaptaris": "applied: battle-shock roll at -1 on one engaged enemy unit",
+    "Rendax": "applied: mortal wounds on one engaged MONSTER / VEHICLE unit",
+}
+
+
+def has_martial_katah(unit: BoardUnit) -> bool:
+    """ADEPTUS CUSTODES units carry Martial Ka'tah; ANATHEMA PSYKANA units do not."""
+    return _unit_in_faction(unit, "adeptus-custodes", "adeptus custodes") and not any(
+        str(keyword).strip().casefold() == "anathema psykana" for keyword in unit.keywords
+    )
+
+
+def ready_martial_katah_units(game_state: GameState, player_id: int) -> list[str]:
+    """Start of the player's Command phase: friendly units with Martial Ka'tah are readied. A unit that
+    never used its ka'tah stays readied (there is no limit on how long a unit can stay readied)."""
+    units = game_state.player_1_units if player_id == 1 else game_state.player_2_units
+    readied = []
+    for unit in units:
+        if unit.current_wounds > 0 and has_martial_katah(unit):
+            unit.katah_readied = True
+            readied.append(unit.instance_id)
+    return readied
+
+
+def clear_katah_effects(game_state: GameState) -> None:
+    """Ka'tah effects last at most until the end of the turn; readiness carries on."""
+    for unit in _all_units(game_state):
+        unit.katah_active = None
+
+
+def _detachment_key(detachment_id: str | None) -> str:
+    return str(detachment_id or "").strip().casefold()
+
+
+def is_favoured_katah(katah: str | None, detachment_id: str | None) -> bool:
+    return bool(katah) and FAVOURED_KATAH.get(_detachment_key(detachment_id)) == katah
+
+
+def katah_move_bonus(katah: str | None, detachment_id: str | None) -> float:
+    """Solar Watch + Calistus: the unit has +2\" M."""
+    return 2.0 if katah == "Calistus" and is_favoured_katah(katah, detachment_id) else 0.0
+
+
+def katah_range_bonus(katah: str | None, detachment_id: str | None) -> float:
+    """Aquilan Shield + Salvus: the unit's ranged attacks have +6\" R."""
+    return 6.0 if katah == "Salvus" and is_favoured_katah(katah, detachment_id) else 0.0
+
+
+def katah_pile_in_penalty(katah: str | None, detachment_id: str | None) -> float:
+    """Dread Host + Dacatarai: -2\" to the pile-in / consolidation of enemy units engaged with the unit."""
+    return 2.0 if katah == "Dacatarai" and is_favoured_katah(katah, detachment_id) else 0.0
+
+
+def _player_detachment_id(game_state: GameState, team: int) -> str:
+    return game_state.player_1_detachment_id if team == 1 else game_state.player_2_detachment_id
+
+
+def _check_katah_timing(game_state: GameState, unit: BoardUnit, katah: str, components: list[BoardUnit]) -> None:
+    own_turn = unit.team == game_state.active_player
+    phase = game_state.phase
+    if katah == "Conservai":
+        if phase != "Command" or not own_turn:
+            raise ValueError("Conservai is used in your Command phase.")
+    elif katah == "Calistus":
+        if phase != "Movement" or not own_turn:
+            raise ValueError("Calistus is used in your Movement phase, when the unit is selected to move.")
+        if any(part.has_moved for part in components):
+            raise ValueError("Calistus must be selected before the unit moves.")
+    elif katah == "Salvus":
+        if phase != "Shooting" or not own_turn:
+            raise ValueError("Salvus is used in your Shooting phase, when the unit is selected to shoot.")
+        if any(part.has_shot for part in components):
+            raise ValueError("Salvus must be selected before the unit shoots.")
+    elif katah in ("Dacatarai", "Kaptaris"):
+        if phase != "Fight" or any(other.has_fought for other in _all_units(game_state)):
+            raise ValueError(f"{katah} is used at the start of the Fight phase, before any unit has fought.")
+    elif katah == "Rendax":
+        if (
+            phase != "Fight"
+            or game_state.fight_pile_in_player is not None
+            or unit.team != game_state.fight_active_player
+            or not any(part.instance_id in game_state.fight_available_unit_ids for part in components)
+            or any(part.has_fought for part in components)
+        ):
+            raise ValueError("Rendax is used in the Fight phase, when the unit is selected to fight.")
+
+
+def _katah_targets(game_state: GameState, target: BoardUnit) -> list[BoardUnit]:
+    return game_state.attached_components(target) or [target]
+
+
+def use_katah(
+    game_state: GameState,
+    unit: BoardUnit,
+    katah: str,
+    target: BoardUnit | None = None,
+) -> dict[str, Any]:
+    """Martial Ka'tah (11e): a readied unit selects one ka'tah ability and is no longer readied.
+
+    `target` is the enemy unit picked for a Favoured Ka'tah effect that needs one (Emperor's Chosen +
+    Rendax, Shadowkeepers + Kaptaris). Every check runs before anything changes, so a rejected selection
+    leaves the unit readied. An attached unit (19) selects once for all of its components."""
+    if katah not in KATAH_NAMES:
+        raise ValueError(f"Unknown ka'tah '{katah}'. Choose one of: {', '.join(KATAH_NAMES)}.")
+    components = game_state.attached_components(unit) or [unit]
+    if not any(has_martial_katah(part) for part in components):
+        raise ValueError(f"{unit.name} does not have the Martial Ka'tah ability.")
+    if not any(part.katah_readied for part in components):
+        raise ValueError(f"{unit.name} is not readied, so it cannot select a ka'tah.")
+    _check_katah_timing(game_state, unit, katah, components)
+
+    detachment_id = _player_detachment_id(game_state, unit.team)
+    favoured = is_favoured_katah(katah, detachment_id)
+    effect_type = {"Rendax": "mortal-wounds", "Kaptaris": "battle-shock"}.get(katah) if favoured else None
+    target_parts: list[BoardUnit] = []
+    if target is not None:
+        if effect_type is None:
+            raise ValueError(f"{katah} has no targeted effect for your detachment.")
+        target_parts = _katah_targets(game_state, target)
+        if (
+            target.team == unit.team
+            or not _on_battlefield(target)
+            or not any(within_engagement_range(part, enemy) for part in components for enemy in target_parts)
+        ):
+            raise ValueError("Select an enemy unit that is engaged with your unit.")
+        if katah == "Rendax" and not any(unit_has_keyword(enemy, "MONSTER", "VEHICLE") for enemy in target_parts):
+            raise ValueError("Select an enemy MONSTER / VEHICLE unit engaged with your unit.")
+        if katah == "Kaptaris":
+            key = stratagem_phase_key(game_state.turn, game_state.active_player, game_state.phase)
+            group_ids = {enemy.instance_id for enemy in target_parts}
+            if any(
+                entry.get("effect") == "battle-shock"
+                and entry.get("target_id") in group_ids
+                and stratagem_phase_key(entry.get("turn", 0), entry.get("active_player", 0), entry.get("phase", "")) == key
+                for entry in game_state.katah_log
+            ):
+                raise ValueError("You cannot select the same enemy unit for this effect more than once per phase.")
+
+    for part in components:
+        part.katah_readied = False
+        part.katah_active = katah
+    effect: dict[str, Any] | None = None
+    if target is not None and katah == "Rendax":
+        roll = random.randint(1, 6)
+        mortal_wounds = 1 if roll <= 2 else (random.randint(1, 3) if roll <= 5 else 3)
+        defender = game_state.attack_target(target)
+        result = inflict_mortal_wounds(defender, mortal_wounds, game_state.get_attached_leaders(defender.instance_id))
+        if game_state.attached_unit_destroyed(defender):
+            resolve_destruction_triggers(game_state, defender, unit.instance_id)
+        effect = {
+            "type": "mortal-wounds", "target_id": defender.instance_id, "roll": roll,
+            "mortal_wounds": mortal_wounds, "damage": result["damage"], "damage_by_unit": result["damage_by_unit"],
+        }
+    elif target is not None and katah == "Kaptaris":
+        defender = game_state.attack_target(target)
+        rolls = [random.randint(1, 6), random.randint(1, 6)]
+        total = sum(rolls) - 1
+        shocked = total < max(2, defender.leadership)
+        if shocked:
+            for enemy in target_parts:
+                set_battle_shocked(enemy, True)
+            award_pain_token(game_state, defender)
+        effect = {
+            "type": "battle-shock", "target_id": defender.instance_id, "rolls": rolls, "modifier": -1,
+            "total": total, "leadership": defender.leadership, "battle_shocked": shocked,
+        }
+    game_state.katah_log.append({
+        "turn": game_state.turn,
+        "active_player": game_state.active_player,
+        "phase": game_state.phase,
+        "player": unit.team,
+        "unit_id": unit.instance_id,
+        "unit_name": unit.name,
+        "katah": katah,
+        "favoured": favoured,
+        "effect": effect["type"] if effect else None,
+        "target_id": effect["target_id"] if effect else None,
+    })
+    return {
+        "unit_id": unit.instance_id,
+        "unit_name": unit.name,
+        "katah": katah,
+        "favoured": favoured,
+        "favoured_effect": effect,
+        "engine_effect": (KATAH_ENGINE_EFFECT_FAVOURED if favoured else KATAH_ENGINE_EFFECT)[katah],
+    }
 
 
 def use_smokescreen(game_state: GameState, unit: BoardUnit) -> None:
@@ -3391,6 +3613,8 @@ def calculate_shooting(
         weapon.get("WS" if is_melee else "BS"),
         characteristic(weapon.get("BS"), 3),
     )
+    if kata_stance is None:
+        kata_stance = attacker.katah_active      # the ka'tah the attacking unit selected (Martial Ka'tah)
     modifiers: list[str] = []
     if synaptic_keyword is not None:
         modifiers.append(f"Synaptic Imperative: {synaptic_keyword}")
@@ -3468,6 +3692,10 @@ def calculate_shooting(
     if not overwatch and is_melee and EMPOWER_MELEE_HIT_BUFF in attacker.turn_buffs:
         hit_bonus += 1
         modifiers.append("Empowered: +1 to melee Hit rolls")
+    if is_melee and target.katah_active == "Kaptaris":
+        # Martial Ka'tah, KAPTARIS (11e): melee attacks that target the unit have -1 to hit rolls.
+        hit_bonus -= 1
+        modifiers.append("Kaptaris Ka'tah: -1 to hit rolls against this unit")
     ignores_cover = weapon_keyword_value(weapon, "ignores cover") is not None
     in_cover = (
         not is_melee
@@ -3475,7 +3703,16 @@ def calculate_shooting(
         and not ignores_cover
         and (target_smokescreen or target_has_cover(target, terrain_list or []))
     )
-    if in_cover:
+    # Martial Ka'tah, SALVUS (11e): the unit's ranged attacks can ignore modifiers to BS, hit rolls and
+    # wound rolls. Ignoring keeps the positive ones and drops the negative ones (02.02.02), so the
+    # Benefit of Cover -1 to BS is the only penalty it removes here.
+    salvus = kata_stance == "Salvus" and not is_melee
+    if salvus:
+        hit_bonus = max(0, hit_bonus)
+        wound_bonus = max(0, wound_bonus)
+    if in_cover and salvus:
+        modifiers.append("Salvus Ka'tah: modifiers to BS ignored (Benefit of Cover has no effect)")
+    elif in_cover:
         modifiers.append(
             "Benefit of Cover (Smokescreen): -1 Ballistic Skill"
             if target_smokescreen
@@ -3497,7 +3734,8 @@ def calculate_shooting(
     if weapon_keyword_value(weapon, "lance") is not None and attacker.has_charged:
         wound_bonus += 1
         modifiers.append("Lance: +1 to Wound (charged this turn)")
-    hit_skill = max(2, hit_skill + int(in_cover) - min(1, hit_bonus))
+    # 02.02.01: hit modifiers are summed and the total is clamped to -1..+1.
+    hit_skill = max(2, hit_skill + int(in_cover and not salvus) - max(-1, min(1, hit_bonus)))
     strength = characteristic(weapon.get("S"), 4) + int(waaagh_buff_active)
     toughness = max(1, target.toughness)
     living_leaders = [unit for unit in attached_characters or [] if unit.current_wounds > 0]
