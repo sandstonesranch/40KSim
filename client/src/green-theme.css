@@ -1,0 +1,1468 @@
+/* ==========================================================================
+   GREEN THEME — CODEX + SIMULATOR
+   Applies the same clean green workspace used by the Roster/Faction/Home
+   screens to the Codex rules reader and the Battlefield simulator.
+   ========================================================================== */
+
+/* ---------- shared green tokens (scoped, additive to :root) ---------- */
+.codex-bookshelf,
+.codex-reader,
+.codex-reference-layout,
+.codex-rule-section,
+.game-board-screen {
+  --g-bg: #070b0a;
+  --g-panel: #0c1210;
+  --g-card: #111a16;
+  --g-card-2: #15201b;
+  --g-inset: #080c0b;
+  --g-border: rgba(160, 220, 190, 0.12);
+  --g-border-strong: rgba(160, 220, 190, 0.24);
+  --g-green: #34d399;
+  --g-green-2: #10b981;
+  --g-green-deep: #059669;
+  --g-green-soft: rgba(52, 211, 153, 0.12);
+  --g-green-faint: rgba(52, 211, 153, 0.06);
+  --g-text: #e7f0eb;
+  --g-text-2: #c3d2ca;
+  --g-muted: #93a79e;
+  --g-dim: #6b7f76;
+  --g-danger: #f87171;
+  --g-danger-soft: rgba(248, 113, 113, 0.12);
+  --g-warning: #fbbf24;
+  --radius-lg: 14px;
+  --radius-sm: 10px;
+}
+
+/* ==========================================================================
+   CODEX — green bookshelf
+   ========================================================================== */
+.codex-bookshelf {
+  min-height: calc(100vh - 4.5rem);
+  padding: clamp(2rem, 6vw, 5rem);
+  color: var(--g-text);
+  background:
+    radial-gradient(1100px 520px at 8% -12%, rgba(16, 185, 129, 0.14), transparent 62%),
+    radial-gradient(900px 480px at 104% -4%, rgba(20, 184, 166, 0.08), transparent 58%),
+    linear-gradient(180deg, #070b0a 0%, #080d0b 100%);
+}
+
+.codex-bookshelf-heading {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+  align-items: flex-end;
+  justify-content: space-between;
+  max-width: 1200px;
+  margin: 0 auto 2rem;
+}
+
+.codex-bookshelf-heading h1 {
+  margin: 0.25rem 0 0;
+  font-family: var(--font-stencil);
+  font-size: clamp(1.6rem, 4vw, 2.6rem);
+  font-weight: 600;
+  color: var(--g-text);
+  letter-spacing: 0.04em;
+}
+
+.codex-bookshelf-heading p {
+  margin: 0.5rem 0 0;
+  color: var(--g-muted);
+  font-size: 0.95rem;
+  max-width: 52ch;
+}
+
+.codex-eyebrow {
+  display: inline-block;
+  color: var(--g-green);
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+}
+
+.codex-status {
+  color: var(--g-muted);
+  font-size: 0.9rem;
+  font-family: var(--font-mono);
+}
+
+.codex-error {
+  color: var(--g-danger);
+  background: var(--g-danger-soft);
+  border: 1px solid rgba(248, 113, 113, 0.3);
+  border-radius: var(--radius-sm);
+  padding: 0.9rem 1.1rem;
+  max-width: 1200px;
+  margin: 0 auto 1.5rem;
+  font-size: 0.92rem;
+}
+
+.codex-book-grid {
+  display: grid;
+  max-width: 1200px;
+  margin: 0 auto;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 1.25rem;
+}
+
+.codex-book {
+  position: relative;
+  display: flex;
+  min-height: 260px;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 1rem;
+  overflow: hidden;
+  padding: 1.5rem;
+  border: 1px solid var(--g-border);
+  border-left: 4px solid var(--g-green-2);
+  border-radius: var(--radius-lg);
+  background:
+    linear-gradient(115deg, rgba(255, 255, 255, 0.05), transparent 24%),
+    linear-gradient(145deg, var(--g-card), var(--g-inset) 78%);
+  box-shadow:
+    0 4px 20px rgba(0, 0, 0, 0.45),
+    inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  color: var(--g-text);
+  cursor: pointer;
+  text-align: left;
+  transition: transform var(--transition-slow), border-color var(--transition-normal),
+    box-shadow var(--transition-normal);
+}
+
+.codex-book::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(135deg, rgba(52, 211, 153, 0.16), transparent 60%);
+  opacity: 0;
+  transition: opacity var(--transition-normal);
+  pointer-events: none;
+}
+
+.codex-book:hover {
+  transform: translateY(-6px);
+  border-color: var(--g-green);
+  box-shadow:
+    0 12px 32px rgba(0, 0, 0, 0.55),
+    inset 1px 0 rgba(255, 255, 255, 0.08),
+    var(--shadow-glow-green);
+}
+
+.codex-book:hover::before {
+  opacity: 1;
+}
+
+.codex-book:focus-visible {
+  outline: 2px solid var(--g-green);
+  outline-offset: 3px;
+}
+
+.codex-book-mark {
+  color: var(--g-green);
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+}
+
+.codex-book-title {
+  max-width: 16ch;
+  font-family: var(--font-stencil);
+  font-size: clamp(1.15rem, 2.4vw, 1.5rem);
+  line-height: 1.2;
+  font-weight: 600;
+  color: var(--g-text);
+}
+
+.codex-book-action {
+  color: var(--g-muted);
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+}
+
+.codex-book-action span {
+  color: var(--g-green);
+}
+
+/* ==========================================================================
+   CODEX — reader (faction archive)
+   ========================================================================== */
+.codex-reader {
+  min-height: 100vh;
+  padding: clamp(1.5rem, 4vw, 3rem) clamp(1.25rem, 4vw, 3.5rem) 4rem;
+  color: var(--g-text);
+  background:
+    radial-gradient(1000px 480px at 8% -12%, rgba(16, 185, 129, 0.13), transparent 62%),
+    linear-gradient(180deg, #070b0a 0%, #080d0b 100%);
+}
+
+.codex-back-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-bottom: 1.25rem;
+  padding: 0.6rem 1rem;
+  color: var(--g-text-2);
+  background: var(--g-panel);
+  border: 1px solid var(--g-border);
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  cursor: pointer;
+  transition: color var(--transition-fast), border-color var(--transition-fast),
+    background var(--transition-fast);
+}
+
+.codex-back-button:hover {
+  color: var(--g-green);
+  border-color: var(--g-green-2);
+  background: var(--g-green-faint);
+}
+
+.codex-reader-heading {
+  max-width: 1100px;
+  margin: 0 auto 1.5rem;
+}
+
+.codex-reader-heading h1 {
+  margin: 0.4rem 0 0;
+  font-family: var(--font-stencil);
+  font-size: clamp(1.6rem, 4vw, 2.6rem);
+  font-weight: 600;
+  color: var(--g-text);
+}
+
+.codex-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  max-width: 1100px;
+  margin: 0 auto 1.5rem;
+}
+
+.codex-tab {
+  padding: 0.6rem 1.1rem;
+  color: var(--g-muted);
+  background: var(--g-panel);
+  border: 1px solid var(--g-border);
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  cursor: pointer;
+  transition: color var(--transition-fast), border-color var(--transition-fast),
+    background var(--transition-fast);
+}
+
+.codex-tab:hover {
+  color: var(--g-text);
+  border-color: var(--g-border-strong);
+}
+
+.codex-tab.active {
+  color: #04231a;
+  background: linear-gradient(135deg, var(--g-green), var(--g-green-deep));
+  border-color: var(--g-green);
+  box-shadow: var(--shadow-glow-green);
+}
+
+.codex-content {
+  max-width: 1100px;
+  margin: 0 auto;
+}
+
+.codex-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.codex-section-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.25rem 0 0.5rem;
+  border-bottom: 1px solid var(--g-border);
+}
+
+.codex-section-heading h2 {
+  margin: 0;
+  font-family: var(--font-stencil);
+  font-size: 1.15rem;
+  font-weight: 600;
+  color: var(--g-text);
+}
+
+.codex-entry-toggle {
+  display: flex;
+  align-items: center;
+  gap: 0.85rem;
+  width: 100%;
+  padding: 0.95rem 1.1rem;
+  color: var(--g-text);
+  background: var(--g-card);
+  border: 1px solid var(--g-border);
+  border-radius: var(--radius-sm);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color var(--transition-fast), background var(--transition-fast),
+    transform var(--transition-fast);
+}
+
+.codex-entry-toggle:hover {
+  border-color: var(--g-green-2);
+  background: var(--g-card-2);
+}
+
+.codex-entry-toggle:hover .codex-entry-chevron {
+  color: var(--g-green);
+  transform: translateX(2px);
+}
+
+.codex-entry-chevron {
+  color: var(--g-green);
+  font-family: var(--font-mono);
+  font-size: 1.1rem;
+  line-height: 1;
+  transition: transform var(--transition-fast), color var(--transition-fast);
+  flex: 0 0 auto;
+}
+
+.codex-entry-details {
+  flex: 1;
+  min-width: 0;
+}
+
+.codex-rule {
+  padding: 0.9rem 1rem;
+  background: var(--g-inset);
+  border: 1px solid var(--g-border);
+  border-radius: var(--radius-sm);
+}
+
+.codex-rule-section {
+  max-width: 1100px;
+  margin: 0 auto;
+  color: var(--g-text);
+}
+
+.codex-rule-section .codex-rule + .codex-rule {
+  margin-top: 0.6rem;
+}
+
+.codex-empty {
+  margin: 0.5rem 0;
+  color: var(--g-muted);
+  font-size: 0.92rem;
+}
+
+/* ==========================================================================
+   CODEX — detachment reference layout
+   ========================================================================== */
+.codex-reference-layout {
+  display: grid;
+  grid-template-columns: 300px 1fr;
+  gap: 1.5rem;
+  align-items: start;
+  max-width: 1280px;
+  margin: 0 auto;
+  padding: 2rem 1.25rem;
+  min-height: 100vh;
+  color: var(--g-text);
+  background:
+    radial-gradient(1000px 480px at 8% -12%, rgba(16, 185, 129, 0.13), transparent 62%),
+    linear-gradient(180deg, #070b0a 0%, #080d0b 100%);
+}
+
+.codex-reference-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  position: sticky;
+  top: 1.5rem;
+  max-height: calc(100vh - 3rem);
+  overflow-y: auto;
+  padding-right: 0.25rem;
+}
+
+.codex-reference-list .codex-section-heading {
+  position: sticky;
+  top: 0;
+  background: var(--g-bg);
+  padding: 0.5rem 0;
+  z-index: 2;
+}
+
+.codex-reference-list .codex-entry-toggle,
+.codex-reference-list .codex-book {
+  width: 100%;
+}
+
+.codex-reference-details {
+  position: sticky;
+  top: 1.5rem;
+  background: var(--g-panel);
+  border: 1px solid var(--g-border);
+  border-radius: var(--radius-lg);
+  padding: 1.5rem;
+  max-height: calc(100vh - 3rem);
+  overflow-y: auto;
+  box-shadow: var(--shadow-panel);
+}
+
+.codex-detail-heading {
+  margin: 0.5rem 0 1rem;
+  font-family: var(--font-stencil);
+  font-size: 1.4rem;
+  font-weight: 600;
+  color: var(--g-text);
+}
+
+.codex-detail-placeholder {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  align-items: flex-start;
+  color: var(--g-muted);
+  font-size: 0.95rem;
+}
+
+/* ==========================================================================
+   SIMULATOR — Battlefield Cogitator green theme
+   ========================================================================== */
+.game-board-screen {
+  /* Rail = left sidebar spanning full height; header/status/content stack to its right.
+     NOTE: the real content wrapper is .game-board-content (metrics bar + play-area +
+     combat log), not .game-play-area. Auto-placed children are pinned so they
+     don't hijack grid cells. */
+  display: grid;
+  grid-template-columns: clamp(150px, 14vw, 200px) minmax(0, 1fr);
+  grid-template-areas:
+    "rail header"
+    "rail status"
+    "rail content";
+  grid-template-rows: auto auto 1fr;
+  height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
+  color: var(--g-text);
+  background:
+    radial-gradient(1200px 700px at 8% -12%, rgba(16, 185, 129, 0.14), transparent 62%),
+    radial-gradient(900px 520px at 104% -4%, rgba(20, 184, 166, 0.07), transparent 58%),
+    linear-gradient(180deg, #070b0a 0%, #080d0b 52%, #060a09 100%);
+  font-family: var(--font-body);
+}
+
+.game-command-rail { grid-area: rail; }
+.game-board-header { grid-area: header; }
+.game-board-status { grid-area: status; }
+.game-board-content {
+  grid-area: content;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) clamp(200px, 18vw, 300px);
+  grid-template-rows: auto minmax(0, 1fr);
+  gap: 0.9rem;
+  min-height: 0;
+  padding: 0.9rem 1.1rem 1.1rem;
+}
+.game-metrics-bar { grid-row: 1 !important; grid-column: 1 / -1 !important; }
+.game-play-area { grid-row: 2 !important; grid-column: 1 !important; min-height: 0 !important; }
+.game-combat-log-panel { grid-row: 2 !important; grid-column: 2 !important; min-height: 0 !important; }
+
+/* transient UI pinned so it never consumes a grid cell */
+.game-reconnect-banner-region { position: fixed; inset: auto 1rem 1rem auto; z-index: 850; pointer-events: none; }
+.game-army-rule-fab { position: fixed; right: 1.25rem; bottom: 1.25rem; z-index: 900; }
+
+/* ---- command rail ---- */
+.game-command-rail {
+  display: flex;
+  flex: 0 0 clamp(150px, 14vw, 200px);
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 1.25rem 0.9rem;
+  background: linear-gradient(180deg, rgba(12, 18, 16, 0.95), rgba(6, 10, 9, 0.95));
+  border-right: 1px solid var(--g-border);
+  box-shadow: 8px 0 28px rgba(0, 0, 0, 0.45);
+}
+
+.game-rail-brand {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  margin-bottom: 1rem;
+  padding: 0.5rem 0.4rem;
+  color: var(--g-text);
+  text-decoration: none;
+}
+
+.game-rail-brand-mark {
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  flex: 0 0 auto;
+  color: #04231a;
+  background: linear-gradient(135deg, var(--g-green), var(--g-green-deep));
+  border-radius: 10px;
+  font-size: 1.15rem;
+  box-shadow: var(--shadow-glow-green);
+}
+
+.game-rail-brand strong {
+  display: block;
+  font-family: var(--font-stencil);
+  font-size: 0.82rem;
+  letter-spacing: 0.06em;
+}
+
+.game-rail-brand small {
+  display: block;
+  color: var(--g-green);
+  font-family: var(--font-mono);
+  font-size: 0.6rem;
+  letter-spacing: 0.14em;
+}
+
+.game-rail-status {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.5rem 0.6rem;
+  color: var(--g-dim);
+  font-family: var(--font-mono);
+  font-size: 0.62rem;
+  letter-spacing: 0.12em;
+}
+
+.game-rail-status b {
+  color: var(--g-green);
+  animation: game-pulse 2s infinite;
+}
+
+@keyframes game-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+.game-rail-link {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.65rem 0.8rem;
+  color: var(--g-muted);
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-decoration: none;
+  transition: color var(--transition-fast), background var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+.game-rail-link span {
+  color: var(--g-green);
+}
+
+.game-rail-link:hover {
+  color: var(--g-text);
+  background: var(--g-green-faint);
+}
+
+.game-rail-link.active {
+  color: #04231a;
+  background: linear-gradient(135deg, var(--g-green), var(--g-green-deep));
+  box-shadow: var(--shadow-glow-green);
+}
+
+.game-rail-link.active span {
+  color: #04231a;
+}
+
+.game-rail-footer {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  margin-top: auto;
+  padding: 0.8rem 0.6rem 0;
+  border-top: 1px solid var(--g-border);
+  color: var(--g-dim);
+  font-family: var(--font-mono);
+  font-size: 0.6rem;
+  letter-spacing: 0.14em;
+}
+
+.game-rail-footer strong {
+  color: var(--g-green);
+  font-size: 0.72rem;
+}
+
+.game-rail-footer i {
+  width: 7px;
+  height: 7px;
+  margin-top: 0.3rem;
+  border-radius: 50%;
+  background: var(--g-green);
+  box-shadow: var(--shadow-glow-green);
+}
+
+/* ---- header ---- */
+.game-board-header {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+  align-items: center;
+  justify-content: space-between;
+  padding: 1rem 1.5rem;
+  background: rgba(12, 18, 16, 0.85);
+  border-bottom: 1px solid var(--g-border);
+  backdrop-filter: blur(10px);
+}
+
+.game-board-kicker {
+  display: block;
+  color: var(--g-green);
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  letter-spacing: 0.2em;
+  text-transform: uppercase;
+}
+
+.game-board-header h1 {
+  margin: 0.2rem 0 0;
+  font-family: var(--font-stencil);
+  font-size: clamp(1.25rem, 2.6vw, 1.9rem);
+  font-weight: 600;
+  color: var(--g-text);
+}
+
+.game-header-telemetry {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1.25rem;
+  color: var(--g-muted);
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  letter-spacing: 0.06em;
+}
+
+.game-header-telemetry span {
+  color: var(--g-dim);
+}
+
+.game-header-telemetry strong {
+  color: var(--g-green);
+  font-weight: 700;
+}
+
+/* ---- status bar ---- */
+.game-board-status {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+  align-items: center;
+  padding: 0.6rem 1.5rem;
+  background: var(--g-inset);
+  border-bottom: 1px solid var(--g-border);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  letter-spacing: 0.08em;
+  color: var(--g-muted);
+}
+
+.game-board-status p {
+  margin: 0;
+}
+
+.game-board-status .game-room-status {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1.25rem;
+  color: var(--g-text-2);
+}
+
+.game-board-status .game-room-status strong {
+  color: var(--g-green);
+}
+
+.game-session-notice,
+.game-reconnect-banner {
+  color: var(--g-warning);
+}
+
+.game-reconnect-banner {
+  position: fixed;
+  right: 1.25rem;
+  bottom: 1.25rem;
+  z-index: 900;
+  padding: 0.6rem 1rem;
+  background: rgba(251, 191, 36, 0.12);
+  border: 1px solid rgba(251, 191, 36, 0.4);
+  border-radius: var(--radius-sm);
+  font-size: 0.8rem;
+}
+
+/* ---- main play area grid ---- */
+.game-play-area {
+  grid-area: play;
+  display: grid;
+  /* battlefield is the flexible center; sidebars stay narrow & fluid */
+  grid-template-columns: clamp(180px, 16vw, 240px) minmax(0, 1fr) clamp(220px, 18vw, 300px);
+  gap: 0.9rem;
+  min-height: 0;
+  padding: 0.9rem 1.1rem 1.1rem;
+  overflow: hidden;
+}
+
+/* The 3D canvas needs a parent with a definite height; make the battlefield
+   column fill the row and let the canvas area size from it. */
+.battlefield-scroll,
+.battlefield-camera-viewport {
+  min-height: 0;
+}
+
+/* deployment sidebar keeps its own scroll; inspector sits in the right column */
+.game-deployment-sidebar,
+.game-unit-inspector,
+.game-combat-log-panel {
+  min-height: 0;
+}
+
+@media (max-width: 1280px) {
+  /* tablet: drop the right inspector column, battlefield keeps full center space */
+  .game-play-area { grid-template-columns: clamp(160px, 14vw, 200px) minmax(0, 1fr); }
+  .game-unit-inspector {
+    grid-column: 1 / -1;
+    max-height: 46vh;
+  }
+}
+
+@media (max-width: 900px) {
+  .game-play-area {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto minmax(320px, 1fr) auto;
+    overflow-y: auto;
+    align-items: start;
+  }
+  .game-command-rail { display: none; }
+  .game-board-header { padding: 0.8rem 1rem; }
+  .battlefield-scroll,
+  .battlefield-camera-viewport { min-height: clamp(200px, 30vh, 340px); }
+  .game-unit-inspector { grid-column: 1; max-height: none; }
+}
+
+/* ---- deployment sidebar (force roster) ---- */
+.game-deployment-sidebar,
+.game-unit-inspector,
+.game-combat-log-panel {
+  background: linear-gradient(180deg, var(--g-panel), var(--g-inset));
+  border: 1px solid var(--g-border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-panel);
+}
+
+.game-deployment-sidebar {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+  padding: 1rem 0.9rem;
+}
+
+.game-deployment-sidebar h2 {
+  margin: 0.35rem 0 0.75rem;
+  font-family: var(--font-stencil);
+  font-size: 1rem;
+  font-weight: 600;
+  color: var(--g-text);
+}
+
+.game-inspector-kicker {
+  display: block;
+  color: var(--g-green);
+  font-family: var(--font-mono);
+  font-size: 0.64rem;
+  font-weight: 700;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+}
+
+.game-roster-integrity {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 0.75rem;
+  padding: 0.5rem 0.65rem;
+  color: var(--g-muted);
+  font-family: var(--font-mono);
+  font-size: 0.66rem;
+  letter-spacing: 0.06em;
+  background: var(--g-green-faint);
+  border: 1px solid rgba(52, 211, 153, 0.16);
+  border-radius: var(--radius-sm);
+}
+
+.game-roster-integrity strong {
+  color: var(--g-green);
+}
+
+.game-roster-unit-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding-right: 0.2rem;
+}
+
+.game-deployment-unit {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  padding: 0.6rem 0.7rem;
+  background: var(--g-card);
+  border: 1px solid var(--g-border);
+  border-left: 3px solid var(--g-green-2);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  transition: border-color var(--transition-fast), background var(--transition-fast),
+    transform var(--transition-fast);
+}
+
+.game-deployment-unit:hover {
+  border-color: var(--g-green-2);
+  background: var(--g-card-2);
+}
+
+.game-deployment-unit.selected {
+  border-color: var(--g-green);
+  background: var(--g-green-faint);
+  box-shadow: inset 0 0 0 1px rgba(52, 211, 153, 0.3);
+}
+
+.game-deployment-unit.enemy {
+  border-left-color: var(--g-danger);
+}
+
+.game-deployment-unit.destroyed {
+  opacity: 0.4;
+  text-decoration: line-through;
+}
+
+.game-roster-unit-status {
+  font-family: var(--font-mono);
+  font-size: 0.6rem;
+  letter-spacing: 0.1em;
+  color: var(--g-green);
+  text-transform: uppercase;
+}
+
+.game-roster-unit-status.enemy {
+  color: var(--g-danger);
+}
+
+.game-roster-health-track {
+  display: block;
+  height: 5px;
+  overflow: hidden;
+  background: var(--g-inset);
+  border-radius: 999px;
+}
+
+.game-roster-health-track::after {
+  content: '';
+  display: block;
+  height: 100%;
+  width: var(--hp, 100%);
+  background: linear-gradient(90deg, var(--g-green-deep), var(--g-green));
+  border-radius: inherit;
+}
+
+.game-deployment-complete {
+  margin-top: 0.75rem;
+  padding: 0.5rem;
+  color: var(--g-green);
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  letter-spacing: 0.12em;
+  background: var(--g-green-faint);
+  border: 1px solid rgba(52, 211, 153, 0.25);
+  border-radius: var(--radius-sm);
+}
+
+/* ---- battlefield (3D) ---- */
+.battlefield-scroll,
+.battlefield-camera-viewport {
+  position: relative;
+  min-height: 320px;
+  overflow: hidden;
+  border: 1px solid var(--g-border);
+  border-radius: var(--radius-lg);
+  background:
+    radial-gradient(600px 400px at 50% 40%, rgba(16, 185, 129, 0.1), transparent 70%),
+    linear-gradient(180deg, #0a100e, #060a09);
+  box-shadow: inset 0 0 60px rgba(0, 0, 0, 0.7), var(--shadow-panel);
+}
+
+.battlefield-camera-controls {
+  position: absolute;
+  right: 0.9rem;
+  bottom: 0.9rem;
+  z-index: 5;
+  display: flex;
+  gap: 0.4rem;
+}
+
+.battlefield-3d-status {
+  position: absolute;
+  left: 0.9rem;
+  bottom: 0.9rem;
+  z-index: 5;
+  padding: 0.35rem 0.6rem;
+  color: var(--g-green);
+  background: rgba(8, 12, 11, 0.8);
+  border: 1px solid var(--g-border);
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 0.62rem;
+  letter-spacing: 0.14em;
+}
+
+/* ---- unit inspector ---- */
+.game-unit-inspector {
+  display: flex;
+  flex-direction: column;
+  gap: 0.7rem;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 1.1rem 1rem;
+}
+
+.game-inspector-close {
+  position: absolute;
+  top: 0.6rem;
+  right: 0.6rem;
+  width: 30px;
+  height: 30px;
+  display: grid;
+  place-items: center;
+  color: var(--g-muted);
+  background: var(--g-card);
+  border: 1px solid var(--g-border);
+  border-radius: 8px;
+  font-size: 0.85rem;
+  cursor: pointer;
+}
+
+.game-inspector-close:hover {
+  color: var(--g-danger);
+  border-color: var(--g-danger);
+}
+
+.game-unit-inspector h2 {
+  margin: 0.2rem 0 0;
+  font-family: var(--font-stencil);
+  font-size: 1.25rem;
+  font-weight: 600;
+  color: var(--g-text);
+}
+
+.game-inspector-stats-row,
+.dc-stats-row {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 0;
+  border-top: 1px solid var(--g-border);
+  border-bottom: 1px solid var(--g-border);
+}
+
+/* dividers for the 3-wide inspector strip; scoped so the roster's 6-wide
+   strip (handled in App.css) is not caught by this higher specificity */
+.game-inspector-stats-row .dc-stat-box:nth-child(3n + 1) {
+  border-left: 0;
+}
+.game-inspector-stats-row .dc-stat-box:nth-child(n + 4) {
+  border-top: 1px solid var(--g-border);
+}
+
+.dc-stat-box {
+  display: block;
+  padding: 9px 3px 11px;
+  text-align: center;
+  background: none;
+  border: 0;
+  border-left: 1px solid var(--g-border);
+  border-radius: 0;
+}
+
+.dc-stat-box span {
+  display: block;
+  color: var(--g-dim);
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0;
+  line-height: 1.2;
+}
+
+.dc-stat-box strong {
+  display: block;
+  margin-top: 3px;
+  color: var(--g-text);
+  font-family: inherit;
+  font-size: 22px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.dc-stat-secondary {
+  display: block;
+  margin-top: 4px;
+  color: var(--g-dim);
+  font-size: 9px;
+  font-weight: 600;
+  line-height: 1.1;
+}
+
+.game-inspector-health {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.game-inspector-health > span,
+.game-inspector-health > strong {
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  letter-spacing: 0.1em;
+}
+
+.game-inspector-health > strong {
+  color: var(--g-text-2);
+}
+
+.game-inspector-health-track {
+  height: 10px;
+  overflow: hidden;
+  background: var(--g-inset);
+  border: 1px solid var(--g-border);
+  border-radius: 999px;
+}
+
+.game-inspector-health-fill {
+  height: 100%;
+  background: linear-gradient(90deg, var(--g-green-deep), var(--g-green));
+  border-radius: inherit;
+  transition: width var(--transition-normal);
+}
+
+.game-inspector-health-fill.team-two {
+  background: linear-gradient(90deg, #b91c1c, var(--g-danger));
+}
+
+.game-inspector-battle-shock,
+.game-inspector-enhancement {
+  margin: 0;
+  padding: 0.55rem 0.7rem;
+  font-size: 0.8rem;
+  background: var(--g-danger-soft);
+  border: 1px solid rgba(248, 113, 113, 0.3);
+  border-radius: var(--radius-sm);
+  color: #fecaca;
+}
+
+.game-inspector-enhancement {
+  background: var(--g-green-faint);
+  border-color: rgba(52, 211, 153, 0.3);
+  color: #a7f3d0;
+}
+
+/* ---- combat log ---- */
+.game-combat-log-panel {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+  padding: 1rem 0.9rem;
+}
+
+.game-combat-log-panel h2 {
+  margin: 0.2rem 0 0.75rem;
+  font-family: var(--font-stencil);
+  font-size: 1rem;
+  font-weight: 600;
+  color: var(--g-text);
+}
+
+.game-combat-log-entries {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding-right: 0.2rem;
+}
+
+.game-combat-log-empty {
+  color: var(--g-dim);
+  font-size: 0.85rem;
+  font-style: italic;
+}
+
+/* ---- metrics / turn controls (reuse green) ---- */
+.game-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  padding: 0.6rem 0.8rem;
+  background: var(--g-inset);
+  border: 1px solid var(--g-border);
+  border-radius: var(--radius-sm);
+}
+
+.game-metric-adjustment {
+  display: flex;
+  gap: 0.4rem;
+}
+
+.game-metrics-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  padding: 0.9rem 1.25rem;
+  background: rgba(12, 18, 16, 0.85);
+  border-top: 1px solid var(--g-border);
+}
+
+.game-active-cp,
+.game-active-resource,
+.game-active-doctrine {
+  padding: 0.6rem 0.9rem;
+  background: var(--g-green-faint);
+  border: 1px solid rgba(52, 211, 153, 0.22);
+  border-radius: var(--radius-sm);
+}
+
+.game-active-cp {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+}
+
+.game-active-cp::before,
+.game-active-resource::before,
+.game-active-doctrine::before {
+  content: '';
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--g-green);
+  box-shadow: var(--shadow-glow-green);
+}
+
+.game-turn-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  align-items: center;
+}
+
+/* ---- generic buttons inside the simulator ---- */
+.game-board-screen button {
+  font-family: var(--font-mono);
+}
+
+.game-board-screen button[type='button'],
+.game-board-screen button:not([type]) {
+  padding: 0.6rem 1rem;
+  color: var(--g-text);
+  background: var(--g-card);
+  border: 1px solid var(--g-border-strong);
+  border-radius: var(--radius-sm);
+  font-size: 0.78rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  cursor: pointer;
+  transition: color var(--transition-fast), border-color var(--transition-fast),
+    background var(--transition-fast), box-shadow var(--transition-fast);
+}
+
+.game-board-screen button:hover:not(:disabled) {
+  color: var(--g-green);
+  border-color: var(--g-green-2);
+  background: var(--g-green-faint);
+}
+
+.game-board-screen button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.game-board-screen button[type='submit'] {
+  color: #04231a;
+  background: linear-gradient(135deg, var(--g-green), var(--g-green-deep));
+  border-color: var(--g-green);
+  box-shadow: var(--shadow-glow-green);
+}
+
+.game-board-screen button[type='submit']:hover {
+  color: #04231a;
+  filter: brightness(1.08);
+}
+
+/* ---- modals / overlays ---- */
+.game-setup-overlay,
+.game-room-wait-overlay,
+.game-over-overlay,
+.game-attack-result-overlay,
+.game-charge-banner,
+.game-deployment-banner,
+.game-movement-banner,
+.game-targeting-banner,
+.game-reanimation-overlay,
+.game-faction-rule-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 800;
+  display: grid;
+  place-items: center;
+  padding: 1.5rem;
+  background: rgba(4, 8, 7, 0.82);
+  backdrop-filter: blur(6px);
+}
+
+.game-setup-modal,
+.game-room-wait-card,
+.game-over-panel,
+.game-attack-result-modal {
+  width: min(720px, 100%);
+  max-height: 88vh;
+  overflow-y: auto;
+  padding: 1.75rem;
+  background: linear-gradient(180deg, var(--g-panel), var(--g-inset));
+  border: 1px solid var(--g-border-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+}
+
+.game-setup-modal h2,
+.game-room-wait-card h2,
+.game-over-panel h2 {
+  margin: 0.3rem 0 0.9rem;
+  font-family: var(--font-stencil);
+  font-size: 1.5rem;
+  font-weight: 600;
+  color: var(--g-text);
+}
+
+.game-setup-modal p,
+.game-room-wait-card p,
+.game-over-panel p {
+  margin: 0 0 0.8rem;
+  color: var(--g-text-2);
+  font-size: 0.92rem;
+  line-height: 1.55;
+}
+
+/* ---- dice / stratagem / weapon bits ---- */
+.game-dice-row,
+.game-dice-section {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.game-dice-weapon-group,
+.game-dice-weapon-label {
+  color: var(--g-text-2);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+}
+
+.game-dice-empty {
+  color: var(--g-dim);
+  font-size: 0.8rem;
+  font-style: italic;
+}
+
+.game-stratagem-card,
+.game-secondary-card {
+  padding: 0.75rem 0.9rem;
+  background: var(--g-card);
+  border: 1px solid var(--g-border);
+  border-radius: var(--radius-sm);
+}
+
+.game-stratagem-cp {
+  color: var(--g-green);
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  font-weight: 700;
+}
+
+.game-weapon-option {
+  padding: 0.75rem 0.9rem;
+  background: var(--g-card);
+  border: 1px solid var(--g-border);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  transition: border-color var(--transition-fast), background var(--transition-fast);
+}
+
+.game-weapon-option:hover {
+  border-color: var(--g-green-2);
+  background: var(--g-card-2);
+}
+
+.game-weapon-option-stats {
+  color: var(--g-muted);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+}
+
+/* ---- army rule fab / share / join ---- */
+.game-army-rule-fab-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.6rem 1rem;
+  color: #04231a;
+  background: linear-gradient(135deg, var(--g-green), var(--g-green-deep));
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  box-shadow: var(--shadow-glow-green);
+}
+
+.game-room-share-row,
+.game-room-share-code {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  align-items: center;
+  padding: 0.7rem 0.9rem;
+  background: var(--g-card);
+  border: 1px solid var(--g-border);
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  color: var(--g-text-2);
+}
+
+.game-lobby-toast,
+.game-secondary-toast,
+.game-stratagem-toast {
+  position: fixed;
+  right: 1.25rem;
+  bottom: 1.25rem;
+  z-index: 950;
+  padding: 0.7rem 1.1rem;
+  color: #04231a;
+  background: linear-gradient(135deg, var(--g-green), var(--g-green-deep));
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+  font-weight: 700;
+  box-shadow: var(--shadow-glow-green);
+}
+
+/* ---- misc informational ---- */
+.game-briefing-file-section,
+.game-briefing-details,
+.game-secondary-hand {
+  padding: 0.9rem 1.1rem;
+  background: var(--g-card);
+  border: 1px solid var(--g-border);
+  border-radius: var(--radius-sm);
+}
+
+.game-briefing-details h3,
+.game-secondary-heading h2 {
+  margin: 0 0 0.5rem;
+  font-family: var(--font-stencil);
+  font-size: 1rem;
+  font-weight: 600;
+  color: var(--g-text);
+}
+
+.game-charge-total,
+.game-charge-result {
+  color: var(--g-green);
+  font-family: var(--font-mono);
+  font-weight: 700;
+}
+
+.game-range-warning,
+.game-unit-moved-warning,
+.game-combat-error {
+  color: var(--g-warning);
+  font-size: 0.82rem;
+}
+
+.game-secondary-error,
+.game-combat-error {
+  color: #fecaca;
+  background: var(--g-danger-soft);
+  border: 1px solid rgba(248, 113, 113, 0.3);
+  border-radius: var(--radius-sm);
+  padding: 0.6rem 0.8rem;
+  font-size: 0.82rem;
+}
+/* ==========================================================================
+   CODEX — detachment reference list items
+   ========================================================================== */
+.codex-reference-item {
+  display: block;
+  width: 100%;
+  padding: 0.7rem 0.9rem;
+  color: var(--g-text-2);
+  background: var(--g-card);
+  border: 1px solid var(--g-border);
+  border-left: 3px solid transparent;
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-align: left;
+  cursor: pointer;
+  transition: color var(--transition-fast), background var(--transition-fast),
+    border-color var(--transition-fast), border-left-color var(--transition-fast);
+}
+
+.codex-reference-item:hover {
+  color: var(--g-text);
+  background: var(--g-card-2);
+  border-color: var(--g-border-strong);
+  border-left-color: var(--g-green-2);
+}
+
+.codex-reference-item.active {
+  color: #04231a;
+  background: linear-gradient(135deg, var(--g-green), var(--g-green-deep));
+  border-color: var(--g-green);
+  border-left-color: var(--g-green);
+  box-shadow: var(--shadow-glow-green);
+}

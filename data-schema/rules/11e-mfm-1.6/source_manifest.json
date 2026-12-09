@@ -1,0 +1,92 @@
+{
+  "schema_version": 1,
+  "edition": {
+    "number": 11,
+    "name": "Warhammer 40,000 11th Edition",
+    "rules_version": "MFM 1.6",
+    "catalogue_id": "mfm-1-6",
+    "status": "target"
+  },
+  "purpose": "Source pins and reuse gates for 40Ksim's 11th-edition catalogue. This file contains no third-party rules text or catalogue records.",
+  "editorial_policy": {
+    "summary_authorship": "Write original plain-language summaries; do not copy source wording.",
+    "maximum_summary_words": 55,
+    "citation_required": "Every rule record must cite an official document and section for the pinned edition/version.",
+    "structured_effects_required": "Every engine-implemented rule must include machine-readable effects; reference-only rules must not be simulated.",
+    "unresolved_behavior": "Mark uncertain or conflicting effects as needs_review; do not guess or calculate them."
+  },
+  "runtime_catalogue": {
+    "package": "wh40kdc==1.5.4",
+    "repository": "wn-mitch/40kdc-data",
+    "revision": "4f06f681b98e235f45cd4dd59ef3732c48f731d9",
+    "wheel_sha256": "ba7361193eb16b9df1394159c000ef2d52d44207cf72a101dbdacbf292b71d49",
+    "edition": 11,
+    "dataslate": "2026-10-14",
+    "license": "MIT",
+    "attribution": "Public deployments must visibly credit Powered by 40kdc-data.",
+    "reuse_status": "allowed-with-MIT-notice-and-visible-attribution",
+    "versioning_note": "The package is the pinned catalogue snapshot; individual records carry their last-verified game_version and must be interpreted through the package's 11th-edition versioning semantics."
+  },
+  "sources": [
+    {
+      "id": "runtime-catalogue",
+      "role": "canonical 11th-edition roster, points, options, abilities, detachments, enhancements, stratagems, weapons, and mission/terrain records",
+      "package": "wh40kdc==1.5.4",
+      "repository": "wn-mitch/40kdc-data",
+      "revision": "4f06f681b98e235f45cd4dd59ef3732c48f731d9",
+      "wheel_sha256": "ba7361193eb16b9df1394159c000ef2d52d44207cf72a101dbdacbf292b71d49",
+      "license": "MIT",
+      "license_url": "https://github.com/wn-mitch/40kdc-data/blob/main/LICENSE",
+      "attribution": "Public deployments must visibly credit Powered by 40kdc-data.",
+      "reuse_status": "allowed-with-MIT-notice-and-visible-attribution",
+      "notes": "Use as the sole runtime 11th-edition catalogue. Do not silently fall back to the local 10th-edition MCP datasets. Preserve per-record edition/version metadata and flag unsupported or missing mechanics for review."
+    },
+    {
+      "id": "unit-definitions",
+      "role": "roster definitions, composition, and options",
+      "repository": "richardsolomou/wh40k-11e",
+      "revision": "6fd981b3da1e4079804c1224d844d12ca8ec6ced",
+      "attribution": "Community catalogue data from BSData.",
+      "license": null,
+      "reuse_status": "blocked-unverified-license",
+      "notes": "Pinned as a candidate source only. Do not bundle, transform for redistribution, or serve until reuse terms are confirmed."
+    },
+    {
+      "id": "points",
+      "role": "MFM unit, detachment, enhancement, and upgrade points",
+      "repository": "richardsolomou/wh40k-11e-mfm",
+      "path": "data",
+      "revision": "6eed7b100ae508c1faa76a42bf7b55ecabb59107",
+      "license": "MIT",
+      "license_url": "https://github.com/richardsolomou/wh40k-11e-mfm/blob/main/LICENSE",
+      "attribution": "Copyright 2026 BSData",
+      "reuse_status": "allowed-with-MIT-notice-and-attribution",
+      "notes": "Parsed snapshots of the official Munitorum Field Manual; validate against the official release when updating."
+    },
+    {
+      "id": "datacards",
+      "role": "11th-edition faction, core-rule, mission, and layout records",
+      "repository": "game-datacards/datasources",
+      "path": "11th/gdc",
+      "revision": "ebcd0cbedb197fd8246b7cff580fde3625c6f3f1",
+      "attribution": "Data provided by game-datacards.",
+      "license": null,
+      "reuse_status": "blocked-unverified-license",
+      "notes": "Pinned as a candidate source only. Do not bundle, transform for redistribution, or serve until reuse terms are confirmed; audit known coverage and legality issues before considering adoption."
+    },
+    {
+      "id": "summary-comparison-baseline",
+      "role": "coverage comparison only; not copied into 40Ksim records",
+      "repository": "richardsolomou/vs-data",
+      "release": "rules-mfm-1-6-v0.18.30",
+      "asset": "vs-data-mfm-1-6-rule-summaries-v0.18.30.tar",
+      "revision_sha256": "1f3984717627350f2b9b4bce22ef75de0c72a47abe9e4c02e459f92a015b1f37",
+      "license": "MIT",
+      "license_url": "https://github.com/richardsolomou/vs-data/blob/main/LICENSE",
+      "attribution": "Rules summaries from VS Data",
+      "reuse_status": "use-for-completeness-review-only; author-original-summary",
+      "notes": "Compare names and coverage only. Independently author and verify every published 40Ksim summary against its cited official source."
+    }
+  ],
+  "migration_gate": "The existing 10th-edition data and game engine must not be labelled or exposed as 11th edition. Enable an 11th-edition catalogue only after licensed definitions are available and roster, reference, and tabletop behavior are tested against the same rules_version."
+}

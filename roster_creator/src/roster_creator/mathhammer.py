@@ -163,6 +163,12 @@ def _apply_reroll(p: float, crit: float, mode: str) -> tuple[float, float]:
     return p, crit
 
 
+def _keyword_mean(value: object) -> float:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    return Dice.parse(str(value)).mean()
+
+
 # ───────────────────────── keyword handlers ─────────────────────────
 
 HANDLED = {
@@ -186,7 +192,7 @@ def expected_damage(w: WeaponProfile, t: Target, ctx: Context = Context(),
     # --- attacks
     attacks = w.attacks.mean() * ctx.models_firing
     if "rapid-fire" in kws and ctx.in_half_range:
-        attacks += kws["rapid-fire"].get("value", 0) * ctx.models_firing
+        attacks += _keyword_mean(kws["rapid-fire"].get("value", 0)) * ctx.models_firing
     if "blast" in kws:
         attacks += (ctx.target_models // 5) * ctx.models_firing
     res.attacks = attacks
@@ -201,7 +207,11 @@ def expected_damage(w: WeaponProfile, t: Target, ctx: Context = Context(),
     crit_hits = attacks * p_crit
 
     lethal = "lethal-hits" in kws and not _excluded(kws["lethal-hits"], t)
-    sustained = kws.get("sustained-hits", {}).get("value", 0) if "sustained-hits" in kws else 0
+    sustained = (
+        _keyword_mean(kws["sustained-hits"].get("value", 0))
+        if "sustained-hits" in kws
+        else 0
+    )
 
     extra_hits = crit_hits * sustained
     auto_wounds = crit_hits if lethal else 0.0

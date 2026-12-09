@@ -158,6 +158,39 @@ def test_rapid_fire_and_melta_depend_on_range():
     assert near - far == approx(2 * (2 / 3) * (1 / 2) * 1.0)   # +2 damage on every unsaved wound
 
 
+def test_d3_rapid_fire_and_sustained_hits_use_their_average():
+    rapid_fire = {"rapid-fire": {"value": "D3"}}
+    sustained = {"sustained-hits": {"value": "D3"}}
+
+    rapid_result = expected_damage(
+        W(a=2, **rapid_fire),
+        T4_3UP,
+        Context(in_half_range=True),
+    )
+    sustained_result = expected_damage(
+        W(a=6, **sustained),
+        T4_3UP,
+    )
+
+    assert rapid_result.attacks == approx(4)
+    assert sustained_result.hits == approx(3 + 1 + 1 * 2)
+
+
+def test_blast_scales_attacks_with_target_model_count_and_torrent_auto_hits():
+    blast = expected_damage(
+        W(a=1, **{"blast": {}}),
+        T4_3UP,
+        Context(target_models=10),
+    )
+    torrent = expected_damage(
+        W(a=6, skill=3, **{"torrent": {}}),
+        T4_3UP,
+    )
+
+    assert blast.attacks == approx(3)
+    assert torrent.hits == approx(6)
+
+
 def test_fnp_scales_damage():
     base = expected_damage(W(a=6, s=8, ap=-4), Target(4, 3, 1)).damage
     assert expected_damage(W(a=6, s=8, ap=-4), Target(4, 3, 1, fnp=5)).damage == approx(base * (1 - 2 / 6))
@@ -187,7 +220,8 @@ def test_every_dataset_weapon_profile_parses(ds):
                     profile_from_dataset(w.raw, p)
                 except Exception as e:                       # noqa: BLE001
                     bad.append((u.id, w.name, repr(e)))
-    assert n > 5000
+    # wh40kdc 1.5.4 contains 4,847 distinct weapon profiles.
+    assert n == 4847
     assert not bad, bad[:5]
 
 

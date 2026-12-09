@@ -6,12 +6,19 @@ from mcp import ClientSession
 from mcp import StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+PROJECT_ROOT = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "..", "..", "..")
+)
 MCP_SERVER_DIR = Path(
-    os.environ.get(
-        "FORTYK_MCP_SERVER_DIR",
-        str(Path.home() / "40k-mcp-server"),
+    os.path.abspath(
+        os.path.expanduser(
+            os.environ.get(
+                "FORTYK_MCP_SERVER_DIR",
+                os.path.join(PROJECT_ROOT, "40k-mcp-server"),
+            )
+        )
     )
-).expanduser()
+)
 MCP_SERVER_ENTRYPOINT = MCP_SERVER_DIR / "build" / "index.js"
 
 

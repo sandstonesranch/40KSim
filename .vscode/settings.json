@@ -3,4 +3,5 @@
     "python.testing.pytestArgs": ["roster_creator/tests"],
     "python.testing.unittestEnabled": false,
     "python.testing.pytestEnabled": true,
+    "python.terminal.useEnvFile": true,
 }

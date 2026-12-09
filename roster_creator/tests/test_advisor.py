@@ -36,7 +36,7 @@ def test_suggests_units_for_missing_roles(ds):
         "eliminator-squad",
         "incursor-squad",
     ]
-    assert [suggestion.points for suggestion in suggestions] == [75, 85]
+    assert [suggestion.points for suggestion in suggestions] == [85, 90]
 
 
 def test_suggestions_obey_limit_and_exclude_units_already_in_roster(ds):

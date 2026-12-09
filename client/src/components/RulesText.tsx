@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react';
 
+const API_URL = import.meta.env.VITE_API_URL;
+
 type RuleType = 'detachment' | 'stratagem' | 'enhancement' | 'ability';
 
 type RulesTextProps = {
@@ -27,7 +29,7 @@ function RulesTextContent({ type, name, faction, detachment }: Required<RulesTex
     const controller = new AbortController();
     const params = new URLSearchParams({ type, name, faction, detachment });
 
-    fetch(`http://127.0.0.1:8000/api/codex/rule?${params.toString()}`, {
+    fetch(`${API_URL}/api/codex/rule?${params.toString()}`, {
       signal: controller.signal,
     })
       .then(async (res) => {
